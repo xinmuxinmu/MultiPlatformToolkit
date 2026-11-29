@@ -20,10 +20,12 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -44,10 +46,109 @@ START_URL = "https://www.doubao.com/"                     # 登录用
 ACTIVITY_URL = "https://www.doubao.com/pc/agent-explore"  # 签到活动页直链
 API_BASE = "https://www.doubao.com"
 API_TIMEOUT = 25
+V3_CAMPAIGN_CODE = "pc_incentive_task_mvp_v3"
 
-# 客户端标识 UA: 活动页前端以 /SamanthaDoubao/ 正则检测 navigator.userAgent,
-# 版本号来自客户端内嵌浏览器 (可被环境变量覆盖, 格式 SamanthaDoubao/x.y.z)
-CLIENT_UA_VERSION = os.environ.get("DOUBAO_CLIENT_UA_VERSION", "2.33.3")
+def _client_install_roots() -> list[pathlib.Path]:
+    roots = []
+    if sys.platform == "win32":
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for prefix in ("Software", r"Software\WOW6432Node"):
+                try:
+                    key_path = prefix + r"\Microsoft\Windows\CurrentVersion\Uninstall\Doubao"
+                    with winreg.OpenKey(hive, key_path) as key:
+                        for name in ("InstallLocation", "DisplayIcon"):
+                            try:
+                                value = winreg.QueryValueEx(key, name)[0]
+                            except OSError:
+                                continue
+                            if not isinstance(value, str) or not value.strip():
+                                continue
+                            value = re.sub(r",-?\d+$", "", value.strip()).strip('"')
+                            path = pathlib.Path(value)
+                            roots.append(path.parent if name == "DisplayIcon" else path)
+                except OSError:
+                    continue
+        for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")):
+            if base:
+                roots.extend((pathlib.Path(base) / "Doubao", pathlib.Path(base) / "Programs" / "Doubao"))
+    elif sys.platform == "darwin":
+        roots = [pathlib.Path("/Applications/Doubao.app"), pathlib.Path.home() / "Applications/Doubao.app"]
+    return list(dict.fromkeys(roots))
+
+
+def _active_client_app_dir(root: pathlib.Path) -> pathlib.Path:
+    app_dir = root / "app"
+    try:
+        active = (root / "Doubao.ini").read_text(encoding="utf-8-sig").strip()
+        if active and pathlib.Path(active).name == active and active not in (".", ".."):
+            app_dir = root / active
+    except (OSError, UnicodeError):
+        pass
+    return app_dir
+
+
+def _detect_client_version() -> str:
+    override = os.environ.get("DOUBAO_CLIENT_UA_VERSION", "").strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+", override):
+        return override
+    for root in _client_install_roots():
+        # The uninstall DisplayVersion can lag behind automatic updates. Read
+        # the active app's manifest instead of advertising that stale version.
+        app_dir = _active_client_app_dir(root)
+        for manifest in (app_dir / "manifest.json", root / "manifest.json"):
+            try:
+                version = json.loads(manifest.read_text(encoding="utf-8-sig")).get("version")
+                if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
+                    return version
+            except (OSError, ValueError, AttributeError):
+                continue
+        if sys.platform == "darwin":
+            import plistlib
+            try:
+                info = plistlib.loads((root / "Contents/Info.plist").read_bytes())
+                version = info.get("CFBundleShortVersionString")
+                if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
+                    return version
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                continue
+    return "2.33.3"
+
+
+def _detect_client_runtime_version() -> str:
+    fallback = "3.42.0"
+    for root in _client_install_roots():
+        app_dir = _active_client_app_dir(root)
+        if not app_dir.is_dir():
+            continue
+        versions = set()
+        for entry in ("entry-moa", "entry-main"):
+            source = app_dir / "local_webcontents" / "apps" / entry / "main.js"
+            try:
+                script = source.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError):
+                continue
+            # Read only the shared-context registration, not arbitrary version
+            # strings, web-resource caches, or the separate PC client version.
+            registrations = re.finditer(
+                r"\.setParams\(\(\s*[\w$]+\s*=\s*[\w$.]+\s*,\s*\{([^{}]{1,4096})\}\s*\)\s*\)", script)
+            for registration in registrations:
+                params = registration.group(1)
+                if not all(re.search(rf"(?:^|,)\s*{key}\s*:", params)
+                           for key in ("runtime", "pc_version", "chromium_version")):
+                    continue
+                versions.update(match.group("version") for match in re.finditer(
+                    r"""(?:^|,)\s*runtime_version\s*:\s*\(\s*\)\s*=>\s*(["'])(?P<version>\d+\.\d+\.\d+)\1\s*(?=,|$)""", params))
+        # Do not fall through to another, possibly stale installation if the
+        # active directory has missing or inconsistent runtime metadata.
+        return next(iter(versions)) if len(versions) == 1 else fallback
+    return fallback
+
+
+# 活动页以 /SamanthaDoubao/ 检测客户端；优先读取实际安装版本，可用环境变量覆盖。
+CLIENT_UA_VERSION = _detect_client_version()
+CLIENT_RUNTIME_VERSION = _detect_client_runtime_version()
 _CLIENT_UA_BASE = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
@@ -498,6 +599,9 @@ def _cache_unprotect(data: bytes) -> bytes | None:
 def _save_cookie_cache(cookies: list[dict]) -> None:
     """客户端凭据成功读取后把解密结果加密落盘; 失败静默, 不影响主流程。"""
     try:
+        cookies = _usable_client_cookies(cookies)
+        if not _has_auth_session(cookies):
+            return
         blob = json.dumps({"v": 2, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "cookies": cookies},
                           ensure_ascii=False).encode("utf-8")
         enc = _cache_protect(blob)
@@ -521,11 +625,9 @@ def _load_cookie_cache() -> tuple[list[dict], str]:
             # v1 缓存是多 Profile 合并的数据, 可能包含非主账号的 Cookie, 不能再用;
             # 下次活读成功后会以 v2 格式自动重建。
             return [], "凭据缓存为旧版格式 (已作废), 等下次成功读取后自动重建"
-        now = time.time()
-        cookies = [c for c in obj.get("cookies", [])
-                   if c.get("expires", -1) == -1 or c.get("expires", 0) > now]
-        if not cookies:
-            return [], "凭据缓存已全部过期"
+        cookies = _usable_client_cookies(obj.get("cookies", []))
+        if not _has_auth_session(cookies):
+            return [], "凭据缓存没有未过期的登录会话"
         return cookies, (f"来自本机加密缓存 (缓存于 {obj.get('saved_at', '?')}; "
                          "客户端 Cookie 库当前不可读, 下次成功读取后自动刷新)")
     except Exception as exc:
@@ -638,11 +740,17 @@ def _copy_cookie_database(db: pathlib.Path, tmp: pathlib.Path) -> tuple[bool, st
 def read_client_cookies() -> tuple[list[dict], str]:
     """客户端凭据读取入口: 先活读客户端库, 失败回落本机加密缓存。"""
     cookies, reason = _read_client_cookies_live()
-    if cookies:
+    cookies = _usable_client_cookies(cookies)
+    if _has_auth_session(cookies):
         _save_cookie_cache(cookies)
         return cookies, reason
+    # Legacy caches do not record profile identity. A forced profile must never
+    # silently fall back to a different account's cached session.
+    if os.environ.get("DOUBAO_PROFILE", "").strip():
+        return [], reason
     cached, cache_note = _load_cookie_cache()
-    if cached:
+    cached = _usable_client_cookies(cached)
+    if _has_auth_session(cached):
         return cached, cache_note
     return [], reason
 
@@ -666,8 +774,8 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
 
     # 收集 (Profile 标识, Cookie 库路径, 解密函数) 任务列表。
     # 多账号机器上各 Profile 各有一个账号, 同名 Cookie 合并注入会互相覆盖、签错账号——
-    # 因此只取「第一个有登录态的 Profile」。Default (主账号所在) 按字典序排在
-    # Profile 1 等之前, 顺序天然正确; 可用环境变量 DOUBAO_PROFILE 强制指定。
+    # 因此只取「第一个有未过期登录态的 Profile」，跳过仍有跟踪 Cookie 的过期账号；
+    # 可用环境变量 DOUBAO_PROFILE 强制指定。
     jobs: list[tuple[str, pathlib.Path, object]] = []
     notes: list[str] = []
     if sys.platform == "darwin":
@@ -707,7 +815,7 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
             notes.append(f"已按 DOUBAO_PROFILE 指定 Profile「{forced}」")
         else:
             names = ", ".join(sorted({j[0] for j in jobs}))
-            notes.append(f"DOUBAO_PROFILE={forced} 未匹配 (可用: {names}), 按默认顺序选取")
+            return [], f"DOUBAO_PROFILE={forced} 未匹配 (可用: {names})，未选择其他账号"
 
     cookies: list[dict] = []
     used_profile: str | None = None
@@ -744,17 +852,18 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
             expires = -1  # -1 = 会话 cookie
             if exp and exp > 0:
                 expires = int(exp / 1_000_000 - 11644473600)  # chromium 纪元 -> unix
-                if expires < 0:
-                    expires = -1
             profile_cookies.append({
                 "name": name, "value": value, "domain": host, "path": path or "/",
                 "secure": bool(secure), "httpOnly": bool(httponly), "expires": expires,
             })
-        if profile_cookies:
+        profile_cookies = _usable_client_cookies(profile_cookies)
+        if _has_auth_session(profile_cookies):
             cookies = profile_cookies
             used_profile = label
+        else:
+            notes.append(f"{label}: 没有未过期的登录会话")
     if not cookies:
-        base = "客户端 Cookie 解密后为空 (客户端可能未登录或已清空数据)"
+        base = "客户端没有未过期的登录会话 (客户端可能未登录或登录已过期)"
         if notes:
             base += "; " + "; ".join(notes)
         return [], base
@@ -762,16 +871,74 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
     return cookies, f"解密成功 {len(cookies)} 条{prof}"
 
 
-def _cookie_header(cookies: list[dict]) -> str:
-    """Build an HTTP Cookie header from the locally decrypted client jar."""
-    parts = []
+def _usable_client_cookies(cookies: list[dict], *, request_path: str | None = None) -> list[dict]:
+    """Keep cookies that a request to www.doubao.com may actually send."""
+    now = time.time()
+    result = []
     for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
         name = str(cookie.get("name") or "").strip()
         value = str(cookie.get("value") or "").strip()
         domain = str(cookie.get("domain") or "").lower()
-        if name and value and "doubao.com" in domain:
-            parts.append(f"{name}={value}")
-    return "; ".join(parts)
+        # Substring matching would accept attacker-doubao.com or cookies scoped
+        # to an unrelated Doubao subdomain.
+        if domain not in ("doubao.com", ".doubao.com", "www.doubao.com", ".www.doubao.com"):
+            continue
+        try:
+            expires = float(cookie.get("expires", -1))
+        except (TypeError, ValueError):
+            continue
+        if expires != -1 and expires <= now:
+            continue
+        path = str(cookie.get("path") or "/")
+        if request_path is not None:
+            if request_path != path and not (request_path.startswith(path) and
+                                             (path.endswith("/") or request_path[len(path):].startswith("/"))):
+                continue
+        if not name or not value or any(c in name + value for c in "\r\n;"):
+            continue
+        result.append(cookie)
+    return result
+
+
+def _has_auth_session(cookies: list[dict]) -> bool:
+    return any(cookie.get("name") in ("sessionid", "sessionid_ss")
+               for cookie in _usable_client_cookies(cookies, request_path="/"))
+
+
+def _cookie_header(cookies: list[dict], request_path: str = "/") -> str:
+    """Build one profile's unexpired, domain/path-scoped HTTP Cookie header."""
+    return "; ".join(f"{cookie['name']}={cookie['value']}"
+                     for cookie in _usable_client_cookies(cookies, request_path=request_path))
+
+
+def _doubao_common_params(cookie: str) -> dict:
+    """Mirror the installed desktop client's shared API request context.
+
+    Verified in desktop2_web_resource/.../cn/apps/entry-moa/main.js, modules
+    1194 and 8482, on 2026-11-29. Without the desktop aid/platform context, basic
+    launch may return HTTP 200, code 0, and data=null despite a valid session.
+    """
+    from http.cookies import SimpleCookie
+
+    jar = SimpleCookie()
+    try:
+        jar.load(cookie)
+    except Exception:
+        jar = SimpleCookie()
+    language = jar["i18next"].value if "i18next" in jar else "zh"
+    language = {"zh-CN": "zh", "zh-TW": "zh-Hant", "th": "th-TH", "ms": "ms-MY"}.get(language, language)
+    country = jar["flow_user_country"].value if "flow_user_country" in jar else "CN"
+    return {
+        "aid": "582478", "real_aid": "582478", "version_code": "20800",
+        "device_platform": "web", "doubao_device_platform": "desktop",
+        "pkg_type": "release_version", "web_platform": "desktop",
+        "samantha_web": "1", "use-olympus-account": "1",
+        "language": language, "region": country, "sys_region": country,
+        "pc_version": CLIENT_UA_VERSION, "doubao_pc_version": CLIENT_UA_VERSION,
+        "runtime": "web", "runtime_version": CLIENT_RUNTIME_VERSION, "client_platform": "pc_client",
+    }
 
 
 def _json_response(raw: bytes) -> object:
@@ -786,6 +953,8 @@ def _json_response(raw: bytes) -> object:
 def _doubao_post(path: str, payload: dict | None, cookie: str) -> tuple[int, object]:
     """Call a documented Doubao client API endpoint without a browser."""
     url = API_BASE.rstrip("/") + path
+    query = urllib.parse.urlencode(_doubao_common_params(cookie))
+    url += ("&" if "?" in url else "?") + query
     headers = {
         "User-Agent": CLIENT_UA,
         "Accept": "application/json, text/plain, */*",
@@ -794,21 +963,41 @@ def _doubao_post(path: str, payload: dict | None, cookie: str) -> tuple[int, obj
         "Cookie": cookie,
         "Content-Type": "application/json",
         "X-Requested-With": "XMLHttpRequest",
+        "Agw-Js-Conv": "str",
     }
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") if payload is not None else b""
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
-            return response.status, _json_response(response.read())
+            payload = _json_response(response.read())
+            return response.status, _with_failure_log_id(response.status, payload, getattr(response, "headers", None))
     except urllib.error.HTTPError as exc:
         try:
             payload = _json_response(exc.read())
         except OSError:
             payload = {}
-        return exc.code, payload
+        return exc.code, _with_failure_log_id(exc.code, payload, getattr(exc, "headers", None))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         return 0, {"_error": str(reason)[:300]}
+
+
+def _with_failure_log_id(status: int, response: object, headers: object) -> object:
+    """Retain only the upstream log ID on failed JSON-object responses."""
+    if not isinstance(response, dict):
+        return response
+    # This name is local transport metadata, never a trusted response-body field.
+    if "_http_log_id" in response:
+        response = {key: value for key, value in response.items() if key != "_http_log_id"}
+    if _response_ok(status, response):
+        return response
+    try:
+        log_id = headers.get("x-tt-logid")
+    except Exception:  # Header diagnostics must not affect the request result.
+        return response
+    if not isinstance(log_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", log_id):
+        return response
+    return {**response, "_http_log_id": log_id}
 
 
 def _response_data(response: object) -> object:
@@ -818,7 +1007,14 @@ def _response_data(response: object) -> object:
 def _response_error(response: object) -> str:
     if not isinstance(response, dict):
         return "响应格式不是 JSON 对象"
-    return str(response.get("msg") or response.get("message") or response.get("_error") or "")[:300]
+    message = str(response.get("msg") or response.get("message") or response.get("_error") or "")[:300]
+    code = response.get("code")
+    if isinstance(code, (int, str)) and str(code) not in ("0", "200"):
+        message = f"业务错误 {str(code)[:40]}：{message or '接口未确认成功'}"
+    log_id = response.get("_http_log_id")
+    if message and isinstance(log_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", log_id):
+        message += f"；logId={log_id}"
+    return message
 
 
 def _response_ok(status: int, response: object) -> bool:
@@ -875,7 +1071,7 @@ def _response_shape(response: object) -> str:
     if isinstance(data, dict):
         data_fields = sorted(str(key)[:40] for key in data)[:12]
         return f"响应字段={','.join(fields)}；data字段={','.join(data_fields)}"
-    return f"响应字段={','.join(fields)}"
+    return f"响应字段={','.join(fields)}；data类型={'null' if data is None else type(data).__name__}"
 
 
 def _is_explicitly_checked_in(node: object) -> bool:
@@ -899,10 +1095,9 @@ def _already_message(message: str) -> bool:
 def checkin_http(dry: bool = False) -> dict:
     """Sign in through Doubao HTTP APIs using locally decrypted desktop cookies.
 
-    API contract was checked against the installed Doubao web bundle: basic launch
-    provides ``ug_campaign_info.campaign_group_code``; landing info and check-in
-    are POST requests whose ``scene`` is that campaign group code. The check-in
-    response's ``data.checked_in`` is the success signal used by Doubao itself.
+    Basic launch supplies the campaign group. V3 detail confirms the daily_signin
+    task's checked_in_today state before submission; legacy groups use landing
+    info. DailyCheckIn sends that group's scene and requires data.checked_in.
     """
     try:
         cookies, credential_note = read_client_cookies()
@@ -932,21 +1127,60 @@ def checkin_http(dry: bool = False) -> dict:
         return {"ok": False, "status": "failed",
                 "message": f"豆包接口未返回 ug_campaign_info.campaign_group_code，暂时无法确定签到活动（{_response_shape(basic)}）"}
 
-    # Match the client flow's read-only landing query before submitting its
-    # DailyCheckIn operation; this also lets an explicit server state short-circuit.
-    status, landing = _doubao_post("/alice/ug/campaign/landing/get", {"scene": code}, cookie)
+    # V3 activity pages read the daily_signin task's checked_in_today flag from
+    # GetCampaignV3Detail. The older landing page response only contains display
+    # cards and cannot confirm whether today's check-in is available.
+    is_v3 = code == V3_CAMPAIGN_CODE
+    status_path = "/alice/ug/campaign/v3/detail/" if is_v3 else "/alice/ug/campaign/landing/get"
+    status_payload = {"campaign_group_code": code} if is_v3 else {"scene": code}
+    status, landing = _doubao_post(status_path, status_payload, cookie)
     if status == 401 or status == 403:
         return {"ok": False, "status": "failed", "message": f"豆包活动接口拒绝登录态（HTTP {status}）"}
     if not _response_ok(status, landing):
         message = _response_error(landing) or (f"HTTP {status}" if status else "网络连接失败")
         return {"ok": False, "status": "failed", "message": f"读取豆包签到状态失败：{message}"}
-    if _is_explicitly_checked_in(_response_data(landing)):
+    landing_data = _response_data(landing)
+    if is_v3:
+        if isinstance(landing_data, dict) and landing_data.get("campaign_code") not in (None, "", code):
+            return {"ok": False, "status": "failed", "message": "豆包 V3 返回的活动标识不匹配，未提交签到"}
+        tasks = landing_data.get("tasks") if isinstance(landing_data, dict) else None
+        daily = next((task for task in tasks if isinstance(task, dict) and
+                      task.get("campaign_code") == "daily_signin"), None) if isinstance(tasks, list) else None
+        daily_state = daily.get("daily_checkin") if isinstance(daily, dict) else None
+        checked_today = daily_state.get("checked_in_today") if isinstance(daily_state, dict) else None
+        if checked_today is True:
+            return {"ok": True, "status": "already", "message": "今日已签到"}
+        if checked_today is not False:
+            return {"ok": False, "status": "failed",
+                    "message": "豆包 V3 活动未确认 daily_signin.daily_checkin.checked_in_today，未提交签到"}
+    elif _is_explicitly_checked_in(landing_data):
         return {"ok": True, "status": "already", "message": "今日已签到"}
 
     status, result = _doubao_post("/alice/ug/campaign/landing/checkin", {"scene": code}, cookie)
     message = _response_error(result)
     if status == 401 or status == 403:
         return {"ok": False, "status": "failed", "message": f"豆包签到接口拒绝登录态（HTTP {status}），请在客户端重新登录"}
+    if is_v3 and isinstance(result, dict) and str(result.get("code")) == "710010702":
+        failure_message = f"豆包签到请求失败：{message}"
+        # A failed receipt can disagree with the stored state. Re-read once;
+        # never repeat the mutating check-in request or infer a reward grant.
+        try:
+            verify_status, verification = _doubao_post(status_path, status_payload, cookie)
+        except Exception:  # noqa: BLE001
+            verification_data = None
+        else:
+            verification_data = _response_data(verification) if _response_ok(verify_status, verification) else None
+        if isinstance(verification_data, dict) and verification_data.get("campaign_code") == code:
+            tasks = verification_data.get("tasks")
+            daily = next((task for task in tasks if isinstance(task, dict) and
+                          task.get("campaign_code") == "daily_signin"), None) if isinstance(tasks, list) else None
+            daily_state = daily.get("daily_checkin") if isinstance(daily, dict) else None
+            checked_today = daily_state.get("checked_in_today") if isinstance(daily_state, dict) else None
+            if checked_today is True:
+                return {"ok": True, "status": "already", "message": "豆包签到回执异常，复核确认今日已签到"}
+            if checked_today is False:
+                return {"ok": False, "status": "failed", "message": f"{failure_message}；复核确认今日未签到"}
+        return {"ok": False, "status": "failed", "message": f"{failure_message}；复核状态未确认"}
     if _already_message(message):
         return {"ok": True, "status": "already", "message": message or "今日已签到"}
     if not _response_ok(status, result):
@@ -955,6 +1189,8 @@ def checkin_http(dry: bool = False) -> dict:
 
     data = _response_data(result)
     if isinstance(data, dict) and (data.get("checked_in") is True or str(data.get("checked_in")).lower() in ("1", "true", "yes")):
+        if data.get("idempotent") is True:
+            return {"ok": True, "status": "already", "message": "今日已签到"}
         return {"ok": True, "status": "success", "message": "豆包签到成功"}
     if _already_message(message):
         return {"ok": True, "status": "already", "message": message}

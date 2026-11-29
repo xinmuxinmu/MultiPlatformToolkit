@@ -27,7 +27,6 @@ def _client_presence() -> dict:
         "workbuddy": [Path(local) / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
                       Path(local) / "WorkBuddy" / "WorkBuddy.exe"],
         "workbuddy_ai": [Path(local) / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop-ai.info"],
-        "qwen": [Path(appdata) / "QwenWorkCN" / "auth-v2.dat"],
         "zhipu": [Path(appdata) / "chatglm" / "Network" / "Cookies"],
         "doubao": [Path(local) / "Doubao"],
         "minimax": [home / ".minimax"],
@@ -99,6 +98,8 @@ def run(body: dict = Body(...)):
     cfg = core.load_config()
     targets = [t for t in (body.get("targets") or []) if t in {p["id"] for p in core.PLATFORMS}]
     if not targets:
+        if "qwen" in (body.get("targets") or []):
+            return JSONResponse({"ok": False, "error": "千问办公没有签到任务，已从签到平台移除"}, status_code=400)
         return JSONResponse({"ok": False, "error": "没有选中任何平台"}, status_code=400)
     started = core.TASK.start(targets, cfg, dry=bool(body.get("dry")))
     return {"ok": started, "error": "" if started else "正在签到中，等它跑完"}

@@ -19,8 +19,8 @@ class QwenProvider:
     id = "qwen"
     name = "千问办公"
     capabilities = {
-        "login": True, "local_import": True, "chat": True, "checkin": True,
-        "reason": "支持独立设备授权与本机只读导入、MaaS HTTP 聊天；签到状态接口 HTTP 404 时明确跳过",
+        "login": True, "local_import": True, "chat": True, "checkin": False,
+        "reason": "支持独立设备授权、本机只读导入和 MaaS HTTP 聊天；千问办公没有签到任务",
     }
 
     def __init__(self, client_factory=None):
@@ -103,4 +103,4 @@ class QwenProvider:
         yield from self.transport.chat(credential, payload)
 
     def checkin(self, credential, dry=False):
-        return protocol.QwenWorkCheckin(dry=dry, account=credential).run()
+        raise GatewayError("千问办公没有签到任务", 501, "unsupported_capability")

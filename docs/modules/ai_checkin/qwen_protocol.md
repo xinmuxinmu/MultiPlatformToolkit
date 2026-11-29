@@ -1,8 +1,9 @@
 # 千问办公协议核查
 
-核查日期：2026-11-27。依据本机官方安装包
+核查日期：2026-11-29。依据本机官方安装包
 `D:/Program/qw/QwenWorkCN/2.1.0-26111906/resources/app.asar` 的
-`out/main/main.js` 与 `out/main/chunks/constants-CxL4lf4N.js`。未运行客户端或浏览器。
+`out/main/main.js`、`out/main/chunks/constants-CxL4lf4N.js` 及
+`node_modules/@ali/qwenwork-config-service-sdk/dist/`。未运行客户端或浏览器。
 
 ## 本地登录态
 
@@ -28,23 +29,22 @@
 - 2026-11-27 实际通过 HTTP 访问生成的授权入口，重定向至 qwenwork.cn `/biz/signin`，最终 HTTP 200。
   用户尚未完成扫码，因此扫码成功入库只做了协议模拟测试，不能声称已完成真人登录实测。
 
-## 签到
+## 签到已移除
 
-客户端 `fetchCreditsGrowthCardRuntime()` / `claimCreditsGrowthCardDailyCheckIn()` 使用：
+千问办公没有本项目可执行的签到任务。2026-11-29 已从 AI 签到平台列表、注册映射、
+默认配置和手动/定时调度入口移除 `qwen`；历史配置中的勾选不再生效。单独向签到 API
+或命令行指定 `qwen` 会被拒绝，网关的签到能力也已关闭，直接调用返回不支持。
+当前运行流程不查询千问签到活动，不提交领取，也不以“活动未开放”记录一次跳过。
 
-| 操作 | 方法 | 路径 |
-| --- | --- | --- |
-| 查询 | GET | `/sash/api/v1/me/daily-check-in/status` |
-| 领取 | POST，无请求体 | `/sash/api/v1/me/daily-check-in/claim` |
+`vendor/platforms/qwenwork.py` 保留网关需要的本地凭据解密、令牌校验和 HTTP 授权辅助能力。
+扫码授权、本地只读导入和 MaaS 聊天反代继续可用，已有账号凭据不删除。
 
-认证为 Bearer token，带客户端 `X-QwenWork-*` headers。状态取响应 `data.status`
-或根级 status；只有 `CLAIMABLE` 才发送领取请求，`CLAIMED_TODAY` 表示今日已签。
-`DISABLED` / `NOT_STARTED` / `ENDED` 明确跳过。领取仅 `result=CLAIMED` 算成功，
-`ALREADY_CLAIMED` 算已领取，不用 HTTP 200 或 code=0 猜测结果。
-
-真实本地账号已解密成功，但状态接口在 2026-11-27 返回 HTTP 404，所以本次结果是
-`skipped`，没有发送领取请求，也无法确认今天是否已签到。无凭据验证记录保存在
-`data/ai_checkin/qwen_live_verification.json`。
+此前安装包核查曾发现 `fetchCreditsGrowthCardRuntime()` /
+`claimCreditsGrowthCardDailyCheckIn()` 及 QCS `announcement:credits-growth-card` 相关代码。
+2026-11-27 直接查询 `/sash/api/v1/me/daily-check-in/status` 返回 HTTP 404；
+2026-11-29 的 QCS 查询虽返回 HTTP 200，但未下发该卡片。源码片段和这些历史响应不足以
+证明千问办公提供签到任务，之前据此添加的签到入口现已移除。历史脱敏记录保存在
+`data/ai_checkin/qwen_live_verification.json`，仅作核查记录，不是成功签到证明。
 
 ## 反代边界
 
@@ -70,3 +70,6 @@
 
 测试：`python -m unittest discover -s tests -p test_ai_qwen_protocol.py -v` 与
 `python -m unittest discover -s tests -p test_ai_qwen_maas.py -v`。
+离线测试保留本地凭据解密、设备授权和 MaaS 聊天覆盖；同时验证网关已关闭签到能力，
+直接调用不会进入旧签到协议或发送 HTTP 请求。旧协议函数的模拟测试仅作历史回归覆盖，
+不代表签到任务仍对外开放。

@@ -14,6 +14,22 @@ from modules.ai_checkin import core  # noqa: E402
 
 
 class CheckinConfigMigrationTests(unittest.TestCase):
+    def test_qwen_is_not_registered_or_scheduled_from_historical_config(self):
+        self.assertNotIn("qwen", {item["id"] for item in core.PLATFORMS})
+        self.assertNotIn("qwen", core.AIAUTO_CLASSES)
+        self.assertNotIn("qwen", core.DEFAULT_CONFIG["platforms"])
+        for version in (1, core.DEFAULT_CONFIG["config_version"]):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
+                config_path = Path(temp) / "config.json"
+                config_path.write_text(json.dumps({
+                    "config_version": version, "platforms": {"qwen": True},
+                }), encoding="utf-8")
+                with patch.object(core, "CONFIG_PATH", config_path):
+                    config = core.load_config()
+                self.assertNotIn("qwen", config["platforms"])
+                self.assertNotIn("qwen", core.enabled_platforms(config))
+        self.assertEqual(core.enabled_platforms({"platforms": {"qwen": True}}), [])
+
     def test_legacy_config_enables_every_catalog_platform_once(self):
         with tempfile.TemporaryDirectory() as temp:
             config_path = Path(temp) / "config.json"

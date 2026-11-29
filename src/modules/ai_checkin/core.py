@@ -47,7 +47,6 @@ PLATFORMS = [
     {"id": "qoder", "name": "Qoder 国际版", "desc": "本地读取登录态或填 PAT，通过 HTTP 查询并领取签到活动", "cred": "token"},
     {"id": "workbuddy", "name": "WorkBuddy", "desc": "本地读取/解密登录态，通过 HTTP 签到；支持多账号与临期续期", "cred": ""},
     {"id": "workbuddy_ai", "name": "WorkBuddy AI", "desc": "支持独立多账号授权与反代；国际版每日签到接口尚未确认", "cred": ""},
-    {"id": "qwen", "name": "千问办公", "desc": "本地 DPAPI/AES 解密或扫码添加账号，查询 HTTP 签到活动；未开放时明确跳过", "cred": ""},
     {"id": "zhipu", "name": "智谱清言", "desc": "本地解密 Cookie 或扫码添加账号，通过 HTTP 领取每日积分", "cred": ""},
     {"id": "doubao", "name": "豆包", "desc": "本地读取/解密登录 Cookie，通过 HTTP 活动接口签到", "cred": ""},
     {"id": "minimax", "name": "MiniMax Code", "desc": "本地读取 OAuth 登录态，通过 HTTP 签到并自动续期", "cred": ""},
@@ -64,7 +63,6 @@ AIAUTO_CLASSES = {
     "minimax": ("platforms.minimax", "MiniMaxCheckin"),
     "dumate": ("platforms.dumate", "DuMateCheckin"),
     "lobster": ("platforms.lobster", "LobsterCheckin"),
-    "qwen": ("platforms.qwenwork", "QwenWorkCheckin"),
 }
 
 DEFAULT_CONFIG = {
@@ -75,7 +73,6 @@ DEFAULT_CONFIG = {
         "qoder_cn": True,
         "workbuddy": True,
         "workbuddy_ai": True,
-        "qwen": True,
         "zhipu": True,
         "doubao": True,
         "minimax": True,
@@ -143,6 +140,8 @@ def _valid_time(text: str) -> bool:
 
 
 def save_config(cfg: dict) -> None:
+    cfg = {**cfg, "platforms": {pid: enabled for pid, enabled in cfg.get("platforms", {}).items()
+                                if pid in DEFAULT_CONFIG["platforms"]}}
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -422,7 +421,9 @@ def _run_doubao(dry: bool) -> dict:
 
 
 def run_platform(key: str, cfg: dict, dry: bool = False) -> dict:
-    if key in ("workbuddy", "workbuddy_ai", "qwen", "zhipu"):
+    if key == "qwen":
+        return {"ok": False, "status": "failed", "message": "千问办公没有签到任务，已从签到平台移除；账号授权和聊天仍可在 AI 账号与反代页面使用"}
+    if key in ("workbuddy", "workbuddy_ai", "zhipu"):
         from modules.ai_gateway.core import GATEWAY
         from modules.ai_gateway.base import GatewayError
         try:
@@ -507,6 +508,10 @@ class Task:
         _append_log(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{platform}] {message}")
 
     def start(self, targets: list[str], cfg: dict, dry: bool = False) -> bool:
+        valid = {p["id"] for p in PLATFORMS}
+        targets = [key for key in targets if key in valid]
+        if not targets:
+            return False
         with self.lock:
             if self.running:
                 return False

@@ -21,7 +21,8 @@ from modules.ai_checkin import core
 def main() -> int:
     parser = argparse.ArgumentParser(description="AI 工具签到（命令行）")
     parser.add_argument("--dry", action="store_true", help="只查状态，不领取")
-    parser.add_argument("--site", action="append", help="只跑指定平台 id，可重复")
+    parser.add_argument("--site", action="append", choices=[p["id"] for p in core.PLATFORMS],
+                        help="只跑指定平台 id，可重复")
     args = parser.parse_args()
 
     cfg = core.load_config()

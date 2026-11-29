@@ -1,7 +1,7 @@
 """千问办公本地凭据与 HTTP 签到（不启动客户端）。
 
-协议依据 QwenWorkCN 2.1.0-26111906 内置主进程代码。生产签到
-接口实测曾返回 404；这种情况明确跳过，绝不推断已经签到。
+协议依据 QwenWorkCN 2.1.0-26111906 内置主进程及配置服务代码。
+先确认账号已开放签到活动，再查询状态或领取，绝不推断已经签到。
 """
 from __future__ import annotations
 
@@ -23,8 +23,12 @@ except ImportError:
 API_ORIGIN = "https://gateway.qwenwork.cn"
 # constants 模块 Gi=N=On，生产设备授权入口同样位于 gateway。
 AUTH_ORIGIN = API_ORIGIN
+CONFIG_RESOLVE_PATH = "/api/v1/qcs/config/resolve"
+CONFIG_NAMESPACE = "operations"
+CHECKIN_CONFIG_KEY = "announcement:credits-growth-card"
 STATUS_PATH = "/sash/api/v1/me/daily-check-in/status"
 CLAIM_PATH = "/sash/api/v1/me/daily-check-in/claim"
+CLIENT_VERSION = "2.1.0"
 CLIENT_ID = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
 REDIRECT_URI = "qwenwork-cn://"
 
@@ -34,7 +38,7 @@ def client_headers() -> dict[str, str]:
         "Accept": "application/json",
         "Content-Type": "application/json",
         "User-Agent": "QoderWork",
-        "X-QwenWork-Version": "2.1.0",
+        "X-QwenWork-Version": CLIENT_VERSION,
         "X-QwenWork-Release-Version": "2.1.0-26111906",
         "X-QwenWork-Build": "26111906",
         "X-QwenWork-Platform": "win32" if os.name == "nt" else os.sys.platform,
@@ -121,6 +125,37 @@ def unwrap(value: dict) -> dict:
     return inner if isinstance(inner, dict) else value
 
 
+def checkin_activity_enabled(token: str) -> bool:
+    # QCS SDK 的 detectPlatform() 与请求头不同：win32 -> windows。
+    platform = {"win32": "windows", "darwin": "macos"}.get(os.sys.platform, os.sys.platform)
+    payload = request_json(CONFIG_RESOLVE_PATH, method="POST", token=token, body={
+        "namespaces": [CONFIG_NAMESPACE],
+        "keys": [],
+        "context": {"platform": platform, "clientVersion": CLIENT_VERSION, "clientType": "qoderwork"},
+    })
+    configs = payload.get("configs")
+    operations = configs.get(CONFIG_NAMESPACE) if isinstance(configs, dict) else None
+    if not isinstance(operations, dict):
+        raise RuntimeError("千问办公活动配置响应格式异常，未查询签到状态或提交领取")
+    if CHECKIN_CONFIG_KEY not in operations:
+        return False
+    entry = operations[CHECKIN_CONFIG_KEY]
+    if entry is None:
+        return False
+    if not isinstance(entry, dict) or "value" not in entry:
+        raise RuntimeError("千问办公签到活动配置格式异常，未查询签到状态或提交领取")
+    card = entry["value"]
+    if card is None:
+        return False
+    if not isinstance(card, dict):
+        raise RuntimeError("千问办公签到活动配置格式异常，未查询签到状态或提交领取")
+    enabled = card.get("enabled", True)
+    checkin_enabled = card.get("checkinEnabled", False)
+    if not isinstance(enabled, bool) or not isinstance(checkin_enabled, bool):
+        raise RuntimeError("千问办公签到活动开关格式异常，未查询签到状态或提交领取")
+    return enabled and checkin_enabled
+
+
 class QwenWorkCheckin(BaseCheckin):
     PLATFORM_NAME = "千问办公"
 
@@ -136,6 +171,12 @@ class QwenWorkCheckin(BaseCheckin):
         token = access_token(session)
         if self.dry:
             return result("skipped", "已读取千问办公本地登录态，预演未发送 HTTP 请求")
+        try:
+            activity_enabled = checkin_activity_enabled(token)
+        except urllib.error.HTTPError as exc:
+            return result("failed", f"千问办公活动配置查询失败（HTTP {exc.code}），未查询签到状态或提交领取")
+        if not activity_enabled:
+            return result("skipped", "千问办公当前账号未开放签到活动，未查询签到状态或提交领取")
         try:
             state = unwrap(request_json(STATUS_PATH, token=token))
         except urllib.error.HTTPError as exc:

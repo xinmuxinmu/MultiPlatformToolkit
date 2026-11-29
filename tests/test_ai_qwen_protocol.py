@@ -20,33 +20,90 @@ def credential():
             "expiresAt": int(time.time() + 3600), "user": {"id": "test-user", "name": "test"}}
 
 
-class QwenCheckinTests(unittest.TestCase):
-    def test_existing_checkin_does_not_claim_again(self):
-        with patch.object(qwen, "request_json", return_value={"data": {"status": "CLAIMED_TODAY"}}) as request:
-            result = qwen.QwenWorkCheckin(account=credential()).run()
-        self.assertEqual(result["status"], "already")
-        self.assertEqual(request.call_count, 1)
+def enabled_checkin_config():
+    return {"configs": {"operations": {
+        qwen.CHECKIN_CONFIG_KEY: {"value": {"enabled": True, "checkinEnabled": True}}}}}
 
-    def test_404_is_unknown_skipped_and_never_claimed(self):
-        error = urllib.error.HTTPError(qwen.API_ORIGIN + qwen.STATUS_PATH, 404, "missing", {}, None)
-        with patch.object(qwen, "request_json", side_effect=error) as request:
+
+class QwenCheckinTests(unittest.TestCase):
+    def test_config_query_uses_official_platform_context(self):
+        for platform, expected in [("win32", "windows"), ("darwin", "macos"), ("linux", "linux")]:
+            with self.subTest(platform=platform), patch.object(qwen.os.sys, "platform", platform), \
+                    patch.object(qwen, "request_json", return_value=enabled_checkin_config()) as request:
+                self.assertTrue(qwen.checkin_activity_enabled("local-test-token"))
+            request.assert_called_once_with(qwen.CONFIG_RESOLVE_PATH, method="POST", token="local-test-token", body={
+                "namespaces": ["operations"], "keys": [],
+                "context": {"platform": expected, "clientVersion": "2.1.0", "clientType": "qoderwork"}})
+
+    def test_missing_activity_skips_status_and_claim(self):
+        with patch.object(qwen, "request_json", return_value={"configs": {"operations": {}}}) as request:
             result = qwen.QwenWorkCheckin(account=credential()).run()
         self.assertEqual(result["status"], "skipped")
         self.assertFalse(result["success"])
+        self.assertIn("当前账号未开放签到活动", result["message"])
         self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[0], qwen.CONFIG_RESOLVE_PATH)
+
+    def test_disabled_activity_skips_status_and_claim(self):
+        for value in [None, {}, {"enabled": False, "checkinEnabled": True}, {"checkinEnabled": False}]:
+            config = {"configs": {"operations": {qwen.CHECKIN_CONFIG_KEY: {"value": value}}}}
+            with self.subTest(value=value), patch.object(qwen, "request_json", return_value=config) as request:
+                result = qwen.QwenWorkCheckin(account=credential()).run()
+            self.assertEqual(result["status"], "skipped")
+            self.assertFalse(result["success"])
+            self.assertEqual(request.call_count, 1)
+
+    def test_config_failure_does_not_guess_activity_or_status(self):
+        error = urllib.error.HTTPError(qwen.API_ORIGIN + qwen.CONFIG_RESOLVE_PATH, 404, "missing", {}, None)
+        with patch.object(qwen, "request_json", side_effect=error) as request:
+            result = qwen.QwenWorkCheckin(account=credential()).run()
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["success"])
+        self.assertIn("活动配置查询失败（HTTP 404）", result["message"])
+        self.assertEqual(request.call_count, 1)
+
+    def test_malformed_config_does_not_guess_activity_or_status(self):
+        for config in [{}, {"configs": []}, {"configs": {}}, {"configs": {"operations": []}},
+                       {"configs": {"operations": {qwen.CHECKIN_CONFIG_KEY: {}}}},
+                       {"configs": {"operations": {qwen.CHECKIN_CONFIG_KEY: {"value": []}}}},
+                       {"configs": {"operations": {qwen.CHECKIN_CONFIG_KEY: {"value": {"checkinEnabled": "true"}}}}}]:
+            with self.subTest(config=config), patch.object(qwen, "request_json", return_value=config) as request:
+                result = qwen.QwenWorkCheckin(account=credential()).run()
+            self.assertEqual(result["status"], "failed")
+            self.assertFalse(result["success"])
+            self.assertIn("格式异常", result["message"])
+            self.assertEqual(request.call_count, 1)
+
+    def test_existing_checkin_does_not_claim_again(self):
+        with patch.object(qwen, "request_json", side_effect=[enabled_checkin_config(), {"data": {"status": "CLAIMED_TODAY"}}]) as request:
+            result = qwen.QwenWorkCheckin(account=credential()).run()
+        self.assertEqual(result["status"], "already")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args.args[0], qwen.STATUS_PATH)
+
+    def test_404_is_unknown_skipped_and_never_claimed(self):
+        error = urllib.error.HTTPError(qwen.API_ORIGIN + qwen.STATUS_PATH, 404, "missing", {}, None)
+        with patch.object(qwen, "request_json", side_effect=[enabled_checkin_config(), error]) as request:
+            result = qwen.QwenWorkCheckin(account=credential()).run()
+        self.assertEqual(result["status"], "skipped")
+        self.assertFalse(result["success"])
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args.args[0], qwen.STATUS_PATH)
 
     def test_claim_requires_explicit_success(self):
         for response, expected in [({"code": 0}, "failed"), ({"data": {"result": "CLAIMED", "rewardCredits": 100}}, "success"),
                                    ({"result": "ALREADY_CLAIMED"}, "already")]:
-            with self.subTest(expected=expected), patch.object(qwen, "request_json", side_effect=[{"status": "CLAIMABLE"}, response]):
+            with self.subTest(expected=expected), patch.object(qwen, "request_json", side_effect=[enabled_checkin_config(), {"status": "CLAIMABLE"}, response]) as request:
                 result = qwen.QwenWorkCheckin(account=credential()).run()
                 self.assertEqual(result["status"], expected)
+                self.assertEqual(request.call_count, 3)
+                request.assert_called_with(qwen.CLAIM_PATH, method="POST", token="local-test-token")
 
     def test_unknown_status_never_posts_claim(self):
-        with patch.object(qwen, "request_json", return_value={"code": 0}) as request:
+        with patch.object(qwen, "request_json", side_effect=[enabled_checkin_config(), {"code": 0}]) as request:
             result = qwen.QwenWorkCheckin(account=credential()).run()
         self.assertEqual(result["status"], "failed")
-        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_count, 2)
 
     def test_dry_run_never_uses_http(self):
         with patch.object(qwen, "request_json") as request:
@@ -95,6 +152,18 @@ class QwenLoginTests(unittest.TestCase):
     def setUp(self):
         self.provider = QwenProvider()
         self.session = self.provider.start_login()
+
+    def test_removed_checkin_never_uses_protocol_or_http(self):
+        self.assertFalse(self.provider.capabilities["checkin"])
+        for capability in ("login", "local_import", "chat"):
+            self.assertTrue(self.provider.capabilities[capability])
+        with patch.object(qwen, "QwenWorkCheckin") as checkin, \
+                patch.object(qwen, "request_json") as request:
+            with self.assertRaises(GatewayError) as error:
+                self.provider.checkin(credential())
+        self.assertEqual(error.exception.code, "unsupported_capability")
+        checkin.assert_not_called()
+        request.assert_not_called()
 
     def test_authorization_link_uses_production_device_flow(self):
         url = urllib.parse.urlparse(self.session["auth_url"])
