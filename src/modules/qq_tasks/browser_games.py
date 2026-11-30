@@ -8,6 +8,7 @@ must re-read GetTaskList before counting a completed task.
 from __future__ import annotations
 
 import math
+import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -41,7 +42,7 @@ def supports_browser_game(url: str) -> bool:
 
 
 def supports_flip_game(url: str) -> bool:
-    """Accept only the singer-medal memory game and its server-provided issue."""
+    """Accept inspected medal/card games with their server-provided issue."""
     try:
         parsed = urlsplit(str(url or ""))
         query = parse_qs(parsed.query, keep_blank_values=True)
@@ -54,8 +55,13 @@ def supports_flip_game(url: str) -> bool:
             return False
         issue = query.get("issue", [])
         biz = query.get("biz", [])
-        return (len(issue) == 1 and issue[0].isdigit() and len(issue[0]) <= 20
-                and biz == ["singermedal"])
+        if len(issue) != 1:
+            return False
+        if biz == ["singermedal"]:
+            return re.fullmatch(r"[0-9]{1,20}", issue[0]) is not None
+        if biz == ["medalcard"]:
+            return re.fullmatch(r"[0-9]{1,20}-[0-9]{1,10}", issue[0]) is not None
+        return False
     except (TypeError, ValueError):
         return False
 

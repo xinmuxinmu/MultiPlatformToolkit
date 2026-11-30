@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
@@ -28,7 +29,9 @@ class LoginDialog(QDialog):
         self.image.setMinimumHeight(290)
         box.addWidget(self.status)
         box.addWidget(self.image)
-        box.addWidget(label("用手机扫描后按平台提示完成授权。每次授权添加一个账号。", muted=True))
+        self.hint = label("用手机扫描后按平台提示完成授权。每次授权添加一个账号。", muted=True)
+        self.hint.setTextFormat(Qt.TextFormat.PlainText)
+        box.addWidget(self.hint)
         self.url = QLineEdit()
         self.url.setReadOnly(True)
         box.addWidget(self.url)
@@ -54,11 +57,12 @@ class LoginDialog(QDialog):
             self.api.call("DELETE", "/ai-gateway/api/login/" + self.session_id, quiet=True)
             return
         self.url.setText(data["auth_url"])
+        self.hint.setText(data.get("login_hint") or "用手机扫描后按平台提示完成授权。每次授权添加一个账号。")
         pixmap = QPixmap()
         pixmap.loadFromData(base64.b64decode(data["qr_data"].split(",", 1)[1]))
         self.image.setPixmap(pixmap.scaled(290, 290, Qt.AspectRatioMode.KeepAspectRatio,
                                           Qt.TransformationMode.FastTransformation))
-        self.status.setText("等待扫码授权，二维码有效期约 5 分钟。")
+        self.status.setText("等待扫码授权，请在二维码有效期内完成确认。")
         self.timer.start()
 
     def poll(self):
@@ -94,12 +98,121 @@ class LoginDialog(QDialog):
             self.api.call("DELETE", "/ai-gateway/api/login/" + self.session_id, quiet=True)
 
 
+class CredentialImportDialog(QDialog):
+    def __init__(self, api, provider, parent):
+        super().__init__(parent)
+        self.api, self.provider = api, provider
+        self.config_credential = {}
+        self.pending = self.closed = False
+        self.setWindowTitle(provider["name"] + " · 导入反代凭据")
+        self.setMinimumWidth(460)
+        box = QVBoxLayout(self)
+        box.addWidget(label("中国移动云盘可粘贴完整 Basic 授权字符串，或选择 mc-loud-proxy 的 config.json。", muted=True))
+        form = QFormLayout()
+        self.authorization = QLineEdit()
+        self.authorization.setEchoMode(QLineEdit.EchoMode.Password)
+        self.authorization.setPlaceholderText("Basic …")
+        form.addRow("授权凭据", self.authorization)
+        self.user_id = QLineEdit()
+        self.user_id.setPlaceholderText("可留空，导入时自动查询")
+        form.addRow("用户 ID", self.user_id)
+        box.addLayout(form)
+        self.file = QPushButton("选择 config.json")
+        self.file.clicked.connect(self.load_config)
+        box.addWidget(self.file)
+        self.status = label("凭据将在本机账号库中加密保存。", muted=True)
+        box.addWidget(self.status)
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        self.submit = QPushButton("导入")
+        self.submit.clicked.connect(self.import_credential)
+        row.addWidget(self.submit)
+        box.addLayout(row)
+        self.finished.connect(self.cleanup)
+
+    def load_config(self):
+        path, _filter = QFileDialog.getOpenFileName(self, "选择 mc-loud-proxy config.json", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            source = Path(path)
+            if source.stat().st_size > 1024 * 1024:
+                raise ValueError("oversize config")
+            config = json.loads(source.read_text(encoding="utf-8-sig"))
+            if not isinstance(config, dict):
+                raise ValueError("invalid config")
+            selected = {key: config[key] for key in ("authorization", "account", "realToken")
+                        if key in config}
+            if "userId" in config:
+                selected["user_id"] = config["userId"]
+            if not selected or any(not isinstance(value, str) for value in selected.values()):
+                raise ValueError("invalid credential fields")
+        except (OSError, ValueError, UnicodeError):
+            self.clear_credential()
+            self.status.setText("配置文件无效，请选择包含授权凭据的 config.json。")
+            return
+        self.config_credential = selected
+        self.authorization.setText(selected.get("authorization", ""))
+        self.user_id.setText(selected.get("user_id", ""))
+        self.status.setText("已读取配置中的授权字段，点击导入保存账号。")
+
+    def import_credential(self):
+        if self.pending or self.closed:
+            return
+        body = {key: value for key, value in self.config_credential.items()
+                if key not in ("authorization", "user_id")}
+        authorization, user_id = self.authorization.text().strip(), self.user_id.text().strip()
+        if authorization:
+            body["authorization"] = authorization
+        if user_id:
+            body["user_id"] = user_id
+        if not body.get("authorization") and not (body.get("account") and body.get("realToken")):
+            self.status.setText("请粘贴完整 Basic 授权字符串，或选择 config.json。")
+            return
+        self.pending = True
+        self.set_controls_enabled(False)
+        self.status.setText("正在验证凭据并导入账号…")
+        self.api.post("/ai-gateway/api/credentials/" + self.provider["id"], self.imported,
+                      body=body, quiet=True, error=self.failed, done=self.finished_request)
+
+    def imported(self, _data):
+        if not self.closed:
+            self.accept()
+
+    def failed(self, _message):
+        if not self.closed:
+            self.clear_credential()
+            self.status.setText("凭据导入失败，请检查授权是否完整、过期或网络状态。")
+
+    def finished_request(self):
+        self.pending = False
+        if not self.closed:
+            self.set_controls_enabled(True)
+
+    def set_controls_enabled(self, enabled):
+        for control in (self.authorization, self.user_id, self.file, self.submit):
+            control.setEnabled(enabled)
+
+    def clear_credential(self):
+        self.authorization.clear()
+        self.user_id.clear()
+        self.config_credential.clear()
+
+    def cleanup(self, _result):
+        self.closed = True
+        self.clear_credential()
+
+
 class AIGatewayPage(QWidget):
     def __init__(self, api):
         super().__init__()
         self.api, self.initialized, self.providers, self.dialogs = api, False, {}, []
         self.connection_info, self.model_rows = None, []
         self.connection_loading = False
+        self.key_loading, self.key_generation, self.key_copy_requested = False, 0, False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -128,6 +241,11 @@ class AIGatewayPage(QWidget):
         self.local = QPushButton("导入本机登录态")
         self.local.clicked.connect(self.import_local)
         row.addWidget(self.local)
+        self.credentials = QPushButton("导入反代凭据")
+        self.credentials.clicked.connect(self.import_credentials)
+        self.credentials.setVisible(False)
+        self.credentials.setEnabled(False)
+        row.addWidget(self.credentials)
         self.import_all = QPushButton("批量导入可用平台")
         self.import_all.clicked.connect(self.import_all_local)
         row.addWidget(self.import_all)
@@ -161,10 +279,28 @@ class AIGatewayPage(QWidget):
         copy_base.clicked.connect(lambda: self.copy_text(self.base_url.text(), "Base URL 已复制"))
         base_row.addWidget(copy_base)
         gateway.content.addLayout(base_row)
+        key_row = QHBoxLayout()
+        key_row.addWidget(label("API Key"))
+        self.api_key = QLineEdit()
+        self.api_key.setReadOnly(True)
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key.setPlaceholderText("首次打开时自动生成或读取已有密钥")
+        key_row.addWidget(self.api_key, 1)
+        self.key_toggle = QPushButton("显示")
+        self.key_toggle.setCheckable(True)
+        self.key_toggle.setEnabled(False)
+        self.key_toggle.toggled.connect(self.toggle_key_visibility)
+        key_row.addWidget(self.key_toggle)
+        self.key_copy = QPushButton("复制 API Key")
+        self.key_copy.clicked.connect(self.copy_key)
+        key_row.addWidget(self.key_copy)
+        self.key_retry = QPushButton("重试获取")
+        self.key_retry.clicked.connect(self.load_key)
+        key_row.addWidget(self.key_retry)
+        gateway.content.addLayout(key_row)
+        self.key_status = label("打开页面后自动准备 API Key，已有密钥会保留。", muted=True)
+        gateway.content.addWidget(self.key_status)
         controls = QHBoxLayout()
-        key = QPushButton("复制 API Key")
-        key.clicked.connect(self.copy_key)
-        controls.addWidget(key)
         self.query_models = QPushButton("刷新模型与接入信息")
         self.query_models.clicked.connect(self.load_models)
         controls.addWidget(self.query_models)
@@ -297,6 +433,7 @@ class AIGatewayPage(QWidget):
 
     def refresh(self):
         self.api.get("/ai-gateway/api/state", self.loaded)
+        self.load_key()
 
     def loaded(self, data):
         self.initialized = True
@@ -330,8 +467,11 @@ class AIGatewayPage(QWidget):
         caps = p.get("capabilities", {})
         self.login.setEnabled(bool(caps.get("login")))
         self.local.setEnabled(bool(caps.get("local_import")))
+        self.credentials.setVisible(bool(caps.get("credential_import")))
+        self.credentials.setEnabled(bool(caps.get("credential_import")))
         supported = [title for key, title in (("login", "扫码授权"), ("local_import", "本地导入"),
-                     ("chat", "聊天反代"), ("checkin", "HTTP 签到")) if caps.get(key)]
+                     ("credential_import", "导入反代凭据"), ("chat", "聊天反代"),
+                     ("checkin", "HTTP 签到")) if caps.get(key)]
         self.capabilities.setText(("支持：" + "、".join(supported) if supported else "暂未接入") +
                                   ("。" + caps["reason"] if caps.get("reason") else ""))
 
@@ -340,6 +480,16 @@ class AIGatewayPage(QWidget):
         if not p or not p["capabilities"].get("login"):
             return
         dialog = LoginDialog(self.api, p, self)
+        self.dialogs.append(dialog)
+        dialog.accepted.connect(self.refresh)
+        dialog.finished.connect(lambda _: self.dialogs.remove(dialog) if dialog in self.dialogs else None)
+        dialog.open()
+
+    def import_credentials(self):
+        provider = self.providers.get(self.platform.currentData(), {})
+        if not provider.get("capabilities", {}).get("credential_import"):
+            return
+        dialog = CredentialImportDialog(self.api, provider, self)
         self.dialogs.append(dialog)
         dialog.accepted.connect(self.refresh)
         dialog.finished.connect(lambda _: self.dialogs.remove(dialog) if dialog in self.dialogs else None)
@@ -385,11 +535,60 @@ class AIGatewayPage(QWidget):
         if account:
             self.api.call("DELETE", "/ai-gateway/api/accounts/" + account["id"], lambda _: self.refresh())
 
+    def toggle_key_visibility(self, visible):
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        self.key_toggle.setText("隐藏" if visible else "显示")
+
+    def load_key(self, *_args, copy_to_clipboard=False):
+        if self.key_loading:
+            self.key_copy_requested = self.key_copy_requested or copy_to_clipboard
+            return
+        self.key_generation += 1
+        generation = self.key_generation
+        self.key_loading = True
+        self.key_copy_requested = copy_to_clipboard
+        self.api_key.clear()
+        self.key_toggle.setChecked(False)
+        self.key_toggle.setEnabled(False)
+        self.key_copy.setEnabled(False)
+        self.key_retry.setEnabled(False)
+        self.key_status.setText("正在获取 API Key；没有密钥时会自动生成，已有密钥会保留。")
+
+        def loaded(data):
+            if generation != self.key_generation:
+                return
+            key = data.get("api_key") if isinstance(data, dict) else None
+            if (not isinstance(key, str) or not key or len(key) > 4096
+                    or any(ord(char) <= 32 or ord(char) == 127 for char in key)):
+                failed(None)
+                return
+            self.api_key.setText(key)
+            self.key_toggle.setEnabled(True)
+            self.key_status.setText("API Key 已就绪。请原样填入客户端密钥栏，无需自行添加 Bearer。")
+            if self.key_copy_requested:
+                QApplication.clipboard().setText(key)
+                self.status.setText("网关 API Key 已复制，请原样填入客户端密钥栏。")
+
+        def failed(_message):
+            if generation != self.key_generation:
+                return
+            self.api_key.clear()
+            self.key_toggle.setChecked(False)
+            self.key_toggle.setEnabled(False)
+            self.key_status.setText("API Key 读取失败，请检查本机服务后点击“重试获取”。")
+
+        def finished():
+            if generation != self.key_generation:
+                return
+            self.key_loading = False
+            self.key_copy_requested = False
+            self.key_copy.setEnabled(True)
+            self.key_retry.setEnabled(True)
+
+        self.api.get("/ai-gateway/api/key", loaded, quiet=True, error=failed, done=finished)
+
     def copy_key(self):
-        def copied(data):
-            QApplication.clipboard().setText(data["api_key"])
-            self.status.setText("网关 API Key 已复制")
-        self.api.get("/ai-gateway/api/key", copied)
+        self.load_key(copy_to_clipboard=True)
 
     def load_models(self):
         if self.connection_loading:

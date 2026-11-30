@@ -229,7 +229,9 @@ class TaskPage(QWidget):
         self.result.show_data({k: v for k, v in state.items() if k not in ("config", "music")})
         self._render_overview()
         self.status.setText("任务运行中…" if state.get("running") else
-                            "状态已更新，未保存的设置已保留。" if self._dirty else "状态已更新。")
+                            "状态已更新，未保存的设置已保留。" if self._dirty else
+                            self._finished_message(self._summary)
+                            if self.prefix == "/netease-fans" and self._summary else "状态已更新。")
         self.run_button.setEnabled(not state.get("running", False))
 
     def _render_overview(self):
@@ -361,6 +363,18 @@ class TaskPage(QWidget):
             self._login_pending = False
             if stage == "success": self.refresh(merge_login=True)
 
+    def _finished_message(self, summary):
+        if summary.get("error"):
+            return "任务执行失败，请查看日志并处理后重试。"
+        if summary.get("fail"):
+            return "本次执行仍有失败项，请查看日志。"
+        if self.prefix == "/netease-fans":
+            if summary.get("pending"):
+                return "本次执行有任务已提交，等待核验；请刷新状态。"
+            if summary.get("partial"):
+                return "本次执行有任务仅完成部分进度，请查看任务卡片和日志。"
+        return "任务已结束，详细结果见任务卡片和日志。"
+
     def logs_loaded(self, data):
         new_seq = int(data.get("seq") or 0)
         restarted = new_seq < self.seq
@@ -383,9 +397,7 @@ class TaskPage(QWidget):
             self.status.setText("任务运行中…")
         elif data.get("done") and not (self.heybox_login_form and self.heybox_login_form.in_progress):
             summary = data.get("summary") or {}
-            self.status.setText("任务执行失败，请查看日志并处理后重试。" if summary.get("error") else
-                                "本次执行仍有失败项，请查看日志。" if summary.get("fail") else
-                                "任务已结束，详细结果见任务卡片和日志。")
+            self.status.setText(self._finished_message(summary))
         if data.get("summary"):
             self._summary = data["summary"]
             self.result.show_data(self._summary)

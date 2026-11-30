@@ -1,0 +1,66 @@
+{
+  "started_at": "2026-11-30T13:48:32+08:00",
+  "scope": "default_mad_mapping_incomplete_anonymous_ad_load_diagnostic",
+  "public_pos_id": "30215701",
+  "mapping_source": "official_apk_embedded_default_config",
+  "request": {
+    "host": "tmead.y.qq.com",
+    "path": "/maproxy/getAd",
+    "method": "POST",
+    "content_type": "application/json; charset=utf-8",
+    "body": {
+      "msg_ad_req_info": {
+        "ad_channel_id": 302157
+      }
+    },
+    "user_agent": "MultiPlatformToolkit/anonymous-ad-load-diagnostic",
+    "cookie_sent": false,
+    "authorization_sent": false,
+    "device_identity_sent": false,
+    "cid_sent": false,
+    "redirects_enabled": false,
+    "retries_enabled": false,
+    "response_limit_bytes": 65536,
+    "timeout_seconds": 20,
+    "sdk_compatibility_claimed": false
+  },
+  "response_received": true,
+  "network_request_calls": 1,
+  "watch_events_sent": 0,
+  "impression_events_sent": 0,
+  "reward_reports_sent": 0,
+  "reward_claims_sent": 0,
+  "raw_response_saved": false,
+  "proof_values_saved": false,
+  "http_status": 200,
+  "response_media_type": "application/json",
+  "response_identity_encoded": true,
+  "response_bytes_read": 426,
+  "response_truncated": false,
+  "response_projection": {
+    "http_status": 200,
+    "response_bytes": 426,
+    "json_object": true,
+    "reward_verified": false,
+    "root_type": "object",
+    "status_fields": {
+      "ret": {
+        "type": "null"
+      }
+    },
+    "message": {
+      "type": "null"
+    },
+    "positions_type": "array",
+    "position_count": 0,
+    "ad_count": 0,
+    "ad_structure_complete": true,
+    "verify_str_present": false,
+    "ad_list_types": {},
+    "invalid_position_count": 0,
+    "invalid_ad_count": 0,
+    "ad_object_count": 0
+  },
+  "elapsed_seconds": 0.172,
+  "finished_at": "2026-11-30T13:48:32+08:00"
+}

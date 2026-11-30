@@ -110,7 +110,23 @@ def overview_data(prefix, state, summary=None):
         out["account"] = group.get("name") or config.get("artist_name") or "网易云乐迷团"
         out["detail"] = " · ".join(str(x) for x in (group.get("artist"), me.get("fan_title")) if x) or "乐迷团每日任务与亲密值"
         out["metrics"] = [("乐迷等级", me.get("level", "—")), ("亲密值", me.get("integral", "—")), ("距离升级", me.get("remaining", "—"))]
-        out["tasks"] = [_mission(task) for task in cached.get("missions") or []]
+        out["tasks"] = [_mission({**task, "verified": False}
+                                 if cached.get("missions_verified") is False else task)
+                        for task in cached.get("missions") or []]
+        notices = [str(cached.get("warn") or cached.get("error") or "")]
+        if cached.get("missions_verified") is False and not notices[0]:
+            notices.append("任务列表读取失败，当前显示上次进度，等待核验。")
+        if isinstance(summary, dict):
+            if summary.get("error"):
+                notices.append("上次执行失败：" + str(summary["error"]))
+            elif _num(summary.get("fail")) > 0:
+                notices.append(f"上次执行有 {_num(summary['fail'])} 项任务失败，请查看运行日志。")
+            if _num(summary.get("pending")) > 0:
+                notices.append(f"上次执行有 {_num(summary['pending'])} 项已提交，等待核验；请刷新状态。")
+            if _num(summary.get("partial")) > 0:
+                notices.append(f"上次执行有 {_num(summary['partial'])} 项仅完成部分进度。")
+        if any(notices):
+            out["notice"] = " ".join(text for text in notices if text)
     elif prefix == "/kugou":
         out["account"] = cached.get("nickname") or "酷狗音乐账号"
         out["detail"] = "App 扫码登录用于听歌 / 广告；网页登录用于勋章。"

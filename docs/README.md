@@ -6,9 +6,9 @@ Python 原生桌面工具：聊天记录备份、每日签到、音乐乐迷任�
 
 ## 启动
 
-Windows 双击 **启动.bat**。首次启动会创建 `.venv` 并安装 Python 依赖，失败时会显示原因；环境已就绪时直接打开桌面界面。重复启动会唤起已有窗口。
+Windows 日常使用请双击桌面的 **MultiPlatformToolkit.exe**，直接打开原生界面，不显示 CMD 窗口。首次启动会在后台创建 `.venv` 并安装 Python 依赖；失败会弹窗提示诊断日志位置。重复启动会唤起已有窗口。
 
-也可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\创建应用EXE.ps1`，在桌面生成轻量启动器 `MultiPlatformToolkit.exe`；再运行 `创建桌面快捷方式.ps1` 可更新桌面快捷方式。该 EXE 调用项目内的 `启动.bat`，Python 运行环境和依赖仍由启动脚本管理。
+运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\创建应用EXE.ps1` 可重新生成桌面启动器；需要快捷方式时再运行 `创建桌面快捷方式.ps1`。EXE 直接以无控制台方式调用 `src/bootstrap.py`，不再经过 BAT/CMD；环境检查、安装及启动日志写入 `data/logs/launcher.log`，程序运行日志仍在 `data/logs/app.log`。`启动.bat --verbose` 保留为需要控制台输出的诊断入口。
 
 本机项目主目录为 `D:\PythonApps\MultiPlatformToolkit`，请从此目录启动和继续开发。主要代码位于 `src/`，说明文档位于 `docs/`。
 
@@ -49,7 +49,7 @@ python -m venv .venv
 | 酷狗音乐 | App 二维码登录、网页登录、每日任务与乐迷勋章 |
 | B站大会员 / 小黑盒 | 各平台已有每日任务 |
 | 一键签到 | 微博、贴吧、吾爱破解 |
-| AI 工具 | Trae、Qoder 国内/国际、WorkBuddy、WorkBuddy AI、千问、智谱、豆包、MiniMax、DuMate、LobsterAI；支持 HTTP 签到、本机解密、多账号授权及兼容反代，不启动 AI 软件；能力边界见 docs/modules/ai_checkin/gateway.md |
+| AI 工具 | Trae、Qoder 国内/国际、WorkBuddy、WorkBuddy AI、千问、智谱、豆包、中国移动云盘灵犀、MiniMax、DuMate、LobsterAI；支持 HTTP 签到、本机解密、多账号授权及兼容反代，不启动 AI 软件；能力边界见 docs/modules/ai_checkin/gateway.md |
 | 抖音 / 微博 / B站 / 淘宝 | Python 聊天导出、多账号、本机媒体、离线备份 |
 | 火花续期 | 账号、好友、分组、定时消息和风控配置 |
 | StarSky | 默认读取本地账户后台签到，复用客户端加密请求；兼容窗口点击与 Windows 每日计划 |

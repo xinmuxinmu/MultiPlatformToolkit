@@ -342,10 +342,11 @@ function renderMissions(list){
   el.innerHTML = list.map(m => {
     const kind = classifyClient(m);
     const total = m.total || 0, cur = m.current || 0;
-    const finished = m.status === 'COMPLETED' || (total && cur >= total);
+    const verified = m.verified !== false;
+    const finished = verified && (m.status === 'COMPLETED' || (total && cur >= total));
     if (finished) done++;
     const pct = total ? Math.min(100, cur / total * 100) : (finished ? 100 : 0);
-    const cls = finished ? 'badge ok' : (cur > 0 ? 'badge run' : 'badge');
+    const cls = !verified ? 'badge soft' : finished ? 'badge ok' : (cur > 0 ? 'badge run' : 'badge');
     // 普通任务的 title 是任务名（播放歌曲），subtitle 常为空；
     // 加速任务的 title 反而是「今日加速任务」这种分组名，真名在 subtitle 里。
     const title = m.accelerate
@@ -368,7 +369,7 @@ function renderMissions(list){
       <div class="m-right">
         <span class="m-prog">${cur}/${total || '—'}</span>
         <span class="m-bar"><i style="width:${pct}%"></i></span>
-        <span class="${cls}">${STATUS_MAP[m.status] || m.status || '未开始'}</span>
+        <span class="${cls}">${verified ? (STATUS_MAP[m.status] || m.status || '未开始') : '待核验'}</span>
       </div>
     </div>`;
   }).join('');
@@ -519,7 +520,10 @@ async function poll(){
     const d = await r.json();
     addLogs(d.logs || []);
     running = d.running;
-    $('logStat').textContent = d.running ? '运行中…' : '已结束';
+    const summary = d.summary || {};
+    $('logStat').textContent = d.running ? '运行中…'
+      : summary.error ? '执行失败' : summary.fail ? '有失败项'
+      : summary.pending ? '等待核验' : summary.partial ? '部分完成' : '已结束';
     if (!d.running){
       $('btnRun').disabled = false;
       $('btnRun').textContent = '执行任务';

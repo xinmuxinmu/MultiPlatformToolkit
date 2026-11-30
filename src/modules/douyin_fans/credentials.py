@@ -1,9 +1,11 @@
 """Read an existing, account-bound native circle session without copying it."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import time
 
 
@@ -37,6 +39,11 @@ def load_circle_session(path, *, account_id, expected_uid):
     data = _load_verified_metadata(path, account_id=account_id, expected_uid=expected_uid)
     if data is None:
         return None
+    return _circle_session_from_metadata(data)
+
+
+def _circle_session_from_metadata(data):
+    """Filter one already-bound metadata snapshot to its native host."""
     cookies = []
     rows = data.get("cookies")
     for row in rows if isinstance(rows, list) else ():
@@ -76,6 +83,56 @@ def load_circle_session(path, *, account_id, expected_uid):
             params[key] = value
     return {"cookies": cookies, "headers": headers, "common_params": params,
             "source": "account_bound_native_circle_session"}
+
+
+def resolve_circle_binding(path, accounts):
+    """Resolve only the native file's unique, verified account binding.
+
+    This is independent of the selected Qishui account and of any active
+    Douyin account. Identity and credentials are derived from the same bounded
+    read, so a replaced file cannot mix one account's metadata with another
+    account's cookie jar. The opaque scope changes with the filtered session.
+    """
+    if (not isinstance(path, str) or not path or len(path) > 4096
+            or any(ord(char) < 32 for char in path)
+            or not isinstance(accounts, list)):
+        return None
+    try:
+        source = Path(path)
+        if source.stat().st_size > 1_048_576:
+            return None
+        with source.open("rb") as stream:
+            raw = stream.read(1_048_577)
+        if len(raw) > 1_048_576:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if (not isinstance(data, dict) or data.get("verified") is not True
+            or data.get("identity_match") is not True):
+        return None
+    account_id = data.get("account_id")
+    raw_uid = data.get("uid")
+    if (not isinstance(account_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", account_id)
+            or type(raw_uid) not in (str, int)):
+        return None
+    uid = str(raw_uid)
+    if not re.fullmatch(r"[0-9]{1,32}", uid):
+        return None
+    candidates = [row for row in accounts
+                  if isinstance(row, dict) and row.get("id") == account_id]
+    if (len(candidates) != 1 or not isinstance(candidates[0].get("uid"), str)
+            or candidates[0]["uid"] != uid):
+        return None
+    session = _circle_session_from_metadata(data)
+    if session is None:
+        return None
+    scope_data = {"account_id": account_id, "uid": uid, "session": session}
+    scope = hashlib.sha256(json.dumps(scope_data, sort_keys=True,
+                                     ensure_ascii=False, separators=(",", ":"))
+                           .encode("utf-8")).hexdigest()
+    return {"account_id": account_id, "uid": uid, "session": session, "scope": scope}
 
 
 def _load_store_session(auth_path, store_path, *, account_id, expected_uid,

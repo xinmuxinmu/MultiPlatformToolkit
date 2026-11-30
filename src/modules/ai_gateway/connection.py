@@ -25,10 +25,10 @@ def _public_base_url(base_url):
     return urlunsplit((parts.scheme, authority, path, "", ""))
 
 
-def _usage_note(chat_enabled, enabled_accounts, model_count, single_user_text):
+def _usage_note(chat_enabled, enabled_accounts, model_count, single_user_text, formats, tools_supported):
     notes = []
     if not enabled_accounts:
-        notes.append("当前没有启用账号，请先扫码或导入本机登录态。")
+        notes.append("当前没有启用账号，请先扫码、导入本机登录态或导入反代凭据。")
     if not model_count:
         notes.append("当前模型目录为空，请检查账号登录状态和网络后刷新。")
     if not chat_enabled:
@@ -38,6 +38,12 @@ def _usage_note(chat_enabled, enabled_accounts, model_count, single_user_text):
         notes.append("仅支持单轮纯文本：messages 只能包含一条 user 字符串消息；"
                      "不支持 system、历史消息、tools、图片、max_tokens、temperature。"
                      "IDE 默认 Agent 请求不兼容，请使用普通单轮聊天模式。")
+    elif tools_supported is False:
+        notes.append("支持 OpenAI Chat Completions 纯文本 system/user/assistant 消息，历史消息以文本上下文发送；"
+                     "不支持 tools、工具结果和图片，不兼容 IDE 默认 Agent 请求。"
+                     "思考开关按 reasoning_effort 或 enable_thinking 设置。")
+        if _ANTHROPIC_FORMAT not in formats:
+            notes.append("暂不提供 Anthropic Messages 接入。")
     else:
         notes.append("支持 OpenAI Chat Completions 与 Anthropic Messages 接入；"
                      "tools 与 Agent 兼容性取决于上游模型，未逐项验证。")
@@ -71,11 +77,15 @@ def build_connection_info(base_url, providers, accounts, models):
         if not isinstance(provider_id, str) or not provider_id or provider_id in provider_by_id:
             continue
         capabilities = row.get("capabilities")
-        chat_enabled = isinstance(capabilities, dict) and capabilities.get("chat") is True
+        capabilities = capabilities if isinstance(capabilities, dict) else {}
+        chat_enabled = capabilities.get("chat") is True
         single_user_text = provider_id in _SINGLE_USER_TEXT_PROVIDERS
         formats = [_OPENAI_FORMAT] if chat_enabled else []
-        if chat_enabled and not single_user_text:
+        declared_formats = capabilities.get("api_formats")
+        if (chat_enabled and not single_user_text and
+                (not isinstance(declared_formats, list) or _ANTHROPIC_FORMAT in declared_formats)):
             formats.append(_ANTHROPIC_FORMAT)
+        text_only = single_user_text or capabilities.get("tools_supported") is False
         provider = {
             "id": provider_id,
             "name": row["name"] if isinstance(row.get("name"), str) else provider_id,
@@ -84,8 +94,8 @@ def build_connection_info(base_url, providers, accounts, models):
             "model_count": 0,
             "api_formats": formats,
             "input_mode": "single_user_text" if single_user_text else "messages",
-            "tools_supported": False if single_user_text else None,
-            "agent_compatible": False if single_user_text else None,
+            "tools_supported": False if text_only else None,
+            "agent_compatible": False if text_only else None,
         }
         provider_by_id[provider_id] = provider
         public_providers.append(provider)
@@ -112,7 +122,12 @@ def build_connection_info(base_url, providers, accounts, models):
     for provider in public_providers:
         provider["usage_note"] = _usage_note(
             provider["chat_enabled"], provider["enabled_accounts"],
-            provider["model_count"], provider["input_mode"] == "single_user_text")
+            provider["model_count"], provider["input_mode"] == "single_user_text",
+            provider["api_formats"], provider["tools_supported"])
+        if provider["id"] == "mcloud":
+            provider["usage_note"] += ("兼容客户端附带的 temperature、top_p、max_tokens、max_completion_tokens、"
+                                       "frequency_penalty、presence_penalty、seed；这些参数不传给上游，"
+                                       "采样与输出长度仍采用上游默认值，不保证客户端的输出 token 上限。")
     for model in public_models:
         model["usage_note"] = provider_by_id[model["provider"]]["usage_note"]
 
@@ -147,6 +162,7 @@ def build_connection_info(base_url, providers, accounts, models):
             "普通 OpenAI 客户端使用 Base URL；仅完整接口地址字段使用 Full URL。",
             "API Key 使用本工具生成的统一网关 Key，可通过 Authorization: Bearer 或 x-api-key 发送。",
             "Trae CN 与智谱清言仅支持 OpenAI 单轮纯文本；不兼容 IDE 默认 Agent 请求。",
+            "中国移动云盘支持 OpenAI 纯文本上下文和思考输出，暂不支持工具、图片或 Anthropic Messages。",
             "其他平台的 tools 和 Agent 兼容性取决于上游模型，未逐项验证。",
             "刷新接入信息只查询模型目录；需要手动发送请求才会发起聊天。",
         ],

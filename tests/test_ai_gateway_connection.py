@@ -94,6 +94,25 @@ class ConnectionInfoTests(unittest.TestCase):
             self.assertIn("取决于上游模型", row["usage_note"])
             self.assertIn("未逐项验证", row["usage_note"])
 
+    def test_provider_declared_text_context_limits_and_formats_are_exposed(self):
+        mobile = provider("mcloud")
+        mobile["capabilities"].update(
+            api_formats=["openai-chat-completions"],
+            input_mode="messages", tools_supported=False, agent_compatible=False)
+        info = self.build([mobile], [{"provider": "mcloud", "enabled": True}],
+                          [{"id": "mcloud/deepseek-v4.1-flash"}])
+        for row in info["models"] + info["providers"]:
+            self.assertEqual(row["api_formats"], ["openai-chat-completions"])
+            self.assertEqual(row["input_mode"], "messages")
+            self.assertIs(row["tools_supported"], False)
+            self.assertIs(row["agent_compatible"], False)
+            self.assertIn("不支持 tools", row["usage_note"])
+            self.assertIn("Anthropic Messages", row["usage_note"])
+
+    def test_accounts_without_enabled_credentials_get_platform_neutral_guidance(self):
+        info = self.build([provider("mcloud")])
+        self.assertIn("导入反代凭据", info["providers"][0]["usage_note"])
+
     def test_summary_deduplicates_models_and_only_counts_enabled_accounts(self):
         info = self.build(
             [provider("workbuddy"), provider("trae"), provider("qoder", chat=False)],

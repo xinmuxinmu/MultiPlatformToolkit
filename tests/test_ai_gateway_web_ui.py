@@ -27,11 +27,15 @@ class GatewayWebStaticTests(unittest.TestCase):
         self.assertEqual(len(parser.ids), len(set(parser.ids)))
         for control in ("base", "chatEndpoint", "apiFormat", "modelSearch",
                         "modelProvider", "modelRows", "exampleModel",
-                        "copyExample", "copyCurl", "connectionStatus"):
+                        "copyExample", "copyCurl", "connectionStatus",
+                        "apiKey", "toggleKey", "keyStatus"):
             self.assertIn(control, parser.ids)
         self.assertNotRegex(source, r"\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML")
         self.assertIn("&lt;API_KEY&gt;", source)
         self.assertIn("完整模型 ID", source)
+        self.assertRegex(source, r'id="credentialAuthorization" type="password"')
+        self.assertRegex(source, r'id="apiKey" type="password" readonly autocomplete="off"')
+        self.assertNotIn("api('key','POST'", source)
 
 
 HARNESS = r'''
@@ -54,7 +58,9 @@ class Element {
   close(){this.open=false;}
 }
 const ids={};
-for(const match of html.matchAll(/<([a-z]+)\b[^>]*\bid="([^"]+)"[^>]*>/gi)){ids[match[2]]=new Element(match[1]);}
+for(const match of html.matchAll(/<([a-z]+)\b[^>]*\bid="([^"]+)"[^>]*>/gi)){
+  const element=new Element(match[1]);element.type=match[0].match(/\btype="([^"]+)"/)?.[1]||'';
+  element.readOnly=/\breadonly\b/.test(match[0]);element.disabled=/\bdisabled\b/.test(match[0]);ids[match[2]]=element;}
 ids.apiFormat.value='openai-chat-completions';
 const get=id=>{assert(ids[id],'unknown DOM target '+id);return ids[id];};
 const texts=node=>[node.textContent,...node.children.map(texts)].join(' ');
@@ -72,9 +78,12 @@ const fixture={base_url:'http://127.0.0.1:8765/v1',
   example:{method:'POST',url:'http://127.0.0.1:8765/v1/chat/completions',headers:{Authorization:'Bearer <API_KEY>','Content-Type':'application/json'},body:{model:'trae/Seed',messages:[{role:'user',content:'Reply exactly OK'}],stream:true}}};
 const stateFixture={base_url:fixture.base_url,providers:[
   {id:'trae',name:'Trae CN',capabilities:{chat:true,local_import:true,login:false}},
-  {id:'kimi',name:'Kimi',capabilities:{chat:true,local_import:true,login:true}}],
+  {id:'kimi',name:'Kimi',capabilities:{chat:true,local_import:true,login:true}},
+  {id:'manual-provider',name:'Manual provider',capabilities:{chat:true,credential_import:true}}],
   accounts:[{id:'account-a',provider:'trae',label:'<img src=x onerror=boom>',enabled:true}]};
-const requests=[],clipboard=[],blobs=[];let mode='ok',pending=null;
+const requests=[],clipboard=[],blobs=[];let mode='ok',pending=null,credentialFailure=false,loginHint;
+let keyMode='ok',keyValue='explicitly-requested-test-key',keyPending=[];
+const keyResponse=value=>({ok:true,json:async()=>({api_key:value})});
 const context=vm.createContext({document:{getElementById:get,createElement:tag=>new Element(tag),body:new Element('body')},
   navigator:{clipboard:{writeText:async text=>clipboard.push(text)}},
   Blob:class{constructor(parts,options){this.parts=parts;this.options=options;blobs.push(this);}},
@@ -85,7 +94,13 @@ const context=vm.createContext({document:{getElementById:get,createElement:tag=>
       if(mode==='error')return {ok:false,json:async()=>({error:{message:'offline catalogue unavailable'}})};
       return {ok:true,json:async()=>mode==='empty'?{...fixture,models:[],summary:{model_count:0,chat_provider_count:0,enabled_account_count:0}}:structuredClone(fixture)};}
     if(url.endsWith('/state'))return {ok:true,json:async()=>structuredClone(stateFixture)};
-    if(url.endsWith('/key'))return {ok:true,json:async()=>({api_key:'explicitly-requested-test-key'})};
+    if(url.endsWith('/key')){
+      if(keyMode==='pending')return await new Promise(resolve=>keyPending.push(resolve));
+      if(keyMode==='error')return {ok:false,json:async()=>({error:{message:'server echoed secret-key-in-error'}})};
+      return keyResponse(keyMode==='invalid'?'':keyValue);}
+    if(url.includes('/credentials/'))return {ok:!credentialFailure,json:async()=>credentialFailure?{error:{message:'server echoed Basic private-input-secret'}}:{account:{id:'imported-test'}}};
+    if(url.includes('/login/')&&options.method==='POST')return {ok:true,json:async()=>({id:'qr-test',auth_url:'https://yun.139.com/w/#/qrcLogin?sID=test',qr_data:'data:image/png;base64,offline-test',login_hint:loginHint})};
+    if(url.includes('/login/')&&options.method==='DELETE')return {ok:true,json:async()=>({ok:true})};
     if(url.includes('/accounts/'))return {ok:true,json:async()=>({ok:true})};
     throw new Error('unexpected request '+url);}});
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
@@ -97,15 +112,17 @@ vm.runInContext(source,context);
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for offline web UI checks")
 class GatewayWebJsTests(unittest.TestCase):
-    def run_js(self, checks):
-        script = HARNESS + "\n(async()=>{await settle();\n" + checks + r'''
+    def run_js(self, checks, *, before_load=""):
+        harness = HARNESS.replace("vm.runInContext(source,context);",
+                                  before_load + "\nvm.runInContext(source,context);")
+        script = harness + "\n(async()=>{await settle();\n" + checks + r'''
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
         result = subprocess.run([shutil.which("node"), "-e", script, str(PAGE)],
                                 capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_automatic_load_shows_connection_and_preserves_account_controls_without_key(self):
+    def test_automatic_load_shows_connection_and_initializes_masked_key_once(self):
         self.run_js(r'''
 assert.equal(requests.filter(r=>r.url.endsWith('/connection')).length,1);
 assert.equal(get('base').textContent,fixture.base_url);
@@ -117,11 +134,20 @@ assert.equal(get('modelRows').children.length,3);
 assert.match(texts(get('modelRows')),/<img src=x onerror=boom>/);
 assert.match(texts(get('accounts')),/<img src=x onerror=boom>/);
 assert.equal(get('login').disabled,true);assert.equal(get('import').disabled,false);
+assert.equal(get('apiKey').value,keyValue);assert.equal(get('apiKey').type,'password');
+assert.equal(get('apiKey').readOnly,true);assert.equal(get('toggleKey').disabled,false);
+assert.match(get('keyStatus').textContent,/已准备好/);assert.equal(clipboard.length,0);
+assert(!Object.values(ids).map(texts).join(' ').includes(keyValue));
+assert(!run('JSON.stringify(state)').includes(keyValue));
+assert(!run('JSON.stringify(connection)').includes(keyValue));
+assert(!run('JSON.stringify(exampleRequest())').includes(keyValue));
 get('platform').value='kimi';get('platform').onchange();assert.equal(get('login').disabled,false);
 const accountAction=get('accounts').children[0].children.at(-1).children[0];
 await accountAction.onclick();
 assert(requests.some(r=>r.url.endsWith('/accounts/account-a')&&r.options.method==='PATCH'));
-assert.equal(keyRequests().length,0);
+assert.equal(keyRequests().length,1);
+await run('load()');await get('models').onclick();assert.equal(keyRequests().length,1);
+assert(keyRequests().every(request=>request.options.method==='GET'));
 ''')
 
     def test_search_platform_and_format_filters_select_compatible_full_ids(self):
@@ -140,7 +166,86 @@ const request=run('exampleRequest()');assert.equal(request.body.max_tokens,256);
 assert.equal(request.headers['x-api-key'],'<API_KEY>');
 get('modelSearch').value='nothing-matches';get('modelSearch').oninput();
 assert.match(texts(get('modelRows')),/没有匹配/);assert.equal(get('copyExample').disabled,true);
-assert.equal(keyRequests().length,0);
+assert.equal(keyRequests().length,1);
+''')
+
+    def test_qr_login_shows_provider_hint_and_resets_to_other_platform_default(self):
+        self.run_js(r'''
+get('platform').value='kimi';get('platform').onchange();
+loginHint='请使用中国移动云盘 App 或微信扫码，并在手机上确认登录。';
+await get('login').onclick();assert.equal(get('dialog').open,true);
+assert.equal(get('loginHint').textContent,loginHint);
+assert.equal(get('url').value,'https://yun.139.com/w/#/qrcLogin?sID=test');
+await get('close').onclick();assert.equal(get('dialog').open,false);
+assert(requests.some(r=>r.url.endsWith('/login/qr-test')&&r.options.method==='DELETE'));
+loginHint=undefined;await get('login').onclick();
+assert.equal(get('loginHint').textContent,'用手机扫描后完成平台授权。每次授权添加一个账号。');
+await get('close').onclick();assert.equal(keyRequests().length,1);
+''')
+
+    def test_credential_import_is_capability_driven_and_refreshes_accounts_and_models(self):
+        self.run_js(r'''
+assert.equal(get('credentials').hidden,true);assert.equal(get('credentials').disabled,true);
+get('platform').value='manual-provider';get('platform').onchange();
+assert.equal(get('credentials').hidden,false);assert.equal(get('credentials').disabled,false);
+get('credentials').onclick();assert.equal(get('credentialDialog').open,true);
+get('credentialAuthorization').value=' Basic private-input-secret ';get('credentialUserId').value=' user-a ';
+const priorState=requests.filter(r=>r.url.endsWith('/state')).length,priorModels=requests.filter(r=>r.url.endsWith('/connection')).length;
+await get('credentialSubmit').onclick();
+const request=requests.find(r=>r.url.includes('/credentials/'));
+assert(request.url.endsWith('/credentials/manual-provider'));assert.equal(request.options.method,'POST');
+assert.deepEqual(JSON.parse(request.options.body),{authorization:'Basic private-input-secret',user_id:'user-a'});
+assert.equal(requests.filter(r=>r.url.endsWith('/state')).length,priorState+1);
+assert.equal(requests.filter(r=>r.url.endsWith('/connection')).length,priorModels+1);
+assert.equal(get('credentialDialog').open,false);assert.equal(get('credentialAuthorization').value,'');
+assert.equal(get('credentialUserId').value,'');assert.equal(get('credentialFile').value,'');
+assert.equal(keyRequests().length,1);
+''')
+
+    def test_credential_config_only_submits_selected_fields_and_cancel_clears_secrets(self):
+        self.run_js(r'''
+get('platform').value='manual-provider';get('platform').onchange();get('credentials').onclick();
+get('credentialFile').files=[{size:200,text:async()=>JSON.stringify({authorization:'Basic config-secret',account:'a',realToken:'t',userId:'u',baseUrl:'https://untrusted.invalid',apiKey:'unrelated-secret',extra:{ignore:true}})}];
+await get('credentialFile').onchange();assert.equal(get('credentialAuthorization').value,'Basic config-secret');
+await get('credentialSubmit').onclick();
+const body=JSON.parse(requests.find(r=>r.url.includes('/credentials/')).options.body);
+assert.deepEqual(body,{authorization:'Basic config-secret',account:'a',realToken:'t',user_id:'u'});
+assert(!JSON.stringify(body).includes('unrelated-secret'));assert.equal(run('Object.keys(credentialConfig).length'),0);
+get('credentials').onclick();get('credentialAuthorization').value='Basic cancel-secret';get('credentialUserId').value='cancel-user';
+get('credentialCancel').onclick();assert.equal(get('credentialAuthorization').value,'');assert.equal(get('credentialUserId').value,'');
+assert.equal(get('credentialFile').value,'');assert.equal(run('Object.keys(credentialConfig).length'),0);
+get('credentials').onclick();assert.equal(get('credentialAuthorization').value,'');get('credentialCancel').onclick();
+''')
+
+    def test_credential_errors_never_show_input_or_server_echo_and_allow_retry(self):
+        self.run_js(r'''
+get('platform').value='manual-provider';get('platform').onchange();get('credentials').onclick();
+await get('credentialSubmit').onclick();assert(!requests.some(r=>r.url.includes('/credentials/')));
+get('credentialFile').files=[{size:20,text:async()=>'{"authorization":"Basic broken-secret'}];
+await get('credentialFile').onchange();assert.match(get('credentialStatus').textContent,/配置文件无效/);
+assert(!get('credentialStatus').textContent.includes('broken-secret'));
+get('credentialAuthorization').value='Basic private-input-secret';credentialFailure=true;
+await get('credentialSubmit').onclick();assert.match(get('credentialStatus').textContent,/凭据导入失败/);
+assert(!get('credentialStatus').textContent.includes('private-input-secret'));
+assert.equal(get('credentialAuthorization').value,'');assert.equal(get('credentialSubmit').disabled,false);
+assert.equal(get('credentialDialog').open,true);assert.equal(keyRequests().length,1);
+get('credentialDialog').oncancel({preventDefault(){}});assert.equal(get('credentialDialog').open,false);
+''')
+
+    def test_bom_config_loads_and_cleared_inputs_do_not_reuse_config_values(self):
+        self.run_js(r'''
+get('platform').value='manual-provider';get('platform').onchange();get('credentials').onclick();
+get('credentialFile').files=[{size:200,text:async()=>String.fromCharCode(0xFEFF)+JSON.stringify({authorization:'Basic old-authorization',account:'fallback-account',realToken:'fallback-token',userId:'old-user'})}];
+await get('credentialFile').onchange();assert.equal(get('credentialAuthorization').value,'Basic old-authorization');
+assert.equal(get('credentialUserId').value,'old-user');
+get('credentialAuthorization').value='';get('credentialUserId').value='';await get('credentialSubmit').onclick();
+assert.deepEqual(JSON.parse(requests.find(r=>r.url.includes('/credentials/')).options.body),{account:'fallback-account',realToken:'fallback-token'});
+get('credentials').onclick();
+get('credentialFile').files=[{size:70,text:async()=>JSON.stringify({authorization:'Basic old-only-authorization',userId:'old-user'})}];
+await get('credentialFile').onchange();get('credentialAuthorization').value='';get('credentialUserId').value='';
+const count=requests.filter(r=>r.url.includes('/credentials/')).length;await get('credentialSubmit').onclick();
+assert.equal(requests.filter(r=>r.url.includes('/credentials/')).length,count);assert.match(get('credentialStatus').textContent,/请粘贴完整 Basic/);
+get('credentialCancel').onclick();
 ''')
 
     def test_server_preferred_example_is_used_when_current_selection_disappears(self):
@@ -148,7 +253,7 @@ assert.equal(keyRequests().length,0);
 fixture.example.body.model='kimi/alpha';run("selectedModelId=''");await run('loadConnection()');
 assert.equal(get('exampleModel').value,'kimi/alpha');
 assert.equal(run('exampleRequest()').body.model,'kimi/alpha');
-assert.equal(keyRequests().length,0);
+assert.equal(keyRequests().length,1);
 ''')
 
     def test_copy_examples_keep_placeholder_key_and_follow_selected_model(self):
@@ -159,24 +264,120 @@ await get('copyExample').onclick();assert.equal(JSON.parse(clipboard.at(-1)).mod
 await get('copyCurl').onclick();const curl=clipboard.at(-1);
 assert(curl.includes('Bearer <API_KEY>'));assert(curl.includes('kimi/alpha'));
 assert(curl.includes(String.fromCharCode(92,10)));assert(!curl.includes('explicitly-requested-test-key'));
-assert.equal(keyRequests().length,0);
+assert.equal(keyRequests().length,1);
 assert.equal(run('shellQuote("a\'b")'),"'a'\"'\"'b'");
 await get('copyBase').onclick();assert.equal(clipboard.at(-1),fixture.base_url);
 await get('copyEndpoint').onclick();assert.equal(clipboard.at(-1),fixture.endpoints.chat_completions);
-await get('key').onclick();assert.equal(keyRequests().length,1);
+await get('key').onclick();assert.equal(keyRequests().length,2);
 assert.equal(clipboard.at(-1),'explicitly-requested-test-key');
 assert(!Object.values(ids).map(texts).join(' ').includes('explicitly-requested-test-key'));
 ''')
 
     def test_export_preserves_legacy_fields_and_adds_connection_metadata(self):
         self.run_js(r'''
-assert.equal(keyRequests().length,0);await get('export').onclick();
-assert.equal(keyRequests().length,1);const saved=JSON.parse(blobs.at(-1).parts.join(''));
+assert.equal(keyRequests().length,1);await get('export').onclick();
+assert.equal(keyRequests().length,2);const saved=JSON.parse(blobs.at(-1).parts.join(''));
 assert.equal(saved.base_url,fixture.base_url);assert.equal(saved.api_key,'explicitly-requested-test-key');
 assert.deepEqual(saved.models,fixture.models.map(model=>model.id));
 assert.equal(saved.connection.endpoints.messages,fixture.endpoints.messages);
 assert.equal(saved.connection.models[0].agent_compatible,false);
 assert.equal(saved.connection.example.headers.Authorization,'Bearer <API_KEY>');
+''')
+
+    def test_key_initialization_shows_preparing_without_touching_clipboard(self):
+        self.run_js(r'''
+assert.equal(keyRequests().length,1);assert.equal(get('apiKey').value,'');
+assert.equal(get('apiKey').type,'password');assert.equal(get('toggleKey').disabled,true);
+assert.match(get('keyStatus').textContent,/正在准备/);assert.equal(clipboard.length,0);
+await get('models').onclick();assert.equal(keyRequests().length,1);
+keyPending[0](keyResponse('prepared-key'));await settle();
+assert.equal(get('apiKey').value,'prepared-key');assert.equal(get('apiKey').type,'password');
+assert.equal(get('toggleKey').disabled,false);assert.match(get('keyStatus').textContent,/已准备好/);
+assert.equal(clipboard.length,0);assert(!texts(get('keyStatus')).includes('prepared-key'));
+''', before_load="keyMode='pending';")
+
+    def test_failed_initial_key_load_is_visible_and_copy_retries_current_key(self):
+        self.run_js(r'''
+assert.equal(keyRequests().length,1);assert.equal(get('apiKey').value,'');
+assert.equal(get('toggleKey').disabled,true);assert.match(get('keyStatus').textContent,/读取失败.*复制 API Key.*重试/);
+assert(!get('keyStatus').textContent.includes('secret-key-in-error'));assert.equal(clipboard.length,0);
+await run('load()');await get('models').onclick();assert.equal(keyRequests().length,1);
+keyMode='ok';keyValue='retried-current-key';await get('key').onclick();
+assert.equal(keyRequests().length,2);assert.equal(clipboard.at(-1),keyValue);
+assert.equal(get('apiKey').value,keyValue);assert.equal(get('apiKey').type,'password');
+assert.equal(get('toggleKey').disabled,false);assert.match(get('keyStatus').textContent,/已准备好/);
+assert.equal(get('status').textContent,'API Key 已复制');
+assert(!Object.values(ids).map(texts).join(' ').includes(keyValue));
+''', before_load="keyMode='error';")
+
+    def test_key_visibility_toggle_and_copy_refresh_keep_the_secret_out_of_guidance(self):
+        self.run_js(r'''
+assert.equal(get('apiKey').type,'password');get('toggleKey').onclick();
+assert.equal(get('apiKey').type,'text');assert.equal(get('toggleKey').textContent,'隐藏');
+assert.equal(get('toggleKey').attributes['aria-pressed'],'true');
+get('toggleKey').onclick();assert.equal(get('apiKey').type,'password');
+assert.equal(get('toggleKey').textContent,'显示');assert.equal(keyRequests().length,1);
+get('toggleKey').onclick();keyValue='new-current-key';await get('key').onclick();
+assert.equal(keyRequests().length,2);assert.equal(get('apiKey').value,keyValue);
+assert.equal(get('apiKey').type,'password');assert.equal(get('toggleKey').textContent,'显示');
+assert.equal(get('toggleKey').attributes['aria-pressed'],'false');assert.equal(clipboard.at(-1),keyValue);
+for(const id of ['keyHelp','keyStatus','clientGuidance','requestExample','status'])assert(!texts(get(id)).includes(keyValue));
+assert(!run('JSON.stringify(state)').includes(keyValue));assert(!run('JSON.stringify(connection)').includes(keyValue));
+assert(!run('JSON.stringify(exampleRequest())').includes(keyValue));
+assert(keyRequests().every(request=>request.options.method==='GET'));
+''')
+
+    def test_copy_failure_clears_stale_key_and_invalid_responses_never_copy(self):
+        self.run_js(r'''
+for(const failureMode of ['error','invalid']){
+  keyMode=failureMode;await get('key').onclick();
+  assert.equal(get('apiKey').value,'');assert.equal(get('apiKey').type,'password');
+  assert.equal(get('toggleKey').disabled,true);assert.match(get('keyStatus').textContent,/读取失败/);
+  assert.equal(clipboard.length,0);assert(!get('status').textContent.includes('secret-key-in-error'));
+}
+assert.equal(keyRequests().length,3);keyMode='ok';keyValue='retry-after-copy-failure';
+await get('key').onclick();assert.equal(keyRequests().length,4);assert.equal(clipboard.at(-1),keyValue);
+assert.equal(get('apiKey').value,keyValue);assert.equal(get('apiKey').type,'password');
+''')
+
+    def test_malformed_keys_are_rejected_without_copy_and_retry_preserves_exact_valid_key(self):
+        self.run_js(r'''
+const malformed=['',' ','mpt- key',' mpt-key','mpt-key ','mpt-\nkey','x'.repeat(4097),
+  ...Array.from({length:33},(_,code)=>'mpt-'+String.fromCharCode(code)+'key'),'mpt-'+String.fromCharCode(127)+'key'];
+for(const value of malformed){
+  keyValue=value;await get('key').onclick();
+  assert.equal(get('apiKey').value,'');assert.equal(get('apiKey').type,'password');
+  assert.equal(get('toggleKey').disabled,true);assert.match(get('keyStatus').textContent,/读取失败/);
+  assert.equal(clipboard.length,0);
+}
+keyValue='x'.repeat(4096);await get('key').onclick();
+assert.equal(get('apiKey').value,keyValue);assert.equal(clipboard.at(-1),keyValue);
+keyValue='mpt-exact-retry-key';await get('key').onclick();
+assert.equal(get('apiKey').value,keyValue);assert.equal(get('apiKey').type,'password');
+assert.equal(clipboard.at(-1),keyValue);assert.equal(clipboard.length,2);
+assert.equal(get('toggleKey').disabled,false);assert.match(get('keyStatus').textContent,/已准备好/);
+''')
+
+    def test_stale_initialization_response_cannot_replace_a_later_copy_result(self):
+        self.run_js(r'''
+assert.equal(keyPending.length,1);const copying=get('key').onclick();await settle();
+assert.equal(keyPending.length,2);assert.equal(keyRequests().length,2);
+keyPending[1](keyResponse('newer-copy-key'));await copying;
+assert.equal(get('apiKey').value,'newer-copy-key');assert.deepEqual(clipboard,['newer-copy-key']);
+keyPending[0](keyResponse('stale-initial-key'));await settle();
+assert.equal(get('apiKey').value,'newer-copy-key');assert.equal(get('apiKey').type,'password');
+assert.deepEqual(clipboard,['newer-copy-key']);assert.equal(get('status').textContent,'API Key 已复制');
+assert.match(get('keyStatus').textContent,/已准备好/);
+''', before_load="keyMode='pending';")
+
+    def test_earlier_copy_response_cannot_override_newer_key_or_copy_again(self):
+        self.run_js(r'''
+keyMode='pending';const earlier=get('key').onclick();await settle();
+const newer=get('key').onclick();await settle();assert.equal(keyPending.length,2);
+keyPending[1](keyResponse('latest-copy-key'));await newer;
+keyPending[0](keyResponse('older-copy-key'));await earlier;
+assert.equal(get('apiKey').value,'latest-copy-key');assert.deepEqual(clipboard,['latest-copy-key']);
+assert.equal(get('status').textContent,'API Key 已复制');assert.match(get('keyStatus').textContent,/已准备好/);
 ''')
 
     def test_loading_empty_and_error_states_disable_invalid_copy_and_export(self):
@@ -190,7 +391,7 @@ mode='error';await get('models').onclick();
 assert.match(get('connectionStatus').textContent,/加载失败.*offline catalogue unavailable/);
 assert.equal(get('modelStatus').textContent,'模型目录加载失败');
 assert.equal(get('export').disabled,true);assert.equal(get('copyEndpoint').disabled,true);
-await get('export').onclick();assert.equal(keyRequests().length,0);
+await get('export').onclick();assert.equal(keyRequests().length,1);
 assert.equal(blobs.length,0);
 ''')
 

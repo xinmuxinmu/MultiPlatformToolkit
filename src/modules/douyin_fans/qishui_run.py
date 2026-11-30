@@ -1,0 +1,409 @@
+"""Bounded, explicitly started daily music tasks using the existing safe jobs.
+
+The run owns no credentials and never fabricates task progress.  A verified
+native API/TASK session and comparable official counters are required before
+any child job, and an uncertain child never turns into an automatic retry.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
+import math
+import os
+from pathlib import Path
+import re
+import stat
+
+from . import qishui, qishui_actions, qishui_jobs, qishui_listening_jobs
+from . import qishui_login, qishui_share_jobs
+
+DEFAULT_COMMENT = "只愿菌心似我心，定不负相思意！"
+DEFAULT_RECIPIENT = "nono"
+PREFERRED_TRACK = "心字拼图"
+_FORMAT = "qishui_run_v1"
+_TZ = timezone(timedelta(hours=8))
+_INPUTS = {"request_id", "text", "recipient_name", "comment_track_id",
+           "share_track_id", "listening_track_id"}
+_FIELDS = ("request_id", "status", "stage", "message", "observed_date",
+           "steps_completed", "comment_completed", "share_completed", "listening_seconds",
+           "comment_total", "share_total", "listening_total", "active_listening_request_id",
+           "task_complete", "created_at", "updated_at")
+_TERMINAL = {"run_complete", "run_blocked", "run_unconfirmed", "run_stopped"}
+_TASKS = {"comment": (11004, 4), "share": (11005, 2), "listening": (11003, 1200)}
+_MAX_LISTEN_SEGMENTS = 240  # 1200 seconds / the child player's 5-second minimum.
+_MAX_MEASURED_PLAYBACK_SECONDS = 1800
+
+
+class _Blocked(ValueError):
+    pass
+
+
+class _Stopped(_Blocked):
+    pass
+
+
+def _now():
+    return datetime.now(_TZ)
+
+
+def validate_run_request(value):
+    if not isinstance(value, dict) or set(value) != _INPUTS:
+        raise ValueError("开始任务需要请求标识、评论、接收人和三项歌曲选择。")
+    identifier = value.get("request_id")
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", identifier):
+        raise ValueError("开始任务的请求标识无效。")
+    qishui_actions.validate_comment("1", value.get("text"))
+    name = value.get("recipient_name")
+    if (not isinstance(name, str) or not 1 <= len(name) <= 80 or name != name.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise ValueError("请填写本次明确的接收会话名称。")
+    for key in ("comment_track_id", "share_track_id", "listening_track_id"):
+        if not isinstance(value.get(key), str) or (value[key] and not re.fullmatch(r"[1-9][0-9]{0,31}", value[key])):
+            raise ValueError("歌曲选择无效；留空可使用目标歌手的实时默认歌曲。")
+    return dict(value)
+
+
+def _counts(listed):
+    if not isinstance(listed, dict) or listed.get("ok") is not True or not qishui_jobs._fresh_task(listed):
+        raise _Blocked("尚未读到今天有效的官方任务，请登录有效的汽水任务会话后重试。")
+    rows = listed.get("tasks")
+    if not isinstance(rows, list):
+        raise _Blocked("官方任务列表尚未确认，未开始执行。")
+    out = {}
+    for name, (task_type, expected) in _TASKS.items():
+        matches = [r for r in rows if isinstance(r, dict)
+                   and type(r.get("api_task_type")) is int and r["api_task_type"] == task_type]
+        progress = matches[0].get("progress") if len(matches) == 1 else None
+        if not isinstance(progress, dict):
+            raise _Blocked("评论、转发和听歌任务尚未得到唯一确认，未追加操作。")
+        a, b = progress.get("completed_num"), progress.get("total_num")
+        if (type(a) is not int or type(b) is not int or b != expected or not 0 <= a <= 86400
+                or name != "listening" and a > b):
+            raise _Blocked("官方任务数量与本次免费任务范围不一致，未追加操作。")
+        out[name] = (a, b)
+    return out
+
+
+def _tracks(content, config, preferred):
+    tracks = qishui_share_jobs._tracks(content, config)
+    unique = {}
+    for row in tracks:
+        unique.setdefault(row["id"], row)
+    tracks = list(unique.values())
+    if not tracks:
+        raise _Blocked("实时目录没有可确认的目标歌手歌曲，未开始执行。")
+    if preferred and preferred not in unique:
+        raise _Blocked("默认歌曲已不在本次目标歌手目录中，请重新选择后开始。")
+    return sorted(tracks, key=lambda r: (r["id"] != preferred if preferred else r["name"] != PREFERRED_TRACK,
+                                          r["name"] != PREFERRED_TRACK))
+
+
+def _glob(root, pattern):
+    # pathlib.glob suppresses some scandir errors. Traverse these fixed, shallow
+    # patterns explicitly so an unreadable scope cannot hide a reservation.
+    parts = pattern.split("/")
+    if len(parts) not in (2, 3) or parts[0] != "*":
+        raise _Blocked("历史执行记录的查找范围无效，已停止。")
+    directories, found, inspected = [Path(root)], [], 0
+    try:
+        for level, component in enumerate(parts):
+            next_directories = []
+            for directory in directories:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        inspected += 1
+                        if inspected > 5000:
+                            raise _Blocked("历史执行记录过多，尚未完成防重核对，已停止。")
+                        if not fnmatchcase(entry.name.casefold(), component.casefold()):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if (stat.S_ISLNK(info.st_mode)
+                                or getattr(info, "st_file_attributes", 0) & 0x400):
+                            raise _Blocked("历史执行记录包含链接或重解析目录，已停止防止漏检。")
+                        if level == len(parts) - 1:
+                            if not stat.S_ISREG(info.st_mode):
+                                raise _Blocked("历史执行记录类型无法核对，已停止。")
+                            found.append(Path(entry.path))
+                        elif stat.S_ISDIR(info.st_mode):
+                            next_directories.append(Path(entry.path))
+            directories = next_directories
+    except OSError:
+        raise _Blocked("历史执行记录无法核对，已停止以避免重复操作。") from None
+    return found
+
+
+def _comment_used(root, track_id, text):
+    fingerprint = qishui_jobs._digest([track_id, text])
+    return bool(_glob(root, "*/reserved-" + fingerprint + ".json")
+                or (Path(root) / "runs-v1" / ("comment-reserved-" + fingerprint + ".json")).exists())
+
+
+def _share_used(root, track_id, conversation_id):
+    fingerprint = qishui_jobs._digest([track_id, conversation_id])
+    return bool(_glob(root, "*/share/reserved-" + fingerprint + ".json")
+                or (Path(root) / "runs-v1" / ("share-reserved-" + fingerprint + ".json")).exists())
+
+
+def _reserve(root, kind, fingerprint, request_id):
+    try:
+        qishui_jobs._write(Path(root) / "runs-v1" / (kind + "-reserved-" + fingerprint + ".json"),
+                           {"request_id": request_id}, exclusive=True)
+    except FileExistsError:
+        raise _Blocked("相同内容已有执行意图，已阻止重复操作；请更新原结果。") from None
+
+
+def _uncertain_listening(root, tracks, today):
+    for path in _glob(root, "*/listening-v1/listening-job-*.json"):
+        try:
+            record = qishui_jobs._read(path)
+        except ValueError:
+            raise _Blocked("原听歌记录无法核对，请先更新原结果；未追加播放。") from None
+        if not record or record.get("track_id") not in tracks:
+            continue
+        if record.get("observed_date") not in (None, today):
+            continue
+        active = record.get("status") in {"listening_preparing", "listening_playing", "listening_reporting"}
+        unresolved = (record.get("ambiguous") is True or record.get("accepted") is True
+                      and record.get("task_counter_increased") is not True and record.get("task_complete") is not True)
+        if active or unresolved:
+            raise _Blocked("有尚未确认结果的原听歌请求，请先更新原结果；未用新请求补播。")
+
+
+def _bundle(record, latest):
+    job = {k: record[k] for k in _FIELDS if k in record}
+    return {**latest, "run_job": job, "result": {"status": record["status"],
+            "verified": False, "message": record["message"], "run_job": job}}
+
+
+def run(config, payload, *, journal_root, on_update=None, execution_allowed=None):
+    """Own one process-wide journal lock, including across replaced sessions."""
+    payload = validate_run_request(payload)
+    try:
+        with qishui_listening_jobs._process_lock(Path(journal_root) / "runs-v1"):
+            return _run(config, payload, journal_root=journal_root, on_update=on_update,
+                        execution_allowed=execution_allowed)
+    except qishui_listening_jobs._Blocked:
+        return _bundle({"request_id": payload["request_id"], "status": "run_blocked",
+            "stage": "preflight", "task_complete": False, "active_listening_request_id": "",
+            "message": "已有一键任务正在执行，请先停止或等待结果；未重复开始。"},
+            {"content": {}, "listed": {}, "attempts": []})
+
+
+def _run(config, payload, *, journal_root, on_update=None, execution_allowed=None):
+    """Run only the remaining official 4/2/1200 tasks, never retry a send."""
+    payload = validate_run_request(payload)
+    root = Path(journal_root)
+    signature = qishui_jobs._digest([payload, config.get("qishui_artist_id"),
+        config.get("qishui_anchor_uid"), config.get("qishui_room_id") or "0"])
+    path = root / "runs-v1" / ("run-" + qishui_jobs._digest(payload["request_id"]) + ".json")
+    latest = {"content": {}, "listed": {}, "attempts": []}
+    old = qishui_jobs._read(path)
+    if old is not None:
+        if (old.get("format") != _FORMAT or old.get("payload_hash") != signature
+                or old.get("request_id") != payload["request_id"]):
+            raise ValueError("相同开始请求不能替换任务内容或目标。")
+        if old.get("status") not in _TERMINAL:
+            old = {**old, "status": "run_unconfirmed", "active_listening_request_id": "",
+                   "message": "此开始请求已有执行意图，未重新执行；请核对原任务结果。"}
+        return _bundle(old, latest)
+    timestamp = _now().isoformat(timespec="seconds")
+    record = {"format": _FORMAT, "request_id": payload["request_id"], "payload_hash": signature,
+              "status": "run_preflight", "stage": "preflight", "message": "正在核对登录、今日任务及默认歌曲。",
+              "observed_date": None, "steps_completed": 0, "task_complete": False,
+              "active_listening_request_id": "", "created_at": timestamp, "updated_at": timestamp}
+    try:
+        qishui_jobs._write(path, record, exclusive=True)
+    except FileExistsError:
+        return _bundle({**record, "status": "run_unconfirmed",
+                        "message": "此开始请求已登记，未重复执行。"}, latest)
+
+    def save():
+        record["updated_at"] = _now().isoformat(timespec="seconds")
+        qishui_jobs._write(path, record)
+        if on_update is not None:
+            try:
+                on_update(_bundle(record, latest))
+            except Exception:
+                pass
+
+    def permitted():
+        return (config.get("qishui_execution_enabled") is True
+                and qishui_jobs._execution_permitted(execution_allowed))
+
+    def check():
+        if not permitted():
+            raise _Stopped("执行已停止或登录与目标发生变化，未追加任务。")
+        if record["observed_date"] is not None and record["observed_date"] != _now().date().isoformat():
+            raise _Stopped("日期已变化，本次任务已停止；未追加或补报操作。")
+
+    def accept(bundle):
+        for key in ("content", "listed", "comment_job", "share_job", "listening_job"):
+            if bundle.get(key):
+                latest[key] = bundle[key]
+        latest["attempts"] = (latest["attempts"] + list(bundle.get("attempts") or []))[-500:]
+
+    def observe(listed):
+        counts = _counts(listed)
+        if record["observed_date"] not in (None, listed["observed_date"]):
+            raise _Stopped("官方任务日期已变化，未追加操作。")
+        record["observed_date"] = listed["observed_date"]
+        record.update(comment_completed=counts["comment"][0], comment_total=counts["comment"][1],
+                      share_completed=counts["share"][0], share_total=counts["share"][1],
+                      listening_seconds=counts["listening"][0], listening_total=counts["listening"][1])
+        latest["listed"] = listed
+        return counts
+
+    issues = []
+    uncertain = False
+    measured_playback = 0.0
+    try:
+        check()
+        if config.get("provider") != "qishui":
+            raise _Blocked("请保存汽水音乐模式后再开始免费任务。")
+        session = qishui_share_jobs._session(config)
+        checked = qishui_login._check(session, config)
+        if not all(checked.get(k) is True for k in ("connected", "api_available", "tasks_available")):
+            raise _Blocked("汽水 API 与今日任务登录尚未同时通过检查；请更新有效任务会话后再开始。")
+        check()
+        listed = qishui_share_jobs._tasks(config, session)
+        counts = observe(listed)
+        latest["attempts"].extend(listed.get("attempts") or [])
+        if all(a >= b for a, b in counts.values()):
+            record.update(status="run_complete", stage="complete", task_complete=True,
+                          message="官方今日评论、转发和听歌任务均已完成，没有重复执行。")
+            save()
+            return _bundle(record, latest)
+        content = qishui_share_jobs._content(config, session)
+        latest["content"] = content
+        latest["attempts"].extend(content.get("attempts") or [])
+        ordered = {kind: _tracks(content, config, payload[kind + "_track_id"])
+                   for kind in ("comment", "share", "listening")
+                   if counts[kind][0] < counts[kind][1]}
+        record.update(status="run_running", message="已核对今日任务，正在依次执行尚未完成的免费任务。")
+        save()
+        for kind in ("comment", "share", "listening"):
+            check()
+            record["stage"] = kind
+            save()
+            before = counts[kind][0]
+            if before >= counts[kind][1]:
+                continue
+            try:
+                if kind == "listening":
+                    _uncertain_listening(root, {r["id"] for r in ordered[kind]}, record["observed_date"])
+                budget = {"comment": 4, "share": 2, "listening": _MAX_LISTEN_SEGMENTS}[kind]
+                for index in range(budget):
+                    check()
+                    # A fresh independent read also prevents a delayed prior
+                    # completion from causing an unnecessary next action.
+                    previous = counts[kind][0]
+                    listed = qishui_share_jobs._tasks(config, session)
+                    counts = observe(listed)
+                    if counts[kind][0] < previous:
+                        raise _Blocked("官方进度倒退，未追加操作；请更新原结果。")
+                    if counts[kind][0] >= counts[kind][1]:
+                        break
+                    child_id = "run_" + qishui_jobs._digest([payload["request_id"], kind, index])[:48]
+                    old_count = counts[kind][0]
+                    if kind == "comment":
+                        candidates = [r for r in ordered[kind] if not _comment_used(root, r["id"], payload["text"])]
+                        if not candidates:
+                            raise _Blocked("评论默认内容已用于这些歌曲，未重发历史评论；请修改内容或核对原结果。")
+                        track = candidates[0]["id"]
+                        _reserve(root, kind, qishui_jobs._digest([track, payload["text"]]), child_id)
+                        child = qishui_jobs.execute_comment(config, {"request_id": child_id,
+                            "track_id": track, "text": payload["text"]}, journal_root=root, execution_allowed=permitted)
+                    elif kind == "share":
+                        prepared = qishui_share_jobs.prepare_share(config, journal_root=root)
+                        accept(prepared)
+                        selection = prepared.get("share_prepare") or {}
+                        matches = [r for r in selection.get("recipients", [])
+                                   if r.get("label") == payload["recipient_name"]]
+                        if selection.get("available") is not True or len(matches) != 1:
+                            raise _Blocked("没有找到名称精确匹配且唯一的指定接收会话，未转发给其他人。")
+                        valid = {r["id"] for r in selection.get("tracks", [])}
+                        base = {"request_id": child_id, "selection_id": selection["selection_id"],
+                                "recipient_key": matches[0]["key"]}
+                        candidates = []
+                        for row in ordered[kind]:
+                            if row["id"] not in valid:
+                                continue
+                            candidate = {**base, "track_id": row["id"]}
+                            private = qishui_share_jobs._selection(config, candidate, root)
+                            if not _share_used(root, row["id"], private["conversation_id"]):
+                                candidates.append((candidate, private["conversation_id"]))
+                        if not candidates:
+                            raise _Blocked("这些歌曲向指定会话已有转发记录，未重复发送。")
+                        child_payload, conversation = candidates[0]
+                        _reserve(root, kind, qishui_jobs._digest([child_payload["track_id"], conversation]), child_id)
+                        child = qishui_share_jobs.execute_share(config, child_payload, journal_root=root, execution_allowed=permitted)
+                    else:
+                        track = ordered[kind][index % len(ordered[kind])]["id"]
+                        record["active_listening_request_id"] = child_id
+                        save()
+                        def listening_update(value):
+                            accept(value)
+                            save()
+                        child = qishui_listening_jobs.execute_listening(config,
+                            {"request_id": child_id, "track_id": track}, journal_root=root,
+                            on_update=listening_update, execution_allowed=permitted)
+                        record["active_listening_request_id"] = ""
+                    accept(child)
+                    record["steps_completed"] += 1
+                    job = child.get({"comment": "comment_job", "share": "share_job", "listening": "listening_job"}[kind]) or {}
+                    if job.get("ambiguous") is True:
+                        uncertain = True
+                    try:
+                        counts = observe(child.get("listed") or {})
+                    except _Blocked:
+                        uncertain = True
+                        raise _Blocked("本项原回执已保留，但官方同日进度未能确认；未追加该项。") from None
+                    save()
+                    check()
+                    if counts[kind][0] >= counts[kind][1]:
+                        break
+                    if (job.get("ambiguous") is True or job.get("accepted") is not True
+                            or job.get("counter_comparable") is not True
+                            or counts[kind][0] <= old_count):
+                        uncertain = True
+                        raise _Blocked("本项操作结果或同日进度增长尚未确认，已停止追加该项；请更新原结果。")
+                    if kind == "listening":
+                        measured = job.get("measured_seconds")
+                        if (job.get("audio_muted") is not True or type(measured) not in (int, float)
+                                or not math.isfinite(measured) or not 0 < measured <= 600):
+                            uncertain = True
+                            raise _Blocked("本次静音实听时长未能核对，未追加播放。")
+                        measured_playback += measured
+                        if measured_playback >= _MAX_MEASURED_PLAYBACK_SECONDS:
+                            raise _Blocked("本次真实静音播放已达到有界时长，未继续追补；请核对官方进度。")
+                if counts[kind][0] < counts[kind][1]:
+                    issues.append("已达到本次有界执行次数，该项尚未达到官方目标。")
+            except _Stopped:
+                raise
+            except _Blocked as exc:
+                issues.append(str(exc))
+            except (ValueError, OSError):
+                issues.append("本项登录、目录或执行记录未能核对，已停止追加该项。")
+            record["active_listening_request_id"] = ""
+            save()
+        check()
+        final = qishui_share_jobs._tasks(config, session)
+        counts = observe(final)
+        complete = all(a >= b for a, b in counts.values())
+        record.update(task_complete=complete, status="run_complete" if complete else
+                      "run_unconfirmed" if uncertain else "run_blocked", stage="complete" if complete else "pending",
+                      message="官方今日评论、转发和听歌任务均已达到目标。" if complete else
+                      "本次执行已结束，仍有未完成项目。" + " ".join(dict.fromkeys(issues)))
+    except _Stopped as exc:
+        record.update(status="run_stopped", message=str(exc))
+    except _Blocked as exc:
+        record.update(status="run_blocked", message=str(exc))
+    except Exception:
+        record.update(status="run_unconfirmed", message="本次任务结果未能安全确认，已停止；原操作不会自动重发。")
+    record["active_listening_request_id"] = ""
+    try:
+        save()
+    except OSError:
+        record.update(status="run_unconfirmed", task_complete=False,
+                      message="任务结果未能保存，请核对原记录；未重新执行。")
+    return _bundle(record, latest)

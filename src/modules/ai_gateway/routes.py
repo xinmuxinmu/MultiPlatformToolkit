@@ -110,6 +110,12 @@ def import_all_local():
     return GATEWAY.import_all_local()
 
 
+@router.post("/api/credentials/{provider_id}")
+def import_credential(provider_id: str, body: dict = Body(...)):
+    result = _operation(lambda: GATEWAY.import_credential(provider_id, body))
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @router.patch("/api/accounts/{account_id}")
 def update_account(account_id: str, body: dict = Body(...)):
     return GATEWAY.store.update(account_id, label=body.get("label"), enabled=body.get("enabled"))
@@ -152,6 +158,16 @@ def _primed(payload, account_id):
     return chunks, chain([first], chunks)
 
 
+def _parameter_headers(payload):
+    model = payload.get("model")
+    if not isinstance(model, str) or "/" not in model:
+        return {}
+    provider = GATEWAY.providers.get(model.split("/", 1)[0])
+    ignored_parameters = getattr(provider, "ignored_parameters", None)
+    names = ignored_parameters(payload) if callable(ignored_parameters) else []
+    return {"X-AI-Gateway-Ignored-Parameters": ", ".join(names)} if names else {}
+
+
 def _sse(chunks, *, anthropic=False, owner=None):
     try:
         for value in chunks:
@@ -192,19 +208,29 @@ class OwnedStream(StreamingResponse):
 def chat(request: Request, body: dict = Body(...)):
     if body.get("n", 1) != 1:
         raise GatewayError("当前仅支持 n=1", 400, "unsupported_parameter")
+    parameter_headers = _parameter_headers(body)
     chunks, primed = _primed(body, request.headers.get("x-ai-account"))
     if body.get("stream"):
         return OwnedStream(_sse(primed, owner=chunks), owner=chunks, media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                          **parameter_headers},
                                  background=BackgroundTask(chunks.close))
     try:
-        return _operation(lambda: collect_completion(primed, body["model"]))
+        result = _operation(lambda: collect_completion(primed, body["model"]))
+        return JSONResponse(result, headers=parameter_headers) if parameter_headers else result
     finally:
         chunks.close()
 
 
 @proxy_router.post("/messages")
 def messages(request: Request, body: dict = Body(...)):
+    model = body.get("model")
+    if isinstance(model, str) and "/" in model:
+        provider = GATEWAY.provider(model.split("/", 1)[0], "chat")
+        formats = provider.capabilities.get("api_formats")
+        if isinstance(formats, list) and "anthropic-messages" not in formats:
+            raise GatewayError("该平台暂不支持 Anthropic Messages，请使用 OpenAI Chat Completions",
+                               400, "unsupported_format")
     try:
         payload = anthropic_to_openai(body)
     except (KeyError, TypeError, AttributeError):

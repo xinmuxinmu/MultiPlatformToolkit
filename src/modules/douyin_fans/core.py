@@ -1,7 +1,7 @@
-"""Read real Douyin circle pages without inventing task APIs or completion.
+"""Observe Douyin circles and Qishui tasks without inventing completion.
 
-The screenshot is a reference checklist, never current account state. Only an
-explicitly requested, unambiguously free check-in may be clicked and verified.
+Screenshots and imported captures are references, never current account state.
+Free Douyin check-ins and explicit Qishui comments/shares have separate write paths.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import queue
 import re
 import threading
 import time
+import uuid
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 from app.paths import DATA_ROOT, DOUYIN_CHAT_HOME
@@ -24,7 +25,11 @@ from app.paths import DATA_ROOT, DOUYIN_CHAT_HOME
 HOME = DATA_ROOT / "douyin_fans"
 DEFAULT_CIRCLE_URL = "https://www.iesdouyin.com/share/microapp/?token=QzI5NEM4QkJEQjhDNzZqdHpmazQ2&share_channel=copy"
 DEFAULT_CONFIG = {"artist": "封茗囧菌", "circle_url": DEFAULT_CIRCLE_URL, "account_id": "",
-                  "native_auth_file": "", "native_cookie_store_file": ""}
+                  "native_auth_file": "", "native_cookie_store_file": "",
+                  "provider": "douyin", "qishui_session_file": "", "qishui_capture_file": "",
+                  "qishui_execution_enabled": False,
+                  "qishui_artist_id": "6797607257627428865",
+                  "qishui_anchor_uid": "78087831246", "qishui_room_id": "0"}
 _LOCK = threading.RLock()
 _WORKER = None
 _BUSY = False
@@ -50,6 +55,8 @@ _SIGN_LABELS = {"签到", "立即签到", "每日签到", "打卡签到", "签�
 _SIGNED_RE = re.compile(r"今日已签到|今日已打卡|已签到|签到成功|打卡成功")
 _PAID_RE = re.compile(r"(?:\d\s*钻|钻石|金币|充值|购买|支付|兑换|送礼|礼物|灯牌|付费)")
 _CHECKIN_CONTEXT_RE = re.compile(r"免费|团热度|每日签到|打卡签到|签到打卡|签到.{0,15}亲密|亲密.{0,15}签到")
+_QISHUI_WRITE_ACTIONS = frozenset({"qishui-comment", "qishui-share",
+                                   "qishui-share-action", "qishui-listen", "qishui-run"})
 
 
 def official_url(value: str, *, allow_empty=False) -> str:
@@ -82,9 +89,21 @@ def _read_json(path, default):
 
 def _write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Retry only this local replacement if a Windows reader/scanner briefly
+        # holds the destination. Never repeat the operation that produced it.
+        for attempt in range(4):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 3:
+                    raise
+                time.sleep((0.02, 0.05, 0.1)[attempt])
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def shared_accounts():
@@ -104,51 +123,142 @@ def load_config():
     value = _read_json(HOME / "config.json", {})
     config = dict(DEFAULT_CONFIG)
     if isinstance(value, dict):
-        config.update({key: str(value.get(key) or default) for key, default in DEFAULT_CONFIG.items()})
+        config.update({key: str(value.get(key) or default) for key, default in DEFAULT_CONFIG.items()
+                       if key != "qishui_execution_enabled"})
+        config["qishui_execution_enabled"] = value.get("qishui_execution_enabled") is True
+        for key in ("qishui_artist_id", "qishui_anchor_uid"):
+            if key in value:
+                config[key] = str(value[key] or "")
     try:
         config["circle_url"] = official_url(config["circle_url"], allow_empty=True)
     except ValueError:
         config["circle_url"] = ""
     if config["account_id"] and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", config["account_id"]):
         config["account_id"] = ""
+    if config["provider"] not in {"douyin", "qishui"}:
+        config["provider"] = "douyin"
     return config
 
 
 def save_config(value):
     if not isinstance(value, dict):
         raise ValueError("配置需要 JSON 对象")
+    if "qishui_execution_enabled" in value and type(value["qishui_execution_enabled"]) is not bool:
+        raise ValueError("汽水执行开关需要布尔值。")
     with _LOCK:
         if _BUSY:
-            raise ValueError("正在读取圈子页面，请结束后再保存配置")
+            raise ValueError("正在执行任务，请结束后再保存配置")
         config = load_config()
+        if "qishui_execution_enabled" in value:
+            config["qishui_execution_enabled"] = value["qishui_execution_enabled"]
+        if "provider" in value:
+            if value["provider"] not in {"douyin", "qishui"}:
+                raise ValueError("不支持的任务来源")
+            config["provider"] = value["provider"]
         if "artist" in value:
             config["artist"] = str(value["artist"]).strip()[:80] or DEFAULT_CONFIG["artist"]
         if "circle_url" in value:
             config["circle_url"] = official_url(value["circle_url"], allow_empty=True)
         if "account_id" in value:
             account_id = str(value["account_id"] or "")
-            valid_ids = {account["id"] for account in shared_accounts()["accounts"]}
-            if account_id and account_id not in valid_ids:
+            valid_ids = ({account["id"] for account in shared_accounts()["accounts"]}
+                         if config["provider"] == "douyin" else set())
+            if config["provider"] == "douyin" and account_id and account_id not in valid_ids:
                 raise ValueError("所选共享抖音账号不存在，请刷新账号列表")
-            config["account_id"] = account_id
-        for field in ("native_auth_file", "native_cookie_store_file"):
+            config["account_id"] = account_id if config["provider"] == "douyin" else ""
+        for field in ("native_auth_file", "native_cookie_store_file",
+                      "qishui_session_file", "qishui_capture_file"):
             if field in value:
                 path = str(value[field] or "")
                 if len(path) > 4096 or any(ord(char) < 32 for char in path):
                     raise ValueError("原生圈子会话文件路径无效")
                 config[field] = str(Path(path).resolve()) if path else ""
+        for field in ("qishui_artist_id", "qishui_anchor_uid", "qishui_room_id"):
+            if field in value:
+                item = str(value[field] or "").strip()
+                if item and not re.fullmatch(r"\d{1,32}", item):
+                    raise ValueError("汽水目标 ID 只能包含数字")
+                config[field] = item
         _write_json(HOME / "config.json", config)
         return config
 
 
+def set_qishui_execution_enabled(enabled):
+    """Persist only the execution switch, including disabling while busy.
+
+    Disabling also requests a stop for this connection's active playback.
+    Already dispatched social actions cannot be recalled.
+    """
+    if type(enabled) is not bool:
+        raise ValueError("汽水执行开关需要布尔值。")
+    with _LOCK:
+        if enabled and _BUSY:
+            raise ValueError("正在执行任务，请结束后再开启汽水执行开关。")
+        config = _read_json(HOME / "config.json", {})
+        config = config if isinstance(config, dict) else {}
+        config["qishui_execution_enabled"] = enabled
+        _write_json(HOME / "config.json", config)
+        stop_config = load_config() if not enabled else None
+        if stop_config is not None and stop_config.get("provider") == "qishui":
+            stop_config = _effective_config(stop_config)
+    stopped = 0
+    stop_confirmed = True
+    if stop_config is not None and stop_config.get("provider") == "qishui":
+        try:
+            from .qishui_listening_jobs import stop_for_config
+
+            reply = stop_for_config(stop_config)
+            if isinstance(reply, dict) and type(reply.get("stopped")) is int and reply["stopped"] >= 0:
+                stopped = reply["stopped"]
+            else:
+                stop_confirmed = False
+        except Exception:
+            stop_confirmed = False
+    return {"ok": True, "enabled": enabled, "stopped": stopped, "stop_confirmed": stop_confirmed,
+            "message": "汽水执行已开启；每项操作仍需明确提交。" if enabled else
+                       "汽水执行已关闭；不会启动新的执行任务，只读复查和停止仍可使用。"
+                       + (" 活跃听歌任务已请求停止。" if stopped else
+                          " 如仍有播放，请使用听歌停止入口确认。" if not stop_confirmed else "")}
+
+
+def qishui_execution_allowed(config):
+    """Recheck the persistent switch and the queued session/target binding."""
+    if not isinstance(config, dict) or config.get("provider") != "qishui":
+        return False
+    current = load_config()
+    if current.get("provider") != "qishui" or current.get("qishui_execution_enabled") is not True:
+        return False
+    fields = ("qishui_session_file", "qishui_artist_id", "qishui_anchor_uid", "qishui_room_id")
+    if any(current.get(field) != config.get(field) for field in fields):
+        return False
+    from .qishui import session_scope
+
+    scope = config.get("_session_scope")
+    return bool(isinstance(scope, str) and scope
+                and scope == session_scope(current.get("qishui_session_file", "")))
+
+
 def _snapshot_path(config):
     config = _effective_config(config)
+    if config.get("provider") == "qishui":
+        identity = "\n".join(("qishui", config["_session_scope"], config.get("artist", ""),
+                              config.get("qishui_artist_id", ""), config.get("qishui_anchor_uid", ""),
+                              config.get("qishui_room_id", "0")))
+        return HOME / "snapshots" / (hashlib.sha256(identity.encode()).hexdigest()[:20] + ".json")
     identity = config["account_id"] + "\n" + config["artist"] + "\n" + config["circle_url"]
     return HOME / "snapshots" / (hashlib.sha256(identity.encode()).hexdigest()[:20] + ".json")
 
 
 def _effective_config(config):
     """Pin the account before queueing work, including the anonymous case."""
+    if config.get("provider") == "qishui":
+        from .qishui import session_scope
+
+        value = dict(config)
+        value.update(account_id="", _account_resolved=True)
+        if "_session_scope" not in value:
+            value["_session_scope"] = session_scope(value.get("qishui_session_file", ""))
+        return value
     if config.get("_account_resolved"):
         return dict(config)
     value = dict(config)
@@ -255,6 +365,82 @@ def initial_tasks():
             for task in REFERENCE_TASKS]
 
 
+def _qishui_task_access(probe, connection):
+    """Project the latest safe task-access evidence without a network check."""
+    from .fans_tasks import BASE_URL, TASK_PATH, TASK_LOGIN_REQUIRED_MESSAGE
+
+    messages = {
+        "available": "今日任务会话已确认；点击开始时仍会重新核对登录与进度。",
+        "login_required": TASK_LOGIN_REQUIRED_MESSAGE,
+        "session_expired": "官方已确认汽水原生会话过期，请重新登录后更新任务会话。",
+        "pc_only": "当前本机会话仅含 PC 登录信息，尚未确认原生音乐任务会话。",
+        "unconfirmed": "当前任务会话尚未确认，请检查登录后刷新任务状态。",
+        "not_configured": "请先扫码登录或连接汽水会话。",
+    }
+
+    def checked(value):
+        if not isinstance(value, str) or len(value) > 48:
+            return None
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is None or stamp.utcoffset() is None:
+                return None
+            stamp = stamp.astimezone(_SHANGHAI)
+            if stamp > datetime.now(_SHANGHAI) + timedelta(seconds=30):
+                return None
+            return stamp
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    connection = connection if isinstance(connection, dict) else {}
+    probe = probe if isinstance(probe, dict) else {}
+    if connection.get("session_configured") is not True:
+        return {"status": "not_configured", "checked_at": None,
+                "message": messages["not_configured"]}
+    candidates = []
+    stamp = checked(probe.get("checked_at")) if probe.get("provider") == "qishui" else None
+    if stamp is not None:
+        legacy_login_required = probe.get("message") == TASK_LOGIN_REQUIRED_MESSAGE
+        if ("authentication_required" not in probe
+                and probe.get("task_list_available") is False and not legacy_login_required):
+            # Old child-job probes used the action summary as their message.
+            # Only the final exact task-endpoint receipt can recover logout.
+            attempts = probe.get("attempts")
+            task_attempts = [row for row in attempts[-500:] if isinstance(row, dict)
+                and row.get("endpoint") == BASE_URL + TASK_PATH and row.get("method") == "GET"] \
+                if isinstance(attempts, list) else []
+            last_task = task_attempts[-1] if task_attempts else {}
+            legacy_login_required = (last_task.get("http_status") == 200
+                and type(last_task.get("business_code")) is int
+                and last_task["business_code"] == 20003
+                and last_task.get("message") == TASK_LOGIN_REQUIRED_MESSAGE)
+        auth_required = (probe.get("authentication_required") is True or
+            ("authentication_required" not in probe and legacy_login_required))
+        status = ("login_required" if auth_required else
+                  "available" if probe.get("task_list_available") is True else "unconfirmed")
+        candidates.append((stamp, 1, status))
+    stamp = checked(connection.get("checked_at"))
+    if stamp is not None:
+        status = ("session_expired" if connection.get("stage") == "session_expired" else
+                  "available" if (connection.get("connected") is True
+                                  and connection.get("tasks_available") is True
+                                  and connection.get("session_kind") == "native") else "unconfirmed")
+        candidates.append((stamp, 0, status))
+    selected = max(candidates) if candidates else None
+    status = selected[2] if selected else "unconfirmed"
+    if status == "available":
+        now = datetime.now(_SHANGHAI)
+        if (connection.get("session_kind") != "native"
+                or connection.get("stage") == "session_invalid"
+                or selected[0].date() != now.date()
+                or not -30 <= (now - selected[0]).total_seconds() <= 300):
+            status = "unconfirmed"
+    if connection.get("session_kind") == "pc":
+        status = "pc_only"
+    return {"status": status, "checked_at": selected[0].isoformat(timespec="seconds") if selected else None,
+            "message": messages[status]}
+
+
 def state():
     config = load_config()
     effective = _effective_config(config)
@@ -270,11 +456,68 @@ def state():
             snapshot["http_observed_date"] != datetime.now(_SHANGHAI).date().isoformat()):
         for task in tasks:
             if task.get("source") == "official_http_snapshot":
-                task.update(status="历史接口记录 · 请刷新今日状态", can_auto_checkin=False)
-        if isinstance(result, dict) and result.get("verified"):
+                task.update(status="历史接口记录 · 请刷新今日状态", can_auto_checkin=False,
+                            historical=True, stale=True)
+        if (isinstance(result, dict) and result.get("verified")
+                and result.get("operation") != "circle_checkin"):
             result = {**result, "verified": False, "historical": True,
                       "message": "上次确认的签到记录不是今天，请刷新官方接口核对今日状态。"}
-    return {"ok": True, "config": config, "accounts": shared_accounts(), "running": busy,
+    qishui = copy.deepcopy(snapshot.get("qishui") or {})
+    circle_checkin = {}
+    if config.get("provider") == "qishui":
+        from .circle_checkin import public_state
+        from .qishui_jobs import public_job_dates
+        from .qishui_login import status as connection_status
+
+        # No core lock is held here: login operations acquire their lock before
+        # the core lock when saving a connection. This is a local read only.
+        qishui["connection"] = connection_status(config=effective)
+        qishui["task_access"] = _qishui_task_access(snapshot.get("http_probe"), qishui["connection"])
+        circle_checkin = public_state(effective, snapshot.get("circle_checkin"))
+        today = datetime.now(_SHANGHAI).date().isoformat()
+        queued_run = result.get("run_job") if isinstance(result, dict) else None
+        observed_run = qishui.get("run_job")
+        if (isinstance(queued_run, dict) and queued_run.get("status") == "run_queued"
+                and isinstance(observed_run, dict)
+                and observed_run.get("request_id") == queued_run.get("request_id")
+                and observed_run.get("status") != "run_queued"):
+            # The worker persists progress before its final global result. Keep
+            # that live progress instead of replacing it with the queue notice.
+            saved_result = snapshot.get("last_result")
+            saved_run = saved_result.get("run_job") if isinstance(saved_result, dict) else None
+            if (isinstance(saved_run, dict)
+                    and saved_run.get("request_id") == queued_run.get("request_id")):
+                result = copy.deepcopy(saved_result)
+            else:
+                result = {**result, "status": observed_run.get("status"),
+                          "message": observed_run.get("message") or result.get("message"),
+                          "run_job": copy.deepcopy(observed_run)}
+        for key in ("comment_job", "share_job", "share_action_job", "listening_job", "run_job"):
+            if isinstance(qishui.get(key), dict):
+                qishui[key] = public_job_dates(qishui[key], today=today)
+            if isinstance(result, dict) and isinstance(result.get(key), dict):
+                result = {**result, key: public_job_dates(result[key], today=today)}
+                result["historical"] = result[key]["historical"]
+        if isinstance(result, dict) and isinstance(result.get("run_job"), dict):
+            qishui["run_job"] = copy.deepcopy(result["run_job"])
+        if isinstance(result, dict) and result.get("operation") == "circle_checkin":
+            result = circle_checkin.get("result") or {
+                **result, "verified": False, "historical": True,
+                "message": "原粉丝圈绑定或目标已变化，既有签到记录不作为当前结果。"}
+        qishui["capabilities"] = _qishui_capabilities()
+        qishui["execution_enabled"] = config.get("qishui_execution_enabled") is True
+        qishui.setdefault("session_configured", bool(config.get("qishui_session_file")))
+        qishui.setdefault("identity_verified", False)
+        if snapshot.get("http_observed_date"):
+            qishui["historical"] = snapshot["http_observed_date"] != today
+        if not snapshot.get("http_observed_date"):
+            for task in tasks:
+                if task.get("source") == "official_http_snapshot":
+                    task.update(status="服务端日期未确认 · " + str(task.get("status") or "待复查"),
+                                can_auto_checkin=False)
+    return {"ok": True, "config": config,
+            "accounts": {"active": "", "accounts": []} if config.get("provider") == "qishui" else shared_accounts(),
+            "running": busy,
             "effective_account_id": effective["account_id"],
             "reference": {"source": "user_screenshot", "circle": "封茗囧菌的圈子", "fans_at_capture": 1095,
                           "note": "任务与数值来自用户截图，未同步时不代表当前账号或当前平台规则。"},
@@ -284,8 +527,18 @@ def state():
             "http_probe": snapshot.get("http_probe", {}),
             "circle": snapshot.get("circle", {}),
             "discussion_context": snapshot.get("discussion_context", {}),
+            "qishui": qishui,
+            "circle_checkin": circle_checkin,
             "last_result": result,
-            "limitations": ["已默认填入用户提供的官方分享链接；分享页元数据不等于任务同步。",
+            "limitations": ["汽水会话按精确主机隔离，不需要抖音账号；会话标签不是本人身份验证。",
+                            "抓包导入仅供历史核对，不重放请求；HTTP 刷新须另行配置可用的汽水会话。",
+                            "601832 是听歌金币任务，不用于粉丝亲密度11003；整曲时长也不作为已听时长。",
+                            "明确指定曲目和内容的评论支持一次提交及只读复查；超时不重发，创建回执不等于任务奖励。",
+                            "分享动作只需明确选曲，无需接收对象或实际发送；动作回执与官方任务计数分开核对。",
+                            "听歌固定静音并以设备实际渲染与真实用时共同测量；授权素材过期即停止，不保证长期可用。",
+                            "尚未实现登录续期或通用签名；尚未验证两服务的本人数字身份关联。"]
+                           if config.get("provider") == "qishui" else
+                           ["已默认填入用户提供的官方分享链接；分享页元数据不等于任务同步。",
                             "分享入口用于确认圈子；HTTP 状态以本次认证和官方接口复查为准。",
                             "评论、分享、投稿、讨论、邀请由本人在官方页面提交；钻石、礼物、灯牌不自动执行。",
                             "播放器的当前时间不等于官方累计任务时长，程序不刷时长或伪造任务完成。"]}
@@ -339,6 +592,320 @@ def _http_credentials(config):
     header = "; ".join(f"{name}={values[name]}" for name in _HTTP_COOKIE_NAMES if name in values)
     return {"cookies": [], "headers": {"Cookie": header} if header else {},
             "source": "shared_account_session" if header else "anonymous"}
+
+
+def _retained_tasks(snapshot):
+    """Keep the previous observation on failure, without making it current."""
+    tasks = copy.deepcopy(snapshot.get("tasks") or initial_tasks())
+    for task in tasks:
+        if task.get("source") in {"official_http_snapshot", "capture_history"}:
+            task.update(stale=True, can_auto_checkin=False)
+            task.setdefault("observed_at", snapshot.get("observed_at"))
+            task.setdefault("observed_date", snapshot.get("http_observed_date"))
+            prefix = "历史抓包 · " if task.get("source") == "capture_history" else "上次接口记录 · "
+            if not str(task.get("status", "")).startswith(prefix):
+                task["status"] = prefix + str(task.get("status") or "待复查")
+    return tasks
+
+
+def _merge_official_tasks(items, *, observed_at=None, observed_date=None, historical=False):
+    tasks = initial_tasks()
+    by_id = {task["id"]: index for index, task in enumerate(tasks)}
+    for raw in items:
+        item = {**raw, "observed_at": observed_at, "observed_date": observed_date,
+                "historical": historical, "stale": False}
+        if historical:
+            item.update(source="capture_history", can_auto_checkin=False, can_open=False,
+                        can_open_entry=False, status="历史抓包 · " + str(item.get("status") or "待核对"))
+        if item["id"] in by_id:
+            index = by_id[item["id"]]
+            tasks[index] = {**tasks[index], **item}
+        else:
+            tasks.append(item)
+    return tasks
+
+
+def _qishui_capabilities():
+    return {"read_tasks": True, "read_content": True, "capture_import": True,
+            "execution_control": True, "run_defaults": True, "run_stop": True,
+            "report_fan_listening": True, "listening_recheck": True, "listening_stop": True,
+            "public_preview_listening": True,
+            "publish_comments": True,
+            "comment_recheck": True, "send_share": True, "share_prepare": True, "share_recheck": True,
+            "share_action": True, "report_share_action": True, "share_action_recheck": True}
+
+
+def _perform_qishui_comment(config, payload, *, recheck=False):
+    from .qishui_jobs import execute_comment
+
+    try:
+        outcome = execute_comment(config, payload, journal_root=HOME / "qishui_jobs", recheck=recheck,
+            **({} if recheck else {"execution_allowed": lambda: qishui_execution_allowed(config)}))
+    except ValueError as exc:
+        return {"status": "comment_blocked", "verified": False, "message": str(exc)}
+    return _save_qishui_outcome(config, outcome)
+
+
+def _perform_qishui_share(config, action, payload):
+    from .qishui_share_jobs import execute_share, prepare_share
+
+    try:
+        if action == "qishui-share-prepare":
+            outcome = prepare_share(config, journal_root=HOME / "qishui_jobs")
+        else:
+            outcome = execute_share(config, payload, journal_root=HOME / "qishui_jobs",
+                recheck=action == "qishui-share-recheck",
+                **({} if action == "qishui-share-recheck" else
+                   {"execution_allowed": lambda: qishui_execution_allowed(config)}))
+    except ValueError as exc:
+        return {"status": "share_blocked", "verified": False, "message": str(exc)}
+    return _save_qishui_outcome(config, outcome)
+
+
+def _perform_qishui_share_action(config, payload, *, recheck=False):
+    from .qishui_share_action_jobs import execute_share_action
+
+    try:
+        outcome = execute_share_action(config, payload, journal_root=HOME / "qishui_jobs", recheck=recheck,
+            **({} if recheck else {"execution_allowed": lambda: qishui_execution_allowed(config)}))
+    except ValueError as exc:
+        return {"status": "share_action_blocked", "verified": False, "message": str(exc)}
+    return _save_qishui_outcome(config, outcome)
+
+
+def _perform_qishui_listening(config, payload, *, recheck=False):
+    from .qishui_listening_jobs import execute_listening
+
+    try:
+        outcome = execute_listening(config, payload, journal_root=HOME / "qishui_jobs", recheck=recheck,
+            on_update=lambda update: _save_qishui_outcome(config, update),
+            **({} if recheck else {"execution_allowed": lambda: qishui_execution_allowed(config)}))
+    except ValueError:
+        return {"status": "listening_blocked", "verified": False,
+                "message": "听歌请求、执行记录或会话未能确认，未重新播放或上报。"}
+    return _save_qishui_outcome(config, outcome)
+
+
+def stop_qishui_listening(payload):
+    from .qishui_listening_jobs import request_stop
+    return request_stop(payload)
+
+
+def stop_qishui_run():
+    """Stop future steps and active audio without waiting for the worker."""
+    result = set_qishui_execution_enabled(False)
+    return {**result, "message": "已请求停止；不再启动后续任务，正在播放的听歌也已请求停止。"
+            if result.get("stop_confirmed") else
+            "已关闭执行开关，后续任务已阻止；当前播放停止结果尚未确认。"}
+
+
+def _perform_qishui_run(config, payload):
+    from .qishui_run import run
+
+    try:
+        outcome = run(config, payload, journal_root=HOME / "qishui_jobs",
+            on_update=lambda update: _save_qishui_outcome(config, update),
+            execution_allowed=lambda: qishui_execution_allowed(config))
+    except ValueError:
+        return {"status": "run_blocked", "verified": False,
+                "message": "预设任务、执行记录或登录状态未能确认，未继续提交。"}
+    return _save_qishui_outcome(config, outcome)
+
+
+def _save_qishui_outcome(config, outcome):
+    """Save only public action fields; private selections/cards stay in jobs."""
+    path = _snapshot_path(config)
+    previous = _read_json(path, {})
+    previous = previous if isinstance(previous, dict) else {}
+    content, listed = outcome["content"], outcome["listed"]
+    qishui = copy.deepcopy(previous.get("qishui") or {})
+    for key in ("comment_job", "share_job", "share_prepare", "share_action_job", "listening_job", "run_job"):
+        if key in outcome:
+            qishui[key] = outcome[key]
+    qishui.update(capabilities=_qishui_capabilities(),
+                  identity_verified=False, session_configured=bool(config.get("qishui_session_file")))
+    checked_at = datetime.now(_SHANGHAI).isoformat(timespec="seconds")
+    for field in ("artist", "tracks"):
+        if content.get(field + "_available") or content.get(field):
+            qishui.update({field: content[field], field + "_stale": False,
+                           field + "_observed_at": checked_at})
+        elif content:
+            qishui[field + "_stale"] = True
+    if content.get("tracks_available") or content.get("tracks"):
+        qishui.update(tracks_source=content.get("tracks_source") or "official_native_catalogue",
+                      catalogue_complete=content.get("catalogue_complete") is True)
+    snapshot = {**previous, "qishui": qishui, "last_result": outcome["result"]}
+    if listed.get("ok"):
+        observed_at, observed_date = listed.get("observed_at"), listed.get("observed_date")
+        snapshot.update(tasks=_merge_official_tasks(listed.get("tasks") or [],
+            observed_at=observed_at, observed_date=observed_date),
+            observed_at=observed_at, http_observed_date=observed_date)
+        qishui.update(intimacy=listed.get("user_info") or {}, observed_at=observed_at,
+                      historical=observed_date != datetime.now(_SHANGHAI).date().isoformat(),
+                      stale=False, has_live_observation=True)
+    elif outcome["attempts"]:
+        snapshot["tasks"] = _retained_tasks(previous)
+        qishui["stale"] = True
+    if outcome["attempts"]:
+        snapshot["http_probe"] = {"checked_at": checked_at, "provider": "qishui",
+            "account_id": "", "identity_verified": False, "attempts": outcome["attempts"],
+            "task_list_available": bool(listed.get("ok")),
+            "authentication_required": listed.get("authentication_required") is True,
+            "credential_source": "qishui_independent_session",
+            "message": outcome["result"]["message"]}
+    _write_json(path, snapshot)
+    return outcome["result"]
+
+
+def _perform_qishui(config, action, payload=None):
+    """Independent HTTP jobs; no Douyin account or browser initialization."""
+    config = _effective_config(config)
+    if action == "qishui-run":
+        return _perform_qishui_run(config, payload)
+    if action == "checkin":
+        from .circle_checkin import execute
+
+        receipt = execute(config)
+        path = _snapshot_path(config)
+        snapshot = _read_json(path, {})
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        snapshot.update(circle_checkin=receipt, last_result=receipt["result"])
+        _write_json(path, snapshot)
+        return receipt["result"]
+    if action in {"qishui-listen", "qishui-listen-recheck"}:
+        return _perform_qishui_listening(config, payload, recheck=action.endswith("-recheck"))
+    if action in {"qishui-comment", "qishui-comment-recheck"}:
+        return _perform_qishui_comment(config, payload, recheck=action.endswith("-recheck"))
+    if action in {"qishui-share", "qishui-share-prepare", "qishui-share-recheck"}:
+        return _perform_qishui_share(config, action, payload)
+    if action in {"qishui-share-action", "qishui-share-action-recheck"}:
+        return _perform_qishui_share_action(config, payload, recheck=action.endswith("-recheck"))
+    path = _snapshot_path(config)
+    previous = _read_json(path, {})
+    previous = previous if isinstance(previous, dict) else {}
+    checked_at = datetime.now(_SHANGHAI).isoformat(timespec="seconds")
+    if action == "import-capture":
+        from .qishui_capture import analyze_capture
+
+        report = analyze_capture(config.get("qishui_capture_file", ""),
+                                 artist_id=config.get("qishui_artist_id", ""),
+                                 anchor_uid=config.get("qishui_anchor_uid", ""))
+        if not report.get("ok"):
+            return {"status": "capture_unavailable", "verified": False,
+                    "message": report.get("message") or "抓包文件未能确认目标任务。"}
+        latest = report.get("latest_snapshot") or {}
+        qishui = copy.deepcopy(previous.get("qishui") or {})
+        qishui.update(capture=report, identity_verified=False,
+                      session_configured=bool(config.get("qishui_session_file")))
+        snapshot = {**previous, "qishui": qishui}
+        # Historical import is an independent evidence view; it cannot replace
+        # a live task observation for this same local session.
+        has_live_tasks = bool(qishui.get("has_live_observation")
+                              or (previous.get("http_probe") or {}).get("task_list_available")) or any(
+            task.get("source") == "official_http_snapshot" for task in previous.get("tasks", []))
+        if not has_live_tasks and latest:
+            snapshot.update(
+                tasks=_merge_official_tasks(latest.get("tasks") or [],
+                    observed_at=latest.get("observed_at"), observed_date=latest.get("observed_date"), historical=True),
+                observed_at=latest.get("observed_at"), http_observed_date=None,
+                page={"entry_type": "capture_history", "historical": True, "note": report["message"]})
+            qishui.update(tracks=report.get("tracks") or [], intimacy=latest.get("intimacy") or {},
+                          observed_at=latest.get("observed_at"), historical=True,
+                          artist={"id": (report.get("target") or {}).get("artist_id", "")})
+        result = {"status": "capture_imported", "verified": False, "historical": True,
+                  "message": report["message"]}
+        snapshot["last_result"] = result
+        _write_json(path, snapshot)
+        return result
+    if action != "refresh":
+        raise ValueError("汽水模式支持 HTTP 刷新和本地抓包导入。")
+    from .qishui import API_HOST, TASK_HOST, fetch_content_with_fallback, load_session
+    from .fans_tasks import fetch_tasks
+
+    qishui = copy.deepcopy(previous.get("qishui") or {})
+    probe = {"checked_at": checked_at, "provider": "qishui", "account_id": "",
+             "identity_verified": False, "attempts": [], "task_list_available": False,
+             "authentication_required": False,
+             "credential_source": "qishui_independent_session"}
+    listed = {}
+    content = {}
+    try:
+        session = load_session(config.get("qishui_session_file", ""),
+                               expected_scope=config["_session_scope"])
+        qishui.update(session_configured=True, session_label=session["session_label"], identity_verified=False)
+        artist_id = config.get("qishui_artist_id", "")
+        anchor_uid = config.get("qishui_anchor_uid", "")
+        from .qishui_listening_media import inspect_capture_authorization
+
+        qishui["listening_material"] = inspect_capture_authorization(
+            config.get("qishui_capture_file", ""), session["services"].get(API_HOST), artist_id)
+        content = fetch_content_with_fallback(artist_id, session["services"].get(API_HOST),
+            capture_path=config.get("qishui_capture_file"), anchor_uid=anchor_uid)
+        probe["attempts"].extend(content.get("attempts") or [])
+        artist = content.get("artist") or {}
+        if artist.get("anchor_uid") and artist["anchor_uid"] != anchor_uid:
+            raise ValueError("歌手资料的主播 ID 与配置不一致，未混合读取其他人的任务。")
+        task_session = session["services"].get(TASK_HOST)
+        if task_session is None:
+            raise ValueError("汽水会话没有 Webcast 主机凭据，不能确认音乐任务。")
+        listed = fetch_tasks({"artist_id": artist_id, "anchor_uid": anchor_uid,
+                              "room_id": config.get("qishui_room_id") or "0"},
+                             app_context="qishui", headers=task_session["headers"],
+                             cookies=task_session["cookies"], common_params=task_session["common_params"])
+        probe["attempts"].extend(listed.get("attempts") or [])
+        probe.update(task_list_available=bool(listed.get("ok")),
+                     authentication_required=listed.get("authentication_required") is True,
+                     task_list_availability=listed.get("availability"), message=listed.get("message"))
+    except ValueError as exc:
+        probe["message"] = str(exc)
+    available = bool(listed.get("ok"))
+    artist_available = bool(content.get("artist_available") or content.get("artist"))
+    tracks_available = bool(content.get("tracks_available") or content.get("tracks"))
+    if available and (not artist_available or not tracks_available):
+        missing_content = []
+        if not artist_available:
+            missing_content.append("歌手资料")
+        if not tracks_available:
+            missing_content.append("歌曲目录")
+        probe["message"] = ((probe.get("message") or "已读取官方任务状态。")
+                            + " " + "、".join(missing_content)
+                            + "未能实时核对，相关新任务执行暂不可用。")
+    if (available and isinstance(qishui.get("listening_material"), dict)
+            and qishui["listening_material"].get("status") == "expired"):
+        probe["message"] = ((probe.get("message") or "已读取官方任务状态。")
+                            + " 抓包中的听歌授权素材已过期；新播放将尝试实时官方试听，仅记录实际试听时长。")
+    if artist_available:
+        qishui["artist"] = content["artist"]
+        qishui["artist_observed_at"] = checked_at
+    if tracks_available:
+        qishui["tracks"] = content["tracks"]
+        qishui["tracks_observed_at"] = checked_at
+        qishui.update(tracks_source=content.get("tracks_source") or "official_native_catalogue",
+                      catalogue_complete=content.get("catalogue_complete") is True)
+    qishui.update(artist_stale=not artist_available, tracks_stale=not tracks_available)
+    if available:
+        observed_at, observed_date = listed.get("observed_at"), listed.get("observed_date")
+        tasks = _merge_official_tasks(listed.get("tasks") or [], observed_at=observed_at,
+                                      observed_date=observed_date)
+        qishui.update(intimacy=listed.get("user_info") or {}, observed_at=observed_at,
+                      historical=observed_date != datetime.now(_SHANGHAI).date().isoformat(), stale=False,
+                      has_live_observation=True)
+    else:
+        observed_at, observed_date = previous.get("observed_at"), previous.get("http_observed_date")
+        tasks = _retained_tasks(previous)
+        qishui.update(stale=True)
+    qishui.update(identity_verified=False,
+        capabilities=_qishui_capabilities())
+    result = {"status": "qishui_observed" if available else "qishui_unconfirmed",
+              "verified": False, "message": probe.get("message") or "未能确认汽水任务状态。"}
+    snapshot = {"tasks": tasks, "observed_at": observed_at, "http_observed_date": observed_date,
+                "qishui": qishui, "http_probe": probe, "last_result": result,
+                "page": {"entry_type": "qishui_http", "matched_tasks": len(listed.get("tasks") or []),
+                         "note": "汽水独立 HTTP 会话；响应可读不等于本人身份或任务完成验证。"}}
+    if "circle_checkin" in previous:
+        snapshot["circle_checkin"] = previous["circle_checkin"]
+    _write_json(path, snapshot)
+    return result
 
 
 def _perform_http(config, entry, *, checkin=False):
@@ -400,6 +967,10 @@ def _perform_http(config, entry, *, checkin=False):
                 else:
                     tasks.append(item)
             task_count = len(listed.get("tasks") or [])
+        else:
+            previous = _read_json(_snapshot_path(config), {})
+            if isinstance(previous, dict):
+                tasks = _retained_tasks(previous)
         probe["task_list_message"] = listed.get("message") or ""
     probe["task_count"] = task_count
     discussion_context = {}
@@ -587,6 +1158,11 @@ class BrowserWorker(threading.Thread):
         page.bring_to_front()
 
     def _perform(self, playwright, action, config, task_id):
+        if config.get("provider") == "qishui":
+            if action in _QISHUI_WRITE_ACTIONS and not qishui_execution_allowed(config):
+                return {"status": "execution_disabled", "verified": False,
+                        "message": "汽水执行开关已关闭，未启动执行；刷新、只读复查和停止仍可使用。"}
+            return _perform_qishui(config, action, payload=task_id if isinstance(task_id, dict) else None)
         is_share = "/share/microapp" in urlsplit(config["circle_url"]).path
         if action == "resolve" or (is_share and action in ("refresh", "checkin")):
             try:
@@ -652,7 +1228,8 @@ class BrowserWorker(threading.Thread):
             action, config, task_id = self.jobs.get()
             try:
                 is_share = "/share/microapp" in urlsplit(config["circle_url"]).path
-                http_only = action == "resolve" or (is_share and action in ("refresh", "checkin"))
+                http_only = (config.get("provider") == "qishui" or action == "resolve"
+                             or (is_share and action in ("refresh", "checkin")))
                 if not http_only and playwright is None:
                     from playwright.sync_api import sync_playwright
                     playwright = sync_playwright().start()
@@ -677,12 +1254,55 @@ class BrowserWorker(threading.Thread):
             self.jobs.task_done()
 
 
-def start(action, task_id=""):
+def start(action, task_id="", *, payload=None):
     global _WORKER, _BUSY, _LAST_RESULT, _LAST_RESULT_SCOPE
-    if action not in ("login", "open", "refresh", "checkin", "open-task", "resolve"):
+    if action not in ("login", "open", "refresh", "checkin", "open-task", "resolve", "import-capture",
+                      "qishui-comment", "qishui-comment-recheck",
+                      "qishui-share", "qishui-share-prepare", "qishui-share-recheck",
+                      "qishui-share-action", "qishui-share-action-recheck",
+                      "qishui-listen", "qishui-listen-recheck", "qishui-run"):
         raise ValueError("不支持的操作")
     config = _effective_config(load_config())
-    if action != "login" and not config["circle_url"]:
+    if config.get("provider") == "qishui":
+        if action in _QISHUI_WRITE_ACTIONS - {"qishui-run"} and config.get("qishui_execution_enabled") is not True:
+            raise ValueError("汽水执行开关已关闭，请先开启；刷新和只读复查仍可使用。")
+        if action not in {"refresh", "checkin", "import-capture", "qishui-comment", "qishui-comment-recheck",
+                          "qishui-share", "qishui-share-prepare", "qishui-share-recheck",
+                          "qishui-share-action", "qishui-share-action-recheck",
+                          "qishui-listen", "qishui-listen-recheck", "qishui-run"}:
+            raise ValueError("汽水模式使用独立 HTTP 会话，不使用抖音登录或浏览器。")
+        if action == "checkin":
+            from .circle_checkin import pin_config
+
+            config = pin_config(config)
+        elif action != "import-capture":
+            if not config.get("qishui_session_file"):
+                raise ValueError("请先保存本机汽水会话文件路径。")
+            for field in ("qishui_artist_id", "qishui_anchor_uid"):
+                if not re.fullmatch(r"\d{1,32}", config.get(field, "")):
+                    raise ValueError("请保存有效的汽水歌手 ID 和主播 ID。")
+            if action == "qishui-run":
+                from .qishui_run import validate_run_request
+                task_id = validate_run_request(payload)
+            if action.startswith("qishui-comment"):
+                from .qishui_jobs import validate_comment_request
+                task_id = validate_comment_request(payload, recheck=action.endswith("-recheck"))
+            if action.startswith("qishui-listen"):
+                from .qishui_listening_jobs import validate_listening_request
+                task_id = validate_listening_request(payload, recheck=action.endswith("-recheck"))
+                if action == "qishui-listen" and not config.get("qishui_capture_file"):
+                    raise ValueError("请先保存本机授权抓包路径；过期素材不能播放。")
+            if action in {"qishui-share", "qishui-share-recheck"}:
+                from .qishui_share_jobs import validate_share_request
+                task_id = validate_share_request(payload, recheck=action.endswith("-recheck"))
+            if action in {"qishui-share-action", "qishui-share-action-recheck"}:
+                from .qishui_share_action_jobs import validate_share_action_request
+                task_id = validate_share_action_request(payload, recheck=action.endswith("-recheck"))
+        elif not config.get("qishui_capture_file"):
+            raise ValueError("请先保存本地抓包 ZIP 路径。")
+    elif action == "import-capture" or action.startswith(("qishui-comment", "qishui-share", "qishui-listen", "qishui-run")):
+        raise ValueError("请先在设置中选择汽水任务来源。")
+    elif action != "login" and not config["circle_url"]:
         raise ValueError("请先从抖音/趣追圈子分享入口复制官方圈子任务链接并保存；截图无法确定实际地址")
     if action == "open-task":
         task = _REFERENCE_BY_ID.get(task_id)
@@ -692,10 +1312,42 @@ def start(action, task_id=""):
             raise ValueError("钻石、礼物和灯牌任务不提供自动执行或消费入口")
     with _LOCK:
         if _BUSY:
-            raise ValueError("已有圈子浏览器操作在进行，请稍后刷新状态")
+            raise ValueError("已有任务操作正在进行，请稍后刷新状态")
+        if action == "qishui-run":
+            # Pressing Start is the explicit permission for this displayed
+            # preset. Validate it first; background reads never open the switch.
+            current = _effective_config(load_config())
+            if any(current.get(key) != config.get(key) for key in
+                   ("provider", "qishui_session_file", "qishui_artist_id",
+                    "qishui_anchor_uid", "qishui_room_id", "_session_scope")):
+                raise ValueError("登录或目标已变化，请刷新后重新开始。")
+            set_qishui_execution_enabled(True)
+            config["qishui_execution_enabled"] = True
+        if config.get("provider") == "qishui" and action in _QISHUI_WRITE_ACTIONS and not qishui_execution_allowed(config):
+            raise ValueError("汽水执行开关已关闭，未加入执行队列。")
         _BUSY = True
         _LAST_RESULT_SCOPE = _snapshot_path(config).name
-        _LAST_RESULT = {"status": "running", "verified": False, "message": "正在操作官方圈子页面…"}
+        _LAST_RESULT = {"status": "running", "verified": False,
+                        "message": ("正在导入本地抓包…" if action == "import-capture" else
+                                    "正在核对今日任务并按预设执行评论、转发和静音听歌…"
+                                    if action == "qishui-run" else
+                                    "正在使用原粉丝圈绑定会话核对免费签到，随后复查资料和日历…"
+                                    if action == "checkin" and config.get("provider") == "qishui" else
+                                    "正在只读复查官方听歌进度，不会重新播放或补报…" if action == "qishui-listen-recheck" else
+                                    "正在核对授权素材并准备静音实际播放，可随时停止…" if action == "qishui-listen" else
+                                    "正在只读复查分享动作的官方任务状态…" if action == "qishui-share-action-recheck" else
+                                    "正在核对歌曲、记录分享动作并复查任务…" if action == "qishui-share-action" else
+                                    "正在只读准备分享歌曲和接收会话…" if action == "qishui-share-prepare" else
+                                    "正在只读复查分享任务…" if action == "qishui-share-recheck" else
+                                    "正在核对并发送所选歌曲卡片…" if action == "qishui-share" else
+                                    "正在只读复查评论…" if action == "qishui-comment-recheck" else
+                                    "正在核对曲目、提交评论并复查…" if action == "qishui-comment" else
+                                    "正在读取官方任务…")}
+        if action == "qishui-run":
+            _LAST_RESULT["run_job"] = {"request_id": task_id["request_id"],
+                "status": "run_queued", "stage": "preflight",
+                "observed_date": datetime.now(_SHANGHAI).date().isoformat(),
+                "message": _LAST_RESULT["message"]}
         if _WORKER is None or not _WORKER.is_alive():
             _WORKER = BrowserWorker()
             _WORKER.start()

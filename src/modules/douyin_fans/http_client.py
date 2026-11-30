@@ -171,7 +171,8 @@ def _cookies(value, current: datetime) -> httpx.Cookies:
 
 
 def fetch_circle(fandom_id, *, account_id="", cookies=None, headers=None,
-                 common_params=None, checkin=False, now=None, transport=None):
+                 common_params=None, checkin=False, now=None, transport=None,
+                 expected_anchor_uid=None, before_checkin=None):
     """Read authenticated official state; optionally sign in and re-read it.
 
     `common_params` supplies native host query parameters and is private.
@@ -283,6 +284,12 @@ def fetch_circle(fandom_id, *, account_id="", cookies=None, headers=None,
             return set_result("authentication_required", "趣追接口尚未确认登录，需要有效的客户端认证。")
         if fandom is None:
             return set_result("invalid_circle", "未取得与当前圈子 ID 一致的有效圈子资料。")
+        if expected_anchor_uid is not None:
+            anchor = (output["circle"].get("live_fans_club_info") or {}).get("anchor_uid")
+            if (not re.fullmatch(r"[0-9]{1,32}", str(expected_anchor_uid))
+                    or str(anchor or "") != str(expected_anchor_uid)):
+                output["signed_today"] = None
+                return set_result("target_mismatch", "圈子资料未确认目标主播，未提交签到。")
         if ((calendar is True and output["join_status"] != 2)
                 or (calendar is False and output["join_status"] == 2)):
             return set_result("unconfirmed", "圈子资料与今日日历的签到状态不一致，未提交签到。")
@@ -297,6 +304,13 @@ def fetch_circle(fandom_id, *, account_id="", cookies=None, headers=None,
             return set_result("unconfirmed", "圈子加入或签到状态尚不能确认，未提交签到。")
         if calendar is not False:
             return set_result("unconfirmed", "未能明确读取今日日历，未提交签到。")
+        if before_checkin is not None:
+            try:
+                allowed = before_checkin() is True
+            except Exception:
+                allowed = False
+            if not allowed:
+                return set_result("context_changed", "签到前绑定会话、目标或日期已变化，未提交签到。")
         signed = request("POST", JOIN, {"business_id": fandom_id, "fandom_id": fandom_id,
                          "business_type": 3, "join_type": 3, "action": 1, "level": 0})
         if not isinstance(signed, dict) or _integer(signed.get("status_code")) != 0:
@@ -309,6 +323,11 @@ def fetch_circle(fandom_id, *, account_id="", cookies=None, headers=None,
         after_join = _integer(after.get("user_join_status")) if after else None
         output["join_status"] = after_join if after_join in (0, 1, 2) else None
         output["signed_today"] = after_calendar if after else None
+        if expected_anchor_uid is not None:
+            anchor = (output["circle"].get("live_fans_club_info") or {}).get("anchor_uid")
+            if str(anchor or "") != str(expected_anchor_uid):
+                output["signed_today"] = None
+                return set_result("unconfirmed", "签到后圈子资料未确认同一目标主播，不记为成功。")
         if after and after_join == 2 and after_calendar is True:
             return set_result("success", "签到后重新读取官方圈子资料及今日日历，已确认今日签到。", True)
         return set_result("unconfirmed", "签到请求返回后未能复查确认今日已签到，不记为成功。")

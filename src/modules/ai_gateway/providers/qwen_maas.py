@@ -42,6 +42,25 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _insufficient_quota(response):
+    """Classify a bounded error body without exposing upstream text or values."""
+    if response.status_code not in (402, 429):
+        return False
+    body = bytearray()
+    try:
+        for part in response.iter_bytes(chunk_size=1024):
+            if len(body) + len(part) > 8192:
+                return False
+            body.extend(part)
+        value = json.loads(body)
+    except (httpx.HTTPError, ValueError, UnicodeError):
+        return False
+    error = value.get("error") if isinstance(value, dict) else None
+    return isinstance(error, dict) and (
+        error.get("code") in ("balance_insufficient", "insufficient_quota") or
+        error.get("type") == "insufficient_quota")
+
+
 def _events(response):
     event, lines, size = "", [], 0
     for line in response.iter_lines():
@@ -342,6 +361,12 @@ class QwenMaasTransport:
                         if response.status_code == 401:
                             credential.pop("_qwen_maas", None)
                         status = response.status_code if response.status_code in (400, 401, 402, 403, 404, 429) else 502
+                        if _insufficient_quota(response):
+                            raise GatewayError("千问办公账号额度不足，请在官方客户端检查余额或可用额度；更换网关 API Key 无法解决",
+                                               status, "insufficient_quota")
+                        if response.status_code == 429:
+                            raise GatewayError("千问办公请求受限（HTTP 429），请稍后重试或在官方客户端检查额度",
+                                               status, "upstream_error")
                         raise GatewayError(f"千问办公对话失败（HTTP {response.status_code}）", status, "upstream_error")
                     if anthropic:
                         yield from _anthropic_chunks(_events(response), payload["model"])

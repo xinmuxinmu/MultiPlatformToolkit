@@ -21,6 +21,7 @@ def default_providers() -> dict:
     candidates = [("doubao", "豆包", "doubao", "DoubaoProvider"),
                   ("qwen", "千问办公", "qwen", "QwenProvider"),
                   ("kimi", "Kimi", "kimi", "KimiProvider"),
+                  ("mcloud", "中国移动云盘（灵犀）", "mcloud", "MCloudProvider"),
                   ("zhipu", "智谱清言", "zhipu", "ZhipuProvider"),
                   ("codearts", "CodeArts Agent", "codearts", "CodeArtsProvider"),
                   ("trae", "Trae CN", "trae", "TraeProvider"),
@@ -115,8 +116,13 @@ class Gateway:
         with self.lock:
             self.sessions[sid] = dict(provider=provider_id, private=private, expires_at=expires_at,
                                       status="pending", lock=threading.Lock())
-        return dict(id=sid, provider=provider_id, status="pending", auth_url=url, expires_at=expires_at,
-                    qr_data=qr_data)
+        public = dict(id=sid, provider=provider_id, status="pending", auth_url=url, expires_at=expires_at,
+                      qr_data=qr_data)
+        hint = private.get("login_hint")
+        if (isinstance(hint, str) and hint.strip() and len(hint) <= 300
+                and not any(ord(char) < 32 or ord(char) == 127 for char in hint)):
+            public["login_hint"] = hint.strip()
+        return public
 
     def poll_login(self, session_id):
         with self.lock:
@@ -126,36 +132,46 @@ class Gateway:
         if not session["lock"].acquire(blocking=False):
             return {"status": "pending"}
         try:
-            if session["status"] == "authorized":
-                return {"status": "authorized", "account": session["account"]}
-            if session["expires_at"] <= time.time():
-                session["private"] = {}
-                return {"status": "expired"}
-            result = self.provider(session["provider"], "login").poll_login(session["private"])
-            status = result.get("status", "pending")
-            if status in ("authorized", "completed"):
-                profile = result.get("profile") or {}
-                account = self.store.upsert(session["provider"], result["credential"],
-                                            str(result.get("external_id") or profile.get("id") or ""),
-                                            result.get("label") or profile.get("name") or "")
-                session.update(status="authorized", account=account, private={})
-                return {"status": "authorized", "account": account}
-            if status not in ("pending", "scanned", "expired", "denied"):
-                raise GatewayError("平台返回未知授权状态", 502)
-            if status in ("expired", "denied"):
-                session["expires_at"] = 0
-                session["private"] = {}
-            return {"status": status}
+            with self.lock:
+                if self.sessions.get(session_id) is not session:
+                    raise GatewayError("扫码会话不存在或已取消", 404, "session_not_found")
+                if session["status"] == "authorized":
+                    return {"status": "authorized", "account": session["account"]}
+                if session["expires_at"] <= time.time():
+                    session["private"] = {}
+                    return {"status": "expired"}
+                private = session["private"]
+            result = self.provider(session["provider"], "login").poll_login(private)
+            # The network poll runs without the gateway lock so cancellation is
+            # immediate. Recheck identity and expiry atomically before saving.
+            with self.lock:
+                if self.sessions.get(session_id) is not session:
+                    raise GatewayError("扫码会话不存在或已取消", 404, "session_not_found")
+                if session["expires_at"] <= time.time():
+                    session["private"] = {}
+                    return {"status": "expired"}
+                status = result.get("status", "pending")
+                if status in ("authorized", "completed"):
+                    profile = result.get("profile") or {}
+                    account = self.store.upsert(session["provider"], result["credential"],
+                                                str(result.get("external_id") or profile.get("id") or ""),
+                                                result.get("label") or profile.get("name") or "")
+                    session.update(status="authorized", account=account, private={})
+                    return {"status": "authorized", "account": account}
+                if status not in ("pending", "scanned", "expired", "denied"):
+                    raise GatewayError("平台返回未知授权状态", 502)
+                if status in ("expired", "denied"):
+                    session["expires_at"] = 0
+                    session["private"] = {}
+                return {"status": status}
         finally:
             session["lock"].release()
 
     def cancel_login(self, session_id):
         with self.lock:
-            session = self.sessions.get(session_id)
-        if session:
-            with session["lock"]:
-                with self.lock:
-                    self.sessions.pop(session_id, None)
+            session = self.sessions.pop(session_id, None)
+            if session:
+                session["private"] = {}
 
     def import_local(self, provider_id):
         provider = self.provider(provider_id, "local_import")
@@ -163,6 +179,17 @@ class Gateway:
         accounts = [self.store.upsert(provider_id, row["credential"], str(row["external_id"]), row.get("label", ""))
                     for row in rows]
         return {"accounts": accounts, "count": len(accounts)}
+
+    def import_credential(self, provider_id, options):
+        provider = self.provider(provider_id, "credential_import")
+        row = provider.import_credential(options)
+        if (not isinstance(row, dict) or not isinstance(row.get("credential"), dict)
+                or not row["credential"] or not isinstance(row.get("external_id"), str)
+                or not row["external_id"].strip()):
+            raise GatewayError("平台未返回有效账号凭据", 502, "invalid_identity")
+        account = self.store.upsert(provider_id, row["credential"], row["external_id"],
+                                    row.get("label", ""))
+        return {"accounts": [account], "count": 1}
 
     def import_all_local(self):
         """Import every provider's local session independently; one missing client must not block others."""
@@ -269,7 +296,7 @@ class Gateway:
                 raise GatewayError("指定账号不存在、已停用或属于其他平台", 404, "account_not_found")
             return account
         if not accounts:
-            raise GatewayError("该平台没有启用的账号，请先扫码或导入本机登录态", 409, "no_accounts")
+            raise GatewayError("该平台没有启用的账号，请先扫码、导入本机登录态或导入反代凭据", 409, "no_accounts")
         with self.lock:
             cursor = self.cursors.get(provider_id, 0)
             self.cursors[provider_id] = cursor + 1

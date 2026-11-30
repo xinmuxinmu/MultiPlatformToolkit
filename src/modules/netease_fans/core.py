@@ -28,7 +28,7 @@ from app.paths import DATA_ROOT
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 APP_ID = "netease-fans"
 
 HOME = DATA_ROOT / "netease_fans"
@@ -60,6 +60,10 @@ LIKED_VERSION = 2
 
 class FansError(Exception):
     pass
+
+
+class SubmissionUncertain(FansError):
+    """连接中断时，服务端可能已经受理写入，须先核验。"""
 
 
 # ---------------------------------------------------------------- eapi 加密
@@ -243,11 +247,11 @@ class Client:
         return ck.get("__csrf") or ""
 
     def eapi(self, path: str, payload: dict, query: str = "", timeout=15,
-             retries=2, host: str = EAPI_HOST):
+             retries=2, host: str = EAPI_HOST, *, read_only=False):
         """path 形如 /eapi/fans/group/mission/all。
 
-        interface3 偶尔会直接掐断连接（RemoteDisconnected），交给上层当业务
-        失败处理太冤，这里退避重试几次。
+        只读请求断连后退避重试；写请求可能已被受理，交给任务列表核验，
+        不自动重发，避免重复发布笔记。
         """
         sign_path = path.replace("/eapi/", "/api/", 1)
         url = host + path + (("?" + query) if query else "")
@@ -260,6 +264,7 @@ class Client:
             "Accept": "*/*",
             "Cookie": self.cookie,
         }
+        retries = max(0, int(retries)) if read_only else 0
         last = None
         status, text = 0, ""
         for attempt in range(retries + 1):
@@ -269,6 +274,9 @@ class Client:
             except (OSError, http.client.HTTPException) as exc:
                 last = exc
                 if attempt >= retries:
+                    if not read_only:
+                        raise SubmissionUncertain(
+                            f"连接中断，提交结果未确认，等待任务进度核验：{exc}") from exc
                     raise FansError(f"网络请求失败，重试 {retries} 次都没通：{exc}")
                 time.sleep(1.0 + attempt)
         if not text and last is not None:
@@ -276,7 +284,15 @@ class Client:
         try:
             data = json.loads(text)
         except Exception:
+            if not read_only:
+                raise SubmissionUncertain(
+                    f"提交响应无法解析（HTTP {status}），等待任务进度核验")
             raise FansError(f"接口返回的不是 JSON（HTTP {status}）：{text[:160]}")
+        if not isinstance(data, dict):
+            if not read_only:
+                raise SubmissionUncertain(
+                    f"提交响应格式异常（HTTP {status}），等待任务进度核验")
+            raise FansError(f"接口返回的不是 JSON 对象（HTTP {status}）")
         code = data.get("code")
         if code == 404:
             raise FansError(f"接口不存在：{path}（平台可能改过路径）")
@@ -289,21 +305,24 @@ class Client:
     # ---- 业务接口
     def group_detail(self, group_id: str):
         return self.eapi("/eapi/social/fansgroup/bff/detail/get",
-                         {"groupId": group_id}, query=f"groupId={group_id}")
+                         {"groupId": group_id}, query=f"groupId={group_id}",
+                         read_only=True)
 
     def my_detail(self, group_id: str):
         return self.eapi("/eapi/social/fansgroup/bff/user/group/detail/get",
-                         {"groupId": group_id}, query=f"groupId={group_id}")
+                         {"groupId": group_id}, query=f"groupId={group_id}",
+                         read_only=True)
 
     def missions(self, group_id: str):
         return self.eapi("/eapi/fans/group/mission/all",
-                         {"fansGroupId": group_id}, query=f"fansGroupId={group_id}")
+                         {"fansGroupId": group_id}, query=f"fansGroupId={group_id}",
+                         read_only=True)
 
-    def feed(self, group_id: str, size=10):
-        q = (f"artistSelf=0&cursor=0&fansGroupId={group_id}&size={size}")
+    def feed(self, group_id: str, size=10, cursor="0"):
+        params = {"artistSelf": "0", "cursor": str(cursor),
+                  "fansGroupId": group_id, "size": str(size)}
         return self.eapi("/eapi/fans/group/feed/recommend/get",
-                         {"artistSelf": "0", "cursor": "0",
-                          "fansGroupId": group_id, "size": str(size)}, query=q)
+                         params, query=urllib.parse.urlencode(params), read_only=True)
 
     def like_resource(self, thread_id: str, group_id: str):
         """点赞乐迷笔记。
@@ -350,17 +369,24 @@ class Client:
             "content": content,
             "csrf_token": ck.get("__csrf", ""),
         }).encode()
-        status, text = _post(WEB_HOST + "/api/v1/resource/comments/add", body, {
-            "User-Agent": UA_DESKTOP,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": referer,
-            "Cookie": self.cookie,
-        }, timeout=timeout)
+        try:
+            status, text = _post(WEB_HOST + "/api/v1/resource/comments/add", body, {
+                "User-Agent": UA_DESKTOP,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": referer,
+                "Cookie": self.cookie,
+            }, timeout=timeout)
+        except (OSError, http.client.HTTPException) as exc:
+            raise SubmissionUncertain(
+                f"评论连接中断，提交结果未确认，等待任务进度核验：{exc}") from exc
         try:
             data = json.loads(text)
         except Exception:
-            raise FansError(
-                f"评论接口返回的不是 JSON（HTTP {status}）：{text[:160]}")
+            raise SubmissionUncertain(
+                f"评论提交响应无法解析（HTTP {status}），等待任务进度核验")
+        if not isinstance(data, dict):
+            raise SubmissionUncertain(
+                f"评论提交响应格式异常（HTTP {status}），等待任务进度核验")
         code = data.get("code")
         if code != 200:
             raise FansError(
@@ -577,6 +603,34 @@ def parse_missions(data: dict) -> list:
     return items
 
 
+def _mission_data(response: dict) -> dict:
+    """空任务列表有效，缺失任务结构的响应不能当成空列表。"""
+    raw = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(raw, dict):
+        raise FansError("任务接口缺少有效 data，无法核验进度")
+    normal = raw.get("normal")
+    original = raw.get("originality")
+    if not (isinstance(normal, dict) and isinstance(normal.get("data"), list)
+            or isinstance(original, dict)
+            and isinstance(original.get("data"), (dict, list))):
+        raise FansError("任务接口缺少任务列表，无法核验进度")
+    for section in (normal, original):
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            raise FansError("任务列表格式异常，无法核验进度")
+        records = section.get("data")
+        if records is None:
+            continue
+        if isinstance(records, dict):
+            records = [records] if records else []
+        if not isinstance(records, list) or any(
+                not isinstance(m, dict) or m.get("missionId") is None
+                for m in records):
+            raise FansError("任务列表格式异常，无法核验进度")
+    return raw
+
+
 def classify(item: dict) -> str:
     """把任务标题归到具体动作上。标题会改，所以按关键词匹配。"""
     text = f"{item.get('title','')}{item.get('subtitle','')}"
@@ -635,16 +689,26 @@ class Task:
             result = NeteaseFans(cfg, self.log).run()
         except FansError as exc:
             self.log("error", str(exc))
-            result = {"error": str(exc)}
+            result = {"error": str(exc), "status": "failed", "fail": 1}
         except Exception as exc:  # noqa: BLE001
             self.log("error", f"出了点意外：{exc}")
-            result = {"error": str(exc)}
+            result = {"error": str(exc), "status": "failed", "fail": 1}
         finally:
+            if result.get("error"):
+                message = "本次执行失败，请查看日志"
+            elif result.get("fail"):
+                message = "本次执行结束，存在失败项"
+            elif result.get("pending"):
+                message = "本次执行结束，仍有任务待核验"
+            elif result.get("partial"):
+                message = "本次执行结束，部分任务尚未完成"
+            else:
+                message = "本次执行结束，任务已核验"
+            self.log("finish", message)
             with self.lock:
                 self.summary = result
                 self.running = False
                 self.done = True
-            self.log("finish", "全部完成")
 
 
 TASK = Task()
@@ -667,19 +731,24 @@ class NeteaseFans:
         time.sleep(random.uniform(min(a, b), max(a, b)))
 
     # ---- 只读：拉一份完整状态
-    def refresh(self) -> dict:
-        client = self._client()
+    def refresh(self, *, client=None) -> dict:
+        client = client or self._client()
         group_id = self._resolve_group(client)
+        cached = load_state()
+        if str((cached.get("group") or {}).get("id")) != str(group_id):
+            cached = {}
 
         info = {}
+        warnings = []
         try:
             detail = client.group_detail(group_id).get("data") or {}
             info = detail.get("fansGroupInfo") or {}
         except FansError as exc:
-            self.log("warn", f"读团信息失败：{exc}")
+            warn = f"读团信息失败：{exc}"
+            warnings.append(warn)
+            self.log("warn", warn)
 
         member = {}
-        warn = ""
         try:
             payload = client.my_detail(group_id).get("data") or {}
             member = payload.get("fansGroupMemberDetail") or {}
@@ -687,21 +756,35 @@ class NeteaseFans:
                 # 登录态失效时接口通常也回 200，只是 data 是空的，
                 # 不判断的话界面会显示一片空白，看不出是没登录还是没入团。
                 warn = "读不到你的团员信息：Cookie 可能已失效，或这个账号还没加入该乐迷团"
+                warnings.append(warn)
                 self.log("warn", warn)
         except FansError as exc:
             warn = f"读亲密度失败：{exc}"
+            warnings.append(warn)
             self.log("warn", warn)
 
-        missions, extra = [], {}
+        missions = []
+        extra = {key: cached[key] for key in ("daily_max", "remaining_integral")
+                 if key in cached}
+        missions_verified = False
+        missions_error = ""
+        missions_fetched_at = cached.get("missions_fetched_at", cached.get("fetched_at"))
         try:
-            raw = client.missions(group_id).get("data") or {}
+            raw = _mission_data(client.missions(group_id))
             missions = parse_missions(raw)
+            missions_verified = True
+            missions_fetched_at = int(time.time())
             extra = {
                 "daily_max": raw.get("dailyMaxIntimacy"),
                 "remaining_integral": raw.get("remainingIntegral"),
             }
         except FansError as exc:
-            self.log("warn", f"读任务列表失败：{exc}")
+            warn = f"读任务列表失败：{exc}；保留上次进度，等待核验"
+            missions_error = warn
+            warnings.append(warn)
+            self.log("warn", warn)
+            missions = [{**m, "verified": False} for m in cached.get("missions", [])
+                        if isinstance(m, dict)]
 
         level = member.get("level") or {}
         state = {
@@ -728,9 +811,18 @@ class NeteaseFans:
                 "joined": member.get("joined"),
             },
             "missions": missions,
-            "warn": warn,
+            "group_verified": bool(info),
+            "me_verified": bool(member),
+            "missions_verified": missions_verified,
+            "missions_error": missions_error,
+            "missions_fetched_at": missions_fetched_at,
+            "warn": "；".join(warnings),
             **extra,
         }
+        if not info and cached.get("group"):
+            state["group"] = {**cached["group"], "id": group_id}
+        if not member and cached.get("me"):
+            state["me"] = dict(cached["me"])
         save_state(state)
         return state
 
@@ -790,7 +882,9 @@ class NeteaseFans:
         before = self._snapshot(client, group_id)
         if before is None:
             self.log("error", "读取任务列表失败，本次先不执行")
-            return {"ok": 0, "fail": 1, "skipped": 0, "error": "读取任务列表失败"}
+            return {"ok": 0, "fail": 1, "skipped": 0, "pending": 0,
+                    "partial": 0, "status": "failed", "error": "读取任务列表失败"}
+        before_at = int(time.time())
 
         selected = self._selected_missions()
         pending = self._build_plan(before)
@@ -808,11 +902,12 @@ class NeteaseFans:
             else:
                 self.log("info", "勾选的任务都完成了，没有要动的")
             return {"ok": 0, "already": len(before) - len(pending),
-                    "fail": 0, "skipped": unselected}
+                    "fail": 0, "skipped": unselected, "pending": 0,
+                    "partial": 0, "status": "success"}
         if unselected:
             self.log("info", f"未勾选 {unselected} 项，跳过")
 
-        done = fail = 0
+        done = fail = partial = unverified = 0
         skipped = unselected
         board_id = ""
         group_name = ""
@@ -844,44 +939,78 @@ class NeteaseFans:
                     self.log("info", f"{label} → 已提交，等待核验")
                 else:
                     skipped += 1
+            except SubmissionUncertain as exc:
+                submitted.append(item)
+                self.log("warn", f"{label} → {exc}")
             except FansError as exc:
                 fail += 1
                 self.log("error", f"{label} 失败：{exc}")
             self._sleep()
 
-        after = self._snapshot(client, group_id)
-        if after is None:
-            after = before
-        elif submitted and any(not self._moved(before, after, m) for m in submitted):
-            time.sleep(2)
+        # 最终刷新也能读到延迟入账的进度，必须在汇总之前使用它。
+        state = self.refresh(client=client)
+        after = state["missions"] if state.get("missions_verified") else None
+        after_at = state.get("missions_fetched_at")
+        for delay in (2, 4):
+            if not submitted or (after is not None and all(
+                    self._moved(before, after, m) for m in submitted)):
+                break
+            self.log("info", "部分任务尚未核验，稍后只读取任务进度")
+            time.sleep(delay)
             retry = self._snapshot(client, group_id)
             if retry is not None:
                 after = retry
+                after_at = int(time.time())
+
+        if after is not None:
+            state["missions"] = after
+            state["missions_verified"] = True
+            state["missions_fetched_at"] = after_at
+            mission_warning = state.get("missions_error") or ""
+            if mission_warning:
+                state["warn"] = state.get("warn", "").replace(mission_warning, "").strip("；")
+                state["missions_error"] = ""
+        else:
+            state["missions"] = [{**m, "verified": False} for m in before]
+            state["missions_verified"] = False
+            state["missions_fetched_at"] = before_at
+        save_state(state)
 
         old = {str(m["id"]): m for m in before}
-        new = {str(m["id"]): m for m in after}
+        new = {str(m["id"]): m for m in after or []}
         for item in submitted:
             mid = str(item.get("id"))
             label = item.get("subtitle") or item.get("title")
             prev = (old.get(mid) or {}).get("current") or 0
+            if mid not in new:
+                unverified += 1
+                reason = "任务列表读取失败" if after is None else "任务列表未返回该任务"
+                self.log("warn", f"{label} → 已提交，{reason}，等待核验")
+                continue
             cur = (new.get(mid) or {}).get("current") or 0
             total = (new.get(mid) or {}).get("total") or item.get("total") or 0
             finished = ((new.get(mid) or {}).get("status") == "COMPLETED"
                         or (total and cur >= total))
-            if finished or cur > prev:
+            if finished:
                 done += 1
-                self.log("success", f"{label} → 已计入（{cur}/{total or '—'}）")
+                self.log("success", f"{label} → 已完成（{cur}/{total or '—'}）")
+            elif cur > prev:
+                partial += 1
+                self.log("info", f"{label} → 已计入（{cur}/{total or '—'}），任务尚未完成")
             else:
-                fail += 1
-                self.log("warn", f"{label} → 提交后进度没变"
-                                  f"（{cur}/{total or '—'}），可能未计入")
+                unverified += 1
+                self.log("warn", f"{label} → 已提交，进度暂未增长"
+                                  f"（{cur}/{total or '—'}），等待核验")
 
-        gained = self._gain(before, after)
-        self.log("info", f"任务状态：完成 {done} · 失败 {fail} · 跳过 {skipped}")
+        gained = self._gain(before, after or [])
+        self.log("info", f"任务状态：完成 {done} · 部分完成 {partial} · 待核验 {unverified}"
+                         f" · 失败 {fail} · 跳过 {skipped}")
         if gained:
             self.log("success", "本次亲密值变化：" + "，".join(gained))
-        save_state(self.refresh())
+        status = ("failed" if fail and not (done or partial or unverified) else
+                  "partial" if fail or partial else "pending" if unverified else "success")
         return {"ok": done, "fail": fail, "skipped": skipped,
+                "partial": partial, "pending": unverified, "status": status,
                 "already": max(0, len(before) - len(pending)), "gain": gained}
 
     @staticmethod
@@ -900,7 +1029,7 @@ class NeteaseFans:
 
     def _snapshot(self, client, group_id):
         try:
-            raw = client.missions(group_id).get("data") or {}
+            raw = _mission_data(client.missions(group_id))
             return parse_missions(raw)
         except FansError as exc:
             self.log("warn", f"读任务列表失败：{exc}")
@@ -997,7 +1126,15 @@ class NeteaseFans:
             # 笔记合并成同一条动态，后面的发布都不涨进度。
             for i in range(max(1, need)):
                 text = f"{base_text}（No.{random.randint(100, 999)}）"
-                client.publish_note(title, text, board_id, group_name, pics)
+                try:
+                    client.publish_note(title, text, board_id, group_name, pics)
+                except SubmissionUncertain:
+                    raise
+                except FansError as exc:
+                    if i:
+                        raise SubmissionUncertain(
+                            f"已发布 {i}/{need} 条笔记，后续发布失败，等待核验已提交进度：{exc}") from exc
+                    raise
                 self.log("info", f"笔记已发布：{text}")
                 if i < max(1, need) - 1:
                     self._sleep()
@@ -1015,7 +1152,15 @@ class NeteaseFans:
             # 随机抽不同的歌，避免反复播同一首导致服务端不重复计数。
             count = min(len(ids), max(need or 1, int(self.cfg.get("play_count") or 1)))
             for i, sid in enumerate(random.sample(ids, count)):
-                client.play_progress(sid)
+                try:
+                    client.play_progress(sid)
+                except SubmissionUncertain:
+                    raise
+                except FansError as exc:
+                    if i:
+                        raise SubmissionUncertain(
+                            f"已提交播放 {i}/{count} 首，后续提交失败，等待核验已提交进度：{exc}") from exc
+                    raise
                 if i < count - 1:
                     self._sleep()
             return True
@@ -1024,31 +1169,81 @@ class NeteaseFans:
 
     def _like_notes(self, client, group_id, need) -> bool:
         liked = load_liked()
-        try:
-            records = (client.feed(group_id, size=min(50, max(10, need + 5)))
-                       .get("data") or {}).get("records") or []
-        except FansError as exc:
-            raise FansError(f"拉推荐笔记失败：{exc}")
         targets = []
-        for r in records:
-            tid = str(r.get("threadId") or "")
-            if not tid or tid in liked or r.get("owner"):
-                continue
-            # info.liked 已经赞过的再点一次不会涨进度，别浪费次数
-            if (r.get("info") or {}).get("liked"):
-                continue
-            targets.append(tid)
+        seen_threads = set()
+        seen_cursors = set()
+        cursor = "0"
+        feed_error = ""
+        for _ in range(5):
+            if cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            try:
+                data = client.feed(group_id, size=50, cursor=cursor).get("data")
+                if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+                    raise FansError("推荐笔记返回的数据格式不完整")
+            except FansError as exc:
+                if not targets:
+                    raise FansError(f"拉推荐笔记失败：{exc}") from exc
+                feed_error = str(exc)
+                self.log("warn", f"后续推荐笔记读取失败，先处理已取得的 {len(targets)} 条：{exc}")
+                break
+            for r in data["records"]:
+                if not isinstance(r, dict):
+                    continue
+                tid = str(r.get("threadId") or "")
+                if not tid or tid in seen_threads:
+                    continue
+                seen_threads.add(tid)
+                if tid in liked or r.get("owner"):
+                    continue
+                # info.liked 已经赞过的再点一次不会涨进度，别浪费次数
+                info = r.get("info") or {}
+                if isinstance(info, dict) and info.get("liked"):
+                    continue
+                targets.append(tid)
+                if len(targets) >= need:
+                    break
+            if len(targets) >= need:
+                break
+            page = data.get("page") or {}
+            if not isinstance(page, dict) or not page.get("more"):
+                break
+            next_cursor = page.get("cursor")
+            if next_cursor is None or str(next_cursor) == "":
+                break
+            cursor = str(next_cursor)
         if not targets:
             self.log("warn", "推荐流里没有可点赞的新笔记")
             return False
         hit = 0
         for tid in targets[:need]:
-            client.like_resource(tid, group_id)
+            try:
+                client.like_resource(tid, group_id)
+            except SubmissionUncertain as exc:
+                # 断连前服务端可能已经受理，保留本条以免下次重复提交。
+                liked[tid] = int(time.time())
+                save_liked(liked)
+                raise SubmissionUncertain(
+                    f"已提交点赞 {hit}/{need} 条，另 1 条结果待核验，"
+                    f"剩余 {max(0, need - hit - 1)} 条未执行：{exc}") from exc
+            except FansError as exc:
+                if hit:
+                    raise SubmissionUncertain(
+                        f"已提交点赞 {hit}/{need} 条，后续点赞失败，"
+                        f"剩余 {need - hit} 条未完成：{exc}") from exc
+                raise
             liked[tid] = int(time.time())
+            save_liked(liked)
             hit += 1
             self._sleep()
-        save_liked(liked)
-        self.log("info", f"点赞 {hit} 条笔记")
+        self.log("info" if hit >= need else "warn",
+                 f"已提交点赞 {hit}/{need} 条笔记"
+                 + (f"，还差 {need - hit} 条，推荐流中可用笔记不足" if hit < need else ""))
+        if feed_error:
+            raise SubmissionUncertain(
+                f"已提交点赞 {hit}/{need} 条，后续推荐笔记读取失败，"
+                f"剩余 {need - hit} 条未执行：{feed_error}")
         return hit > 0
 
 

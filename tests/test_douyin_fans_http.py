@@ -179,6 +179,49 @@ class FandomHttpTests(unittest.TestCase):
         self.assertEqual(result["result"]["status"], "already")
         self.assertEqual(len(self.requests), 3)
 
+    def test_required_anchor_must_match_before_checkin_or_already_confirmation(self):
+        for status, signed in ((1, False), (2, True)):
+            for anchor in (None, "999", True):
+                with self.subTest(status=status, anchor=anchor):
+                    data = meta(status)
+                    data["fandom"]["live_fans_club_info"] = {"anchor_uid": anchor}
+                    result = self.fetch([{"status_code": 0, "is_login": True}, data, calendar(signed)],
+                                        checkin=True, expected_anchor_uid="123")
+                    self.assertEqual(result["result"]["status"], "target_mismatch")
+                    self.assertFalse(result["result"]["verified"])
+                    self.assertIsNone(result["signed_today"])
+                    self.assertEqual(len(self.requests), 3)
+
+    def test_post_guard_must_explicitly_allow_and_exceptions_never_leak(self):
+        def broken():
+            raise RuntimeError("private-guard-cookie")
+        for guard in (lambda: False, lambda: None, lambda: 1, broken):
+            result = self.fetch([{"status_code": 0, "is_login": True}, meta(), calendar()],
+                                checkin=True, before_checkin=guard)
+            self.assertEqual(result["result"]["status"], "context_changed")
+            self.assertEqual(len(self.requests), 3)
+            self.assertNotIn("private-guard-cookie", json.dumps(result))
+
+    def test_matching_anchor_and_guard_allow_one_post_with_fresh_target_verification(self):
+        before, after = meta(), meta(2)
+        for row in (before, after):
+            row["fandom"]["live_fans_club_info"] = {"anchor_uid": "123"}
+        result = self.fetch([{"status_code": 0, "is_login": True}, before, calendar(),
+                             {"status_code": 0}, after, calendar(True)],
+                            checkin=True, expected_anchor_uid="123", before_checkin=lambda: True)
+        self.assertTrue(result["result"]["verified"])
+        self.assertEqual(sum(r.method == "POST" for r in self.requests), 1)
+
+    def test_after_anchor_change_is_never_a_verified_success(self):
+        before, after = meta(), meta(2)
+        before["fandom"]["live_fans_club_info"] = {"anchor_uid": "123"}
+        after["fandom"]["live_fans_club_info"] = {"anchor_uid": "999"}
+        result = self.fetch([{"status_code": 0, "is_login": True}, before, calendar(),
+                             {"status_code": 0}, after, calendar(True)],
+                            checkin=True, expected_anchor_uid="123")
+        self.assertFalse(result["result"]["verified"])
+        self.assertIsNone(result["signed_today"])
+
     def test_http_error_redirect_html_and_bad_json_are_not_success(self):
         for bad in (
             httpx.Response(403, json={"status_code": 0, "is_login": True}),

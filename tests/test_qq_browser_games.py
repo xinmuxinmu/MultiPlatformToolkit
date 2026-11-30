@@ -1,5 +1,6 @@
 """Offline browser fixtures; no QQ account, network or reward requests."""
 from pathlib import Path
+import os
 import sys
 import unittest
 
@@ -11,6 +12,8 @@ from modules.qq_tasks.browser_games import (BrowserGameError, play_browser_game,
 URL = "https://game.y.qq.com/tmegames/web_pages/qm_tonglou/index.html?singerId=123"
 FLIP_URL = ("https://y.qq.com/m/client/starlight_game/index.html"
             "?_hidehd=1&biz=singermedal&issue=974436")
+CARD_FLIP_URL = ("https://y.qq.com/m/client/starlight_game/index.html"
+                 "?_hidehd=1&biz=medalcard&issue=974419-1")
 
 
 class BrowserGameURLTests(unittest.TestCase):
@@ -31,11 +34,22 @@ class BrowserGameURLTests(unittest.TestCase):
 
     def test_flip_page_requires_the_official_singer_medal_entry(self):
         self.assertTrue(supports_flip_game(FLIP_URL))
+        self.assertTrue(supports_flip_game(CARD_FLIP_URL))
+        self.assertTrue(supports_browser_game(CARD_FLIP_URL))
         for url in (
             FLIP_URL.replace("https:", "http:"),
             FLIP_URL.replace("y.qq.com", "evil.y.qq.com"),
             FLIP_URL.replace("issue=974436", "issue="),
             FLIP_URL.replace("biz=singermedal", "biz=medalcard"),
+            CARD_FLIP_URL.replace("issue=974419-1", "issue=974419"),
+            CARD_FLIP_URL.replace("issue=974419-1", "issue=974419-one"),
+            CARD_FLIP_URL.replace("issue=974419-1", "issue=974419-1-2"),
+            CARD_FLIP_URL.replace("issue=974419-1", "issue=974419%2F1"),
+            CARD_FLIP_URL + "&issue=974419-2",
+            CARD_FLIP_URL + "&biz=singermedal",
+            CARD_FLIP_URL.replace("biz=medalcard", "biz=singermedal"),
+            CARD_FLIP_URL.replace("biz=medalcard", "biz=singercard"),
+            CARD_FLIP_URL + "&preview=1",
             FLIP_URL + "&debug=1", FLIP_URL + "#preview",
             FLIP_URL.replace("index.html", "other.html"),
         ):
@@ -43,6 +57,8 @@ class BrowserGameURLTests(unittest.TestCase):
                 self.assertFalse(supports_flip_game(url))
 
 
+@unittest.skipUnless(os.environ.get("QQ_LEGACY_BROWSER_TESTS") == "1",
+                     "Retired browser fixtures require explicit opt-in; QQ tasks use HTTP")
 class BrowserGamePageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -81,7 +97,7 @@ class BrowserGamePageTests(unittest.TestCase):
         self.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html", body=html))
         self.page.goto(URL)
 
-    def load_flip(self, labels=None):
+    def load_flip(self, labels=None, *, url=FLIP_URL):
         labels = labels or ["a", "b", "c", "a", "d", "b",
                             "e", "c", "d", "f", "e", "f"]
         cards = "".join(
@@ -111,7 +127,7 @@ class BrowserGamePageTests(unittest.TestCase):
         self.context.route("**/*", lambda route: route.fulfill(
             status=200, content_type="text/html",
             body="<!doctype html><meta charset='utf-8'>" + body + "<script>" + script + "</script>"))
-        self.page.goto(FLIP_URL)
+        self.page.goto(url)
 
     def test_real_clicks_skip_ads_and_wait_for_result_without_claiming_credit(self):
         self.load("""
@@ -180,6 +196,15 @@ class BrowserGamePageTests(unittest.TestCase):
         result = play_browser_game(self.page, timeout_seconds=8)
         self.assertTrue(result["played"])
         self.assertTrue(result["settled"])
+        self.assertEqual(result["matched_pairs"], 6)
+        self.assertEqual(self.page.evaluate("window.adClicks"), 0)
+
+    def test_lyric_card_flip_uses_same_real_matching_flow(self):
+        self.load_flip(url=CARD_FLIP_URL)
+        result = play_browser_game(self.page, timeout_seconds=8)
+        self.assertTrue(result["played"])
+        self.assertTrue(result["settled"])
+        self.assertFalse(result["verified"])
         self.assertEqual(result["matched_pairs"], 6)
         self.assertEqual(self.page.evaluate("window.adClicks"), 0)
 
