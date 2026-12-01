@@ -14,6 +14,7 @@ import requests
 
 from modules.ai_gateway.base import GatewayError
 from modules.ai_gateway.client_compat import ignored_parameters, validate_client_options
+from modules.ai_gateway.compat import openai_usage
 
 ORIGIN = "https://api.trae.cn"
 CHAT_ORIGIN = "https://trae-api-cn.mchost.guru"
@@ -297,12 +298,11 @@ class TraeProvider:
                     # do not reinterpret any of their fields as assistant text.
                     continue
                 if event == "token_usage":
-                    usage = {}
                     for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                         count = value.get(key)
                         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
                             raise GatewayError("Trae CN token 用量事件无效", 502, "invalid_stream")
-                        usage[key] = count
+                    usage = openai_usage(value)
                     continue
                 if (event != "output"
                         or set(value) - {"response", "reasoning_content", "tool_calls",

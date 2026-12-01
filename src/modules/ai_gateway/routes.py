@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -58,6 +58,43 @@ proxy_router = APIRouter(prefix="/v1", dependencies=[Depends(authenticate)])
 def page():
     return FileResponse(Path(__file__).resolve().parents[2] / "web_ui/modules/ai_gateway/ui.html",
                         headers={"Cache-Control": "no-store"})
+
+
+@router.get("/usage.js", include_in_schema=False)
+def usage_script():
+    return FileResponse(Path(__file__).resolve().parents[2] / "web_ui/modules/ai_gateway/usage.js",
+                        media_type="text/javascript", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/usage.css", include_in_schema=False)
+def usage_styles():
+    return FileResponse(Path(__file__).resolve().parents[2] / "web_ui/modules/ai_gateway/usage.css",
+                        media_type="text/css", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/usage")
+def usage(days: int = Query(7, ge=1, le=90),
+          granularity: str = Query("day", pattern="^(day|hour)$"),
+          provider: str | None = Query(None, max_length=100),
+          model: str | None = Query(None, max_length=500)):
+    result = _operation(lambda: GATEWAY.usage.summary(
+        days=days, granularity=granularity, provider=provider, model=model))
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/usage/pricing")
+def usage_pricing():
+    return JSONResponse(_operation(GATEWAY.usage.pricing), headers={"Cache-Control": "no-store"})
+
+
+@router.put("/api/usage/pricing")
+def update_usage_pricing(body: dict = Body(...)):
+    fields = {"input", "output", "cache_read", "cache_creation"}
+    if "model" not in body or set(body) - fields - {"model"}:
+        raise GatewayError("请指定完整模型 ID 和输入、输出、缓存的参考单价", 400, "invalid_pricing")
+    result = _operation(lambda: GATEWAY.usage.set_pricing(
+        body["model"], **{field: body.get(field) for field in fields}))
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/api/state")

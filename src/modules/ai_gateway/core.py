@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import copy
 import io
+import logging
 import threading
 import time
 import uuid
@@ -11,6 +12,10 @@ import qrcode
 
 from .base import GatewayError, UnavailableProvider
 from .store import AccountStore
+from .usage import UsageCapture, UsageStore, valid_model
+
+
+logger = logging.getLogger(__name__)
 
 
 def default_providers() -> dict:
@@ -50,8 +55,10 @@ def public_provider(provider) -> dict:
 
 
 class Gateway:
-    def __init__(self, store=None, providers=None):
+    def __init__(self, store=None, providers=None, usage=None):
         self.store = store or AccountStore()
+        usage_path = self.store.path.parent / "usage.sqlite3" if isinstance(self.store, AccountStore) else None
+        self.usage = usage if usage is not None else UsageStore(usage_path)
         self._providers = providers
         self.sessions = {}
         self.lock = threading.RLock()
@@ -308,6 +315,36 @@ class Gateway:
             return accounts[cursor % len(accounts)]
 
     def chat(self, payload, account_id=None):
+        started_at, timer = time.time(), time.perf_counter()
+        capture = UsageCapture(payload)
+        model = payload.get("model")
+        model = model if valid_model(model) else "unknown/unknown"
+        provider_id = model.split("/", 1)[0]
+        capture.account_id = None
+        status = "cancelled"
+        try:
+            pricing_snapshot = self.usage.price_snapshot(model)
+        except Exception:
+            pricing_snapshot = None
+            logger.warning("AI gateway usage pricing could not be read")
+        try:
+            yield from self._chat(payload, account_id, capture)
+            status = "success"
+        except GeneratorExit:
+            raise
+        except BaseException:
+            status = "failed"
+            raise
+        finally:
+            try:
+                self.usage.record(started_at=started_at, duration_ms=(time.perf_counter() - timer) * 1000,
+                                  provider=provider_id, model=model, account_id=capture.account_id,
+                                  status=status, pricing_snapshot=pricing_snapshot, **capture.result())
+            except Exception:
+                # Statistics must not interrupt a response or expose upstream content.
+                logger.warning("AI gateway usage record could not be saved")
+
+    def _chat(self, payload, account_id, capture):
         full_model = payload.get("model")
         model_help = ("请从 AI 统一网关页面模型目录复制完整 ID（平台/模型），"
                       "例如 workbuddy/default；也可通过 /v1/models 查询。")
@@ -323,6 +360,7 @@ class Gateway:
         if not isinstance(payload.get("messages"), list) or not payload["messages"]:
             raise GatewayError("messages 必须是非空数组")
         account = self.select_account(provider_id, account_id)
+        capture.account_id = account["id"]
         request = {**payload, "model": model, "stream": True}
         # Pin the chosen account for the entire request, including tool-call chunks.
         with self.account_lock(account["id"]):
@@ -347,6 +385,7 @@ class Gateway:
             chunks = None
             finished = False
             try:
+                capture.started_upstream = True
                 chunks = provider.chat(credential, request)
                 for chunk in chunks:
                     if not isinstance(chunk, dict):
@@ -357,6 +396,10 @@ class Gateway:
                         # Some desktop transports emit an empty string on
                         # intermediate chunks; this is not a terminal status.
                         finished = finished or bool(choice.get("finish_reason"))
+                    try:
+                        capture.add(chunk)
+                    except Exception:
+                        capture.estimable = False
                     yield {**chunk, "model": payload["model"]}
                 if not finished:
                     raise GatewayError("平台聊天流中断，未返回结束状态", 502, "incomplete_stream")

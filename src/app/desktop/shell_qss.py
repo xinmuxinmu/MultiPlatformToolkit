@@ -3,9 +3,10 @@ SHELL_QSS = """
 QWidget#workbenchShell { border: 1px solid palette(shadow); }
 QWidget#workbenchShell[windowMaximized="true"] { border: none; }
 QWidget#workbenchSidebar { background: palette(base); border-right: 1px solid palette(shadow); }
+QFrame#workbenchSidebarHeader { background: palette(base); border: none; }
 QWidget#workbenchNavItems, QWidget#workbenchNavViewport, QScrollArea#workbenchNavScroll,
 QWidget#workbenchNavGroups, QWidget#workbenchSearchResults { background: transparent; border: none; }
-QPushButton#workbenchBrand { background: transparent; color: palette(text); border: none; text-align: left; font-size: 16px; font-weight: bold; padding: 0; }
+QLabel#workbenchBrand { background: transparent; color: palette(text); border: none; font-size: 16px; font-weight: bold; padding: 0; }
 QLabel#workbenchBrandMark { background: transparent; border: none; }
 QLabel#workbenchBrandSub { background: transparent; color: palette(placeholder-text); border: none; font-size: 10px; }
 QLineEdit#workbenchSearch { background: palette(window); border: 1px solid palette(shadow); border-radius: 8px; padding: 8px 10px; font-size: 12px; }

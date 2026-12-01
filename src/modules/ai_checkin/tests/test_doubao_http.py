@@ -272,6 +272,114 @@ class DoubaoHttpCheckinTests(TestCase):
         self.assertEqual(result["status"], "already")
         self.assertEqual(post.call_count, 2)
 
+    def test_v3_completed_document_task_is_claimed_and_rechecked(self):
+        completed = {"campaign_code": "document_task", "task_id": "document-instance",
+                     "task_status": 2, "reward_mode": 1}
+        rewarded = {**completed, "task_status": 3}
+        with patch.object(doubao, "_doubao_post", side_effect=[
+            (200, {"code": 0, "data": {}}),
+            (200, {"code": 0, "data": {"campaign_code": doubao.V3_CAMPAIGN_CODE,
+                                               "tasks": [rewarded]}}),
+        ]) as post:
+            result = doubao._claim_completed_v3_tasks([completed], doubao.V3_CAMPAIGN_CODE, "sessionid=test")
+        self.assertEqual(result, {"attempted": 1, "rewarded": 1, "claim_failed": 0,
+                                 "unconfirmed": 0,
+                                 "items": [{"campaign_code": "document_task", "status": "rewarded"}]})
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].args[:2],
+                         ("/alice/ug/campaign/item/reward/claim/",
+                          {"task_id": "document-instance"}))
+        self.assertEqual(post.call_args_list[1].args[:2],
+                         ("/alice/ug/campaign/v3/detail/",
+                          {"campaign_group_code": doubao.V3_CAMPAIGN_CODE}))
+
+    def test_v3_daily_work_task_uses_only_returned_special_claim_fields(self):
+        completed = {"campaign_code": "pc_task_complete_work_task_daily",
+                     "task_id": "instance-123", "campaign_group_code": "returned-group",
+                     "task_status": "completed", "reward_mode": "CompleteThenClaim"}
+        rewarded = {**completed, "task_status": "rewarded"}
+        with patch.object(doubao, "_doubao_post", side_effect=[
+            (200, {"code": 0, "data": {}}),
+            (200, {"code": 0, "data": {"campaign_code": doubao.V3_CAMPAIGN_CODE,
+                                               "tasks": [rewarded]}}),
+        ]) as post:
+            result = doubao._claim_completed_v3_tasks([completed], doubao.V3_CAMPAIGN_CODE, "sessionid=test")
+        self.assertEqual(result["rewarded"], 1)
+        self.assertEqual(post.call_args_list[0].args[:2],
+                         ("/alice/ug/campaign/item/reward/claim/",
+                          {"task_id": "instance-123", "campaign_group_code": "returned-group",
+                           "campaign_item_code": "pc_task_complete_work_task_daily"}))
+
+    def test_v3_direct_claim_task_uses_campaign_and_item_codes_without_task_id(self):
+        available = {"campaign_code": "team_trial", "task_status": 1, "reward_mode": 2,
+                     "campaign_group_code": "returned-group"}
+        claimed = {**available, "task_status": 3}
+        with patch.object(doubao, "_doubao_post", side_effect=[
+            (200, {"code": 0, "data": {}}),
+            (200, {"code": 0, "data": {"campaign_code": doubao.V3_CAMPAIGN_CODE,
+                                               "tasks": [claimed]}}),
+        ]) as post:
+            result = doubao._claim_completed_v3_tasks([available], doubao.V3_CAMPAIGN_CODE, "sessionid=test")
+        self.assertEqual(result["rewarded"], 1)
+        self.assertEqual(post.call_args_list[0].args[:2],
+                         ("/alice/ug/campaign/item/reward/claim/",
+                          {"task_id": "", "campaign_group_code": "returned-group",
+                           "campaign_item_code": "team_trial"}))
+
+    def test_v3_unknown_created_direct_claim_or_incomplete_daily_work_tasks_are_skipped(self):
+        tasks = [
+            {"campaign_code": "unknown", "task_status": 0, "reward_mode": 1},
+            {"campaign_code": "not_done", "task_status": 1, "reward_mode": 1},
+            {"campaign_code": "direct_unknown", "task_status": 0, "reward_mode": 2},
+            {"campaign_code": "unmapped_status", "task_status": 5, "reward_mode": 2},
+            {"campaign_code": "pc_task_complete_work_task_daily",
+             "task_status": 2, "reward_mode": 1},
+            {"campaign_code": "completed_without_instance", "task_status": 2,
+             "reward_mode": 1},
+        ]
+        with patch.object(doubao, "_doubao_post") as post:
+            result = doubao._claim_completed_v3_tasks(tasks, doubao.V3_CAMPAIGN_CODE, "sessionid=test")
+        self.assertIsNone(result)
+        post.assert_not_called()
+
+    def test_v3_task_claim_error_is_not_reported_as_rewarded(self):
+        completed = {"campaign_code": "document_task", "task_id": "document-instance",
+                     "task_status": 2, "reward_mode": 1}
+        still_completed = {**completed, "task_status": 2}
+        with patch.object(doubao, "_doubao_post", side_effect=[
+            (200, {"code": 710010703, "msg": "claim rejected"}),
+            (200, {"code": 0, "data": {"campaign_code": doubao.V3_CAMPAIGN_CODE,
+                                               "tasks": [still_completed]}}),
+        ]) as post:
+            result = doubao._claim_completed_v3_tasks([completed], doubao.V3_CAMPAIGN_CODE, "sessionid=test")
+        self.assertEqual(result["claim_failed"], 1)
+        self.assertEqual(result["rewarded"], 0)
+        self.assertEqual(result["items"][0]["status"], "claim_failed")
+        self.assertEqual(post.call_count, 2)
+
+    def test_v3_other_completed_rewards_are_claimed_even_when_daily_signin_is_already_done(self):
+        document = {"campaign_code": "document_task", "task_id": "document-instance",
+                    "task_status": 2, "reward_mode": 1}
+        rewarded = {**document, "task_status": 3}
+        responses = [
+            (200, {"code": 0, "data": {"ug_campaign_info": {
+                "campaign_group_code": doubao.V3_CAMPAIGN_CODE}}}),
+            (200, {"code": 0, "data": {"campaign_code": doubao.V3_CAMPAIGN_CODE, "tasks": [
+                {"campaign_code": "daily_signin", "daily_checkin": {"checked_in_today": True}},
+                document]} }),
+            (200, {"code": 0, "data": {}}),
+            (200, {"code": 0, "data": {"campaign_code": doubao.V3_CAMPAIGN_CODE,
+                                               "tasks": [rewarded]}}),
+        ]
+        with patch.object(doubao, "read_client_cookies", return_value=self.cookies), \
+             patch.object(doubao, "_doubao_post", side_effect=responses) as post:
+            result = doubao.checkin_http()
+        self.assertEqual((result["ok"], result["status"]), (True, "already"))
+        self.assertEqual(result["task_rewards"]["rewarded"], 1)
+        self.assertIn("其他任务领奖：已确认 1 项", result["message"])
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual(post.call_args_list[2].args[0], "/alice/ug/campaign/item/reward/claim/")
+
     def test_v3_unknown_daily_state_or_missing_task_never_submits(self):
         for data in ({"tasks": []}, {"campaign_code": "other-campaign", "tasks": [{"campaign_code": "daily_signin", "daily_checkin": {"checked_in_today": False}}]},
                      {"tasks": [{"campaign_code": "daily_signin"}]},
@@ -291,6 +399,65 @@ class DoubaoHttpCheckinTests(TestCase):
         with patch.object(doubao, "read_client_cookies", return_value=self.cookies), \
              patch.object(doubao, "_doubao_post", side_effect=responses):
             self.assertEqual(doubao.checkin_http()["status"], "already")
+
+    def test_v3_error_messages_cannot_report_an_unconfirmed_claim_as_already(self):
+        receipts = [
+            (500, {"code": 500, "msg": "request already processing"}),
+            (200, {"code": 710010703, "msg": "其他奖励已领取，本次失败",
+                   "data": {"checked_in": True}}),
+            (503, {"code": 0, "msg": "今日已签到", "data": {"checked_in": True}}),
+        ]
+        for receipt in receipts:
+            with self.subTest(receipt=receipt):
+                responses = self._v3_responses({"checked_in_today": False}) + [receipt]
+                with patch.object(doubao, "read_client_cookies", return_value=self.cookies), \
+                     patch.object(doubao, "_doubao_post", side_effect=responses) as post:
+                    result = doubao.checkin_http()
+                self.assertEqual((result["ok"], result["status"]), (False, "failed"))
+                self.assertEqual(post.call_count, 3)
+
+    def test_v3_claim_requires_boolean_true_even_with_already_message(self):
+        for checked_in in (None, False, 1, "1", "true", "yes"):
+            with self.subTest(checked_in=checked_in):
+                responses = self._v3_responses({"checked_in_today": False}) + [
+                    (200, {"code": 0, "msg": "今日已签到", "data": {"checked_in": checked_in}}),
+                ]
+                with patch.object(doubao, "read_client_cookies", return_value=self.cookies), \
+                     patch.object(doubao, "_doubao_post", side_effect=responses) as post:
+                    result = doubao.checkin_http()
+                self.assertEqual((result["ok"], result["status"]), (False, "failed"))
+                self.assertEqual(post.call_count, 3)
+
+                self.assertIn("缺少 data.checked_in=true", result["message"])
+
+    def test_v3_boolean_receipt_determines_success_despite_already_message(self):
+        responses = self._v3_responses({"checked_in_today": False}) + [
+            (200, {"code": 0, "msg": "今日已签到",
+                   "data": {"checked_in": True, "idempotent": False}}),
+        ]
+        with patch.object(doubao, "read_client_cookies", return_value=self.cookies), \
+             patch.object(doubao, "_doubao_post", side_effect=responses) as post:
+            result = doubao.checkin_http()
+        self.assertEqual((result["ok"], result["status"]), (True, "success"))
+        self.assertEqual(post.call_count, 3)
+
+    def test_legacy_already_message_and_truthy_receipt_remain_compatible(self):
+        receipts = [
+            ((200, {"code": 710010703, "msg": "今日已领取"}), "already"),
+            ((200, {"code": 0, "data": {"checked_in": "yes"}}), "success"),
+        ]
+        for receipt, expected_status in receipts:
+            with self.subTest(receipt=receipt):
+                responses = [
+                    (200, {"code": 0, "data": {"ug_campaign_info": {"campaign_group_code": "campaign-x"}}}),
+                    (200, {"code": 0, "data": {"main_page_info": {"buttons": []}}}),
+                    receipt,
+                ]
+                with patch.object(doubao, "read_client_cookies", return_value=self.cookies), \
+                     patch.object(doubao, "_doubao_post", side_effect=responses) as post:
+                    result = doubao.checkin_http()
+                self.assertEqual((result["ok"], result["status"]), (True, expected_status))
+                self.assertEqual(post.call_count, 3)
 
     def test_v3_business_failure_rechecks_state_without_retrying_checkin(self):
         def detail(state, campaign_code=doubao.V3_CAMPAIGN_CODE):

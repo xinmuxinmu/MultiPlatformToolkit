@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QL
     QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .task_components import Card, label
+from .ai_gateway_usage import GatewayUsagePanel
 
 
 class LoginDialog(QDialog):
@@ -220,7 +221,12 @@ class AIGatewayPage(QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         content = QWidget()
         scroll.setWidget(content)
-        outer.addWidget(scroll)
+        self.section_tabs = QTabWidget()
+        self.section_tabs.addTab(scroll, "账号与接入")
+        self.usage_panel = GatewayUsagePanel(api)
+        self.section_tabs.addTab(self.usage_panel, "用量统计")
+        self.section_tabs.currentChanged.connect(lambda index: self.usage_panel.set_active(index == 1))
+        outer.addWidget(self.section_tabs)
         box = QVBoxLayout(content)
         box.setContentsMargins(16, 16, 16, 16)
         box.setSpacing(12)
@@ -431,10 +437,13 @@ class AIGatewayPage(QWidget):
     def on_activate(self):
         if not self.initialized:
             self.refresh()
+        self.usage_panel.set_active(self.section_tabs.currentIndex() == 1)
 
     def refresh(self):
         self.api.get("/ai-gateway/api/state", self.loaded)
         self.load_key()
+        if self.usage_panel.active:
+            self.usage_panel.refresh()
 
     def loaded(self, data):
         self.initialized = True
@@ -625,6 +634,7 @@ class AIGatewayPage(QWidget):
     def connection_loaded(self, data):
         self.connection_info = copy.deepcopy(data)
         self.model_rows = data.get("models", [])
+        self.usage_panel.catalog_models = [row["id"] for row in self.model_rows if row.get("id")]
         self.base_url.setText(data["base_url"])
         self.chat_url.setText(data["endpoints"]["chat_completions"])
         self.models_url.setText(data["endpoints"]["models"])

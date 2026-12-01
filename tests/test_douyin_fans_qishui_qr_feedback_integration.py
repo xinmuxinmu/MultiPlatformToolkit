@@ -93,6 +93,7 @@ class QishuiQrFeedbackIntegrationTests(unittest.TestCase):
         self.api = RouterApi(self.client)
         self.saved = Mock()
         self.dialog = QishuiLoginDialog(self.api, on_saved=self.saved)
+        self.dialog.tabs.setCurrentWidget(self.dialog.qr_login_widget)
         self.addCleanup(self._close_dialog)
 
     @staticmethod
@@ -139,7 +140,7 @@ class QishuiQrFeedbackIntegrationTests(unittest.TestCase):
         self.assertFalse(self.dialog.qr_login_widget.refresh_button.isVisibleTo(self.dialog))
         self.assertTrue(self.dialog.isAncestorOf(self.dialog.login_status))
         self.assertFalse(self.dialog.session_tab.isAncestorOf(self.dialog.login_status))
-        self.assertEqual(self.dialog.tabs.currentIndex(), 0)
+        self.assertIs(self.dialog.tabs.currentWidget(), self.dialog.qr_login_widget)
         self.assertFalse(core.load_config()["qishui_execution_enabled"])
         self.saved.assert_called_once()
         self.dispatch.assert_not_called()
@@ -183,7 +184,7 @@ class QishuiQrFeedbackIntegrationTests(unittest.TestCase):
 
     def test_login_tabs_have_one_primary_path_and_no_diagnostic_buttons(self):
         self.assertEqual([self.dialog.tabs.tabText(i) for i in range(self.dialog.tabs.count())],
-                         ["扫码登录", "其他方式"])
+                         ["手机号登录", "电脑扫码", "客户端登录", "导入会话"])
         button_texts = {button.text() for button in self.dialog.findChildren(QPushButton)}
         self.assertTrue(button_texts.isdisjoint({"刷新本机状态", "只读在线检查", "取消登录",
                                                "选择 JSON", "选择 ZIP", "从抓包连接"}))

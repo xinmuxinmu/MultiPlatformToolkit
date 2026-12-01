@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QSize, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 from app.paths import DATA_ROOT, SRC_ROOT
 from app.ui_settings import load_settings, save_settings
@@ -43,6 +43,16 @@ class Sidebar(QWidget):
         self.outer_layout = outer
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
+        # Keep the fixed header in its own opaque hit surface. Navigation scrolls
+        # below it; blank/header clicks must never trigger page navigation.
+        self.header = QFrame()
+        self.header.setObjectName("workbenchSidebarHeader")
+        self.header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.header.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation, True)
+        self.header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        header_layout = QVBoxLayout(self.header)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(0)
         brand = QWidget()
         brand_row = QHBoxLayout(brand)
         brand_row.setContentsMargins(16, 16, 12, 16)
@@ -54,16 +64,15 @@ class Sidebar(QWidget):
         brand_row.addWidget(mark)
         text = QVBoxLayout()
         text.setSpacing(2)
-        name = QPushButton("多平台工具箱")
+        name = QLabel("多平台工具箱")
         name.setObjectName("workbenchBrand")
-        name.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        name.clicked.connect(lambda: pick(0))
+        self.brand_title = name
         text.addWidget(name)
         sub = QLabel("聊天备份 · 每日任务")
         sub.setObjectName("workbenchBrandSub")
         text.addWidget(sub)
         brand_row.addLayout(text, 1)
-        outer.addWidget(brand)
+        header_layout.addWidget(brand)
         search_box = QHBoxLayout()
         search_box.setContentsMargins(12, 0, 12, 10)
         self.search = QLineEdit()
@@ -73,7 +82,8 @@ class Sidebar(QWidget):
         self.search.textChanged.connect(self.filter)
         self.search.returnPressed.connect(self.pick_first_visible)
         search_box.addWidget(self.search)
-        outer.addLayout(search_box)
+        header_layout.addLayout(search_box)
+        outer.addWidget(self.header)
         self.navigation_placeholder = QLabel("正在准备功能菜单…")
         self.navigation_placeholder.setObjectName("workbenchGroup")
         self.navigation_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -102,8 +112,10 @@ class Sidebar(QWidget):
             return
         self._navigation_built = True
         self.outer_layout.removeWidget(self.navigation_placeholder)
+        self.navigation_placeholder.hide()
         self.navigation_placeholder.deleteLater()
         scroll = QScrollArea()
+        self.navigation_scroll = scroll
         scroll.setObjectName("workbenchNavScroll")
         scroll.viewport().setObjectName("workbenchNavViewport")
         scroll.setWidgetResizable(True)
@@ -134,7 +146,7 @@ class Sidebar(QWidget):
             self.groups.append((label, group_buttons))
         box.addStretch(1)
         scroll.setWidget(holder)
-        self.outer_layout.insertWidget(2, scroll, 1)
+        self.outer_layout.insertWidget(1, scroll, 1)
         self.filter(self.search.text())
         self.select(self.current)
         self.refresh_icons()

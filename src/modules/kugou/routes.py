@@ -11,6 +11,7 @@ UI_PATH = Path(__file__).resolve().parents[2] / "web_ui" / "modules" / "kugou" /
 router = APIRouter(prefix="/kugou")
 
 _refresh_lock = threading.Lock()
+_concept_sign_lock = threading.Lock()
 
 
 @router.get("/", include_in_schema=False)
@@ -57,8 +58,31 @@ def refresh():
 
 @router.post("/api/run")
 def run():
-    started = core.TASK.start(core.load_config())
-    return {"ok": started, "error": "" if started else "正在跑，等它结束"}
+    if not _concept_sign_lock.acquire(blocking=False):
+        return JSONResponse({"ok": False, "error": "概念版签到正在执行，请稍等"}, status_code=409)
+    try:
+        started = core.TASK.start(core.load_config())
+        return {"ok": started, "error": "" if started else "正在跑，等它结束"}
+    finally:
+        _concept_sign_lock.release()
+
+
+@router.post("/api/concept-sign")
+def concept_sign():
+    """手动执行一次概念版每日签到。"""
+    if not _concept_sign_lock.acquire(blocking=False):
+        return JSONResponse({"ok": False, "error": "签到正在执行，请稍等"}, status_code=409)
+    try:
+        if core.TASK.running:
+            return JSONResponse({"ok": False, "error": "任务正在运行，请等它结束"}, status_code=409)
+        result = core.KugouDaily(core.load_config(), lambda *_: None).concept_sign()
+        return {"ok": True, **result}
+    except core.KugouError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"概念版签到失败：{exc}"}, status_code=500)
+    finally:
+        _concept_sign_lock.release()
 
 
 @router.get("/api/logs")

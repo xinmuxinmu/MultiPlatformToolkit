@@ -106,6 +106,7 @@ DEFAULT_CONFIG = {
     "medal_task_ids": None,        # 手动勾选要执行的勋章任务
     "auto_all_nonpaid": True,      # 自动尝试全部非付费任务（购买/付费/金币兑换除外）
     "medal_singer_id": "188254",  # 守护的歌手 id（默认封茗囧菌）
+    "concept_sign_enable": False,   # 酷狗概念版早期每日签到（需单独点击或执行任务）
 }
 
 class KugouError(Exception):
@@ -385,6 +386,142 @@ class Client:
         return self._send_team("/youth/v1/ut/get_user_status",
                                with_period=bool(period_id), period_id=period_id)
 
+
+def concept_token(token: str) -> str:
+    """概念版 youth H5 接口使用 h5 + RSA 包装后的 token。"""
+    token = str(token or "").strip()
+    if not token:
+        return ""
+    if (token.lower().startswith("h5") and len(token) == 258
+            and all(char in "0123456789abcdefABCDEF" for char in token[2:])):
+        return token
+    return "h5" + rsa_raw_hex(TOKEN_PREFIX + token, LITE_PUBKEY).upper()
+
+
+class ConceptSignClient:
+    """酷狗概念版早期每日签到接口。
+
+    这套接口和现有 VIP/乐迷勋章接口的 appid、时间戳和路径都不同，
+    因此单独维护，避免误把秒级请求参数带到签到接口。
+    """
+
+    APPID = 3114
+    CLIENTVER = 11594
+    SOURCE = "-"
+    STATE_PATH = "/yutc/youth/v1/task/sign_state"
+    RISK_PATH = "/yutc/youth/v1/task/check_risk"
+    SIGN_PATH = "/yutc/youth/v1/task/signon"
+
+    def __init__(self, cfg: dict, log=None):
+        cfg = cfg or {}
+        self.log = log or (lambda *_: None)
+        self.userid = str(cfg.get("userid") or "").strip()
+        self.raw_token = str(cfg.get("token") or "").strip()
+        self.token = concept_token(self.raw_token)
+        self.mid = str(cfg.get("mid") or "").strip()
+        self.dfid = str(cfg.get("dfid") or "-").strip() or "-"
+        if not self.raw_token:
+            raise KugouError("概念版签到需要扫码登录得到的 token")
+        if not self.userid.isdigit():
+            raise KugouError("概念版签到读不到 userid，请先完成扫码登录")
+        if not self.mid:
+            self.mid = calc_mid(str(uuid.uuid4()))
+
+    def _params(self, *, source: str | None = None, **extra) -> dict:
+        now_ms = int(time.time() * 1000)
+        params = {
+            "appid": self.APPID,
+            "srcappid": SRCAPPID,
+            "from": "client",
+            "source": self.SOURCE if source is None else str(source),
+            "clientver": self.CLIENTVER,
+            "clienttime": now_ms,
+            "mid": self.mid,
+            "uuid": self.mid,
+            "dfid": self.dfid,
+            "userid": self.userid,
+            "token": self.token,
+        }
+        params.update(extra)
+        params["signature"] = sign_web(params)
+        return params
+
+    def _request(self, path: str, *, params: dict, method: str = "GET",
+                 body: dict | None = None) -> dict:
+        payload = None
+        if body is not None:
+            payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+        headers = {
+            "User-Agent": "IPhone-11594-WebACKGetData",
+            "Host": "gateway.kugou.com",
+            "dfid": self.dfid,
+            "mid": self.mid,
+            "clienttime": str(params.get("clienttime", "")),
+            "Cookie": f"token={self.raw_token}; userid={self.userid}; kg_mid={self.mid}",
+            **KG_HEADERS,
+        }
+        if payload is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        url = BASE + path + "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(
+            url, data=payload.encode("utf-8") if payload is not None else None,
+            headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            if not raw:
+                raise KugouError(f"概念版签到接口返回 HTTP {exc.code}")
+        except Exception as exc:  # noqa: BLE001
+            # The request URL includes an auth token; keep transport exceptions out of UI/log text.
+            raise KugouError("概念版签到请求失败，请检查网络后重试")
+        try:
+            result = json.loads(_decode(raw))
+        except Exception:
+            raise KugouError("概念版签到接口返回格式异常")
+        if not isinstance(result, dict):
+            raise KugouError("概念版签到接口返回格式异常")
+        return result
+
+    def sign_state(self) -> dict:
+        result = self._request(self.STATE_PATH, params=self._params())
+        if _int(result.get("status")) != 1:
+            raise KugouError(
+                f"读取概念版签到状态失败：{result.get('error') or '未知错误'}",
+                _int(result.get("errcode")) or None)
+        data = result.get("data") or {}
+        items = data.get("list") or []
+        today = next((x for x in items if _int(x.get("today")) == 1), None)
+        if not isinstance(today, dict):
+            raise KugouError("签到接口没有返回当天条目")
+        return {
+            "signed": _int(today.get("state")) == 1,
+            "today": today,
+            "list": items,
+            "profile": data.get("profile") or {},
+            "award_coins": _int(today.get("award_coins")),
+        }
+
+    def check_risk(self) -> dict:
+        params = self._params(taskid=100001)
+        result = self._request(self.RISK_PATH, params=params)
+        if _int(result.get("status")) != 1:
+            raise KugouError(
+                "概念版签到需要完成客户端风控验证，已停止提交",
+                _int(result.get("errcode")) or None)
+        return result
+
+    def signon(self, code: str, source: str | None = None) -> dict:
+        if not str(code or "").strip():
+            raise KugouError("签到缺少当天 code")
+        params = self._params(source=source)
+        result = self._request(
+            self.SIGN_PATH, params=params, method="POST",
+            body={"code": str(code),
+                  "source": self.SOURCE if source is None else str(source)})
+        return result
+
 # ---------------------------------------------------------------- 乐迷勋章（守护值）
 #
 # 勋章系统和乐迷团（/youth/v1/ut/*）完全独立：
@@ -650,6 +787,48 @@ class KugouDaily:
         return MedalClient(c.get("userid", ""), c.get("token", ""),
                            c.get("mid", ""), c.get("dfid", "-"), self.log)
 
+    def _concept_client(self) -> ConceptSignClient:
+        return ConceptSignClient(self.cfg, self.log)
+
+    def _fetch_concept_sign(self) -> dict:
+        """只读概念版签到状态；失败时保留可展示的错误，不影响其他任务。"""
+        try:
+            state = self._concept_client().sign_state()
+            return {
+                "signed": bool(state.get("signed")),
+                "today": state.get("today") or {},
+                "award_coins": _int(state.get("award_coins")),
+                "list": state.get("list") or [],
+            }
+        except KugouError as exc:
+            return {"error": str(exc), "signed": False}
+
+    def concept_sign(self) -> dict:
+        """执行一次概念版每日签到，提交前强制通过风控检查。"""
+        client = self._concept_client()
+        state = client.sign_state()
+        if state.get("signed"):
+            self.log("info", "概念版每日签到今天已经完成，跳过提交")
+            return {"ok": True, "already": True, "state": state}
+
+        today = state.get("today") or {}
+        code = str(today.get("code") or "").strip()
+        if not code:
+            raise KugouError("概念版签到没有当天 code，已停止提交")
+
+        # 风控接口失败时不得继续调用 signon；客户端挑战需要用户在酷狗页面完成。
+        client.check_risk()
+        result = client.signon(code)
+        if _int(result.get("status")) != 1:
+            errcode = _int(result.get("errcode")) or None
+            raise KugouError(
+                f"概念版签到失败：{result.get('error') or '未知错误'}", errcode)
+        awards = (result.get("data") or {}).get("awards") or {}
+        self.log("success",
+                 f"概念版每日签到成功：+{awards.get('coins', today.get('award_coins', '?'))} 概念币")
+        return {"ok": True, "already": False, "result": result,
+                "state": state}
+
     def _medal_singer(self) -> int:
         return _int(self.cfg.get("medal_singer_id")) or 188254
 
@@ -877,6 +1056,7 @@ class KugouDaily:
             team = {"error": str(exc)}
 
         medal = self._fetch_medal()
+        concept_sign = self._fetch_concept_sign()
 
         info = {
             **prof,
@@ -886,6 +1066,7 @@ class KugouDaily:
             "team": team,
             "medal": medal,
             "medal_singer_id": self._medal_singer(),
+            "concept_sign": concept_sign,
             "fetched_at": int(time.time()),
             "progress": prog,
         }
@@ -898,6 +1079,20 @@ class KugouDaily:
         prev = load_state()
         prog = progress_of(prev)
         done = fail = skipped = 0
+
+        # 概念版签到默认关闭，打开后才会在“执行任务”中提交；页面也提供单独按钮。
+        if self.cfg.get("concept_sign_enable", False):
+            try:
+                sign_result = self.concept_sign()
+                if sign_result.get("already"):
+                    skipped += 1
+                else:
+                    done += 1
+            except KugouError as exc:
+                self.log("warn", f"概念版每日签到：{exc}")
+                fail += 1
+        else:
+            self.log("info", "概念版每日签到开关关闭，跳过")
 
         prof = profile_of(client.my_info())
         if prof["nickname"]:

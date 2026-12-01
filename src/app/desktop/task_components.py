@@ -5,7 +5,7 @@ import base64
 from copy import deepcopy
 import re
 
-from PySide6.QtCore import Qt, QTime, QTimer, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTime, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame,
@@ -29,7 +29,7 @@ PRIMARY = {
     "/qq": {"sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable", "card_draw_enable",
             "lottery_enable", "family_enable", "family_id", "redpack_enable",
             "schedule_enabled", "schedule_time"},
-    "/kugou": {"platform", "listen_enable", "ad_enable", "medal_enable", "medal_tasks_enable", "auto_all_nonpaid"},
+    "/kugou": {"platform", "concept_sign_enable", "listen_enable", "ad_enable", "medal_enable", "medal_tasks_enable", "auto_all_nonpaid"},
     "/netease-fans": {"artist_name", "collect_enable", "like_note_enable", "like_note_count", "share_enable",
                        "comment_enable", "comment_text", "publish_enable", "publish_title", "publish_text", "play_enable", "play_count"},
     "/bili-vip": {"cookie_source", "sign_enable", "express_enable", "bonus_enable", "view_enable", "dress_enable", "ogv_enable"},
@@ -130,11 +130,15 @@ def overview_data(prefix, state, summary=None):
             out["notice"] = " ".join(text for text in notices if text)
     elif prefix == "/kugou":
         out["account"] = cached.get("nickname") or "酷狗音乐账号"
-        out["detail"] = "App 扫码登录用于听歌 / 广告；网页登录用于勋章。"
+        out["detail"] = "App 扫码登录用于听歌 / 广告；概念版签到单独执行，网页登录用于勋章。"
         medal = cached.get("medal") or {}
+        concept = cached.get("concept_sign") or {}
         ad_done, ad_max = _num(cached.get("ad_done")), _num(cached.get("ad_max"), 8)
-        out["metrics"] = [("广告次数", f"{ad_done}/{ad_max}"), ("会员到期", cached.get("vip_end", "—")), ("守护值", medal.get("integral", "—"))]
-        out["tasks"] = [{"name": "听歌领 VIP", "status": "已完成" if cached.get("listen_done") else "待完成"},
+        out["metrics"] = [("概念版签到", "已签到" if concept.get("signed") else "待处理"),
+                           ("广告次数", f"{ad_done}/{ad_max}"), ("会员到期", cached.get("vip_end", "—")), ("守护值", medal.get("integral", "—"))]
+        out["tasks"] = [{"name": "概念版每日签到", "status": "已签到" if concept.get("signed") else "待处理",
+                         "reason": concept.get("error") or ""},
+                        {"name": "听歌领 VIP", "status": "已完成" if cached.get("listen_done") else "待完成"},
                         {"name": "广告领 VIP", "status": "已领满" if ad_done >= ad_max else "待完成", "progress": f"{ad_done}/{ad_max}"},
                         {"name": "乐迷勋章任务", "progress": f"{medal.get('task_done', 0)}/{medal.get('task_total', 0)}", "status": "展开查看",
                          "children": [_mission(task) for task in medal.get("tasks") or []]}]
@@ -522,11 +526,15 @@ class TaskPicker(Card):
     def update_mode(self, config):
         if self.prefix != "/kugou": return
         automatic = config.get("auto_all_nonpaid", True)
-        for index in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(index)
-            allowed = item.data(0, Qt.ItemDataRole.UserRole + 1)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled if allowed and not automatic
-                          else item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+        # Flag updates emit itemChanged too; keep them out of the user-edit loop.
+        with QSignalBlocker(self.tree):
+            for index in range(self.tree.topLevelItemCount()):
+                item = self.tree.topLevelItem(index)
+                allowed = item.data(0, Qt.ItemDataRole.UserRole + 1)
+                flags = (item.flags() | Qt.ItemFlag.ItemIsEnabled if allowed and not automatic
+                         else item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                if flags != item.flags():
+                    item.setFlags(flags)
 
     def mark_saved(self):
         self._dirty = False

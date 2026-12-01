@@ -26,3 +26,24 @@ src/web_ui/**/node_modules/
 
 # Local provider sessions contain account credentials
 **/.qoder_session.json
+
+# Local downloads, search caches and capture analysis (may contain credentials)
+/downloads/
+/.tmp_n/
+/*_request_response.txt
+/activity_summary.txt
+/api_defs83.txt
+/contexts83_key.txt
+/file58.txt
+/fn83.txt
+/js_contexts.txt
+/js_paths.txt
+/keyword_hits.txt
+/module_80cf3215.txt
+/module_ba0de859.txt
+/pre_fn83.txt
+/quoted83.txt
+/request_lines.txt
+/task_api.txt
+/task_urls.txt
+/yutc.txt

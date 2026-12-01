@@ -6,6 +6,88 @@ import time
 import uuid
 
 from .base import GatewayError
+from .usage import MAX_COUNT, normalize_usage
+
+
+_USAGE_COUNTS = ("prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens",
+                 "cache_read_input_tokens", "cache_creation_input_tokens", "cache_read_tokens",
+                 "cache_creation_tokens", "reasoning_tokens")
+_USAGE_DETAILS = {
+    "prompt_tokens_details": ("cached_tokens", "cache_read_tokens", "cache_creation_tokens"),
+    "input_tokens_details": ("cached_tokens", "cache_read_tokens", "cache_creation_tokens"),
+    "completion_tokens_details": ("reasoning_tokens",),
+    "output_tokens_details": ("reasoning_tokens",),
+    "cache_creation": ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"),
+}
+
+
+def validated_usage(value):
+    """Keep only known numeric counters, rejecting invalid public fields."""
+    if not isinstance(value, dict):
+        raise ValueError("invalid usage")
+    result = {}
+    for key in _USAGE_COUNTS:
+        count = value.get(key)
+        if count is not None:
+            if type(count) is not int or not 0 <= count <= MAX_COUNT:
+                raise ValueError("invalid usage counter")
+            result[key] = count
+    for key, fields in _USAGE_DETAILS.items():
+        details = value.get(key)
+        if details is None:
+            continue
+        if not isinstance(details, dict):
+            raise ValueError("invalid usage details")
+        safe = {}
+        for field in fields:
+            count = details.get(field)
+            if count is not None:
+                if type(count) is not int or not 0 <= count <= MAX_COUNT:
+                    raise ValueError("invalid usage detail counter")
+                safe[field] = count
+        if safe:
+            result[key] = safe
+    return result
+
+
+def openai_usage(value):
+    """Normalize complete upstream counts without inventing missing zeros."""
+    safe = validated_usage(value)
+    counts = normalize_usage(safe)
+    if counts is None:
+        if (("prompt_tokens" in safe or "input_tokens" in safe)
+                and ("completion_tokens" in safe or "output_tokens" in safe)):
+            raise ValueError("inconsistent usage counts")
+        return None
+    result = {"prompt_tokens": counts["input_tokens"], "completion_tokens": counts["output_tokens"],
+              "total_tokens": counts["total_tokens"]}
+    prompt_details = safe.get("prompt_tokens_details") or safe.get("input_tokens_details") or {}
+    output_details = safe.get("completion_tokens_details") or safe.get("output_tokens_details") or {}
+    cache = {}
+    if (any(key in safe for key in ("cache_read_input_tokens", "cache_read_tokens"))
+            or any(key in prompt_details for key in ("cached_tokens", "cache_read_tokens"))):
+        cache["cached_tokens"] = counts["cache_read_tokens"]
+    if (any(key in safe for key in ("cache_creation_input_tokens", "cache_creation_tokens", "cache_creation"))
+            or "cache_creation_tokens" in prompt_details):
+        cache["cache_creation_tokens"] = counts["cache_creation_tokens"]
+    if cache:
+        result["prompt_tokens_details"] = cache
+    if "reasoning_tokens" in safe or "reasoning_tokens" in output_details:
+        result["completion_tokens_details"] = {"reasoning_tokens": counts["reasoning_tokens"]}
+    return result
+
+
+def _anthropic_usage(value):
+    counts = normalize_usage(value)
+    if counts is None:
+        return {}
+    result = {"input_tokens": counts["input_tokens"] - counts["cache_read_tokens"] - counts["cache_creation_tokens"],
+              "output_tokens": counts["output_tokens"]}
+    for source, target in (("cache_read_tokens", "cache_read_input_tokens"),
+                           ("cache_creation_tokens", "cache_creation_input_tokens")):
+        if counts[source]:
+            result[target] = counts[source]
+    return result
 
 
 def collect_completion(chunks, model):
@@ -150,7 +232,7 @@ def completion_to_anthropic(completion):
     usage = completion.get("usage") or {}
     return dict(id="msg_" + completion["id"], type="message", role="assistant", model=completion["model"],
                 content=blocks, stop_reason=_stop_reason(choice.get("finish_reason")), stop_sequence=None,
-                usage={"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0)})
+                usage=_anthropic_usage(usage))
 
 
 def anthropic_events(chunks, model):
@@ -206,6 +288,5 @@ def anthropic_events(chunks, model):
                    "delta": {"type": "input_json_delta", "partial_json": fragment}})
         yield ("content_block_stop", {"type": "content_block_stop", "index": index})
     yield ("message_delta", {"type": "message_delta", "delta": {"stop_reason": _stop_reason(reason),
-           "stop_sequence": None}, "usage": {"input_tokens": usage.get("prompt_tokens", 0),
-                                                   "output_tokens": usage.get("completion_tokens", 0)}})
+           "stop_sequence": None}, "usage": _anthropic_usage(usage)})
     yield ("message_stop", {"type": "message_stop"})

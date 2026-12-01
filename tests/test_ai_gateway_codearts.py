@@ -433,6 +433,36 @@ def test_chat_rejects_invalid_usage_even_after_text_and_finish(counts):
     assert stream.closed and all(client.is_closed for client in clients)
 
 
+def test_chat_preserves_only_valid_public_cache_and_reasoning_counts():
+    usage = {"prompt_tokens": 13, "completion_tokens": 7, "total_tokens": 20,
+             "prompt_tokens_details": {"cached_tokens": 5, "cache_creation_tokens": 3, "private": "secret"},
+             "completion_tokens_details": {"reasoning_tokens": 4, "private": "secret"}, "private": "secret"}
+    response, stream = _stream_response([_completion_frame({"content": "OK"}), _completion_frame(finish="stop"),
+                                        {"choices": [], "usage": usage}, "[DONE]"])
+    provider, _, clients = _mock_provider(
+        lambda request: _catalog_response() if request.method == "GET" else response)
+    chunks = list(provider.chat(_fresh_credential(), _chat_payload()))
+    assert chunks[-1]["usage"] == {"prompt_tokens": 13, "completion_tokens": 7, "total_tokens": 20,
+        "prompt_tokens_details": {"cached_tokens": 5, "cache_creation_tokens": 3},
+        "completion_tokens_details": {"reasoning_tokens": 4}}
+    assert "secret" not in json.dumps(chunks)
+    assert stream.closed and all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("details", [True, [], {"reasoning_tokens": True}, {"reasoning_tokens": -1},
+                                    {"reasoning_tokens": 5}, {"reasoning_tokens": "2"}])
+def test_chat_rejects_invalid_reasoning_usage_details(details):
+    response, stream = _stream_response([_completion_frame({"content": "OK"}), _completion_frame(finish="stop"),
+        {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4,
+                                    "completion_tokens_details": details}}, "[DONE]"])
+    provider, _, clients = _mock_provider(
+        lambda request: _catalog_response() if request.method == "GET" else response)
+    with pytest.raises(codearts.GatewayError) as caught:
+        list(provider.chat(_fresh_credential(), _chat_payload()))
+    assert caught.value.code == "invalid_stream"
+    assert stream.closed and all(client.is_closed for client in clients)
+
+
 @pytest.mark.parametrize("delta_fields", [{}, {"delta": None}])
 def test_chat_accepts_finish_only_choice_with_missing_or_null_delta(delta_fields):
     frames = [_completion_frame({"content": "OK"}),

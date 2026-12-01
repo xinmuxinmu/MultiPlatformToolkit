@@ -1092,6 +1092,142 @@ def _already_message(message: str) -> bool:
     return any(hint.lower() in lower for hint in ("已签到", "已经签到", "今日已领", "已领取", "already", "checked in"))
 
 
+def _v3_task_status_is(task: dict, expected: int, label: str) -> bool:
+    value = task.get("task_status")
+    if type(value) is int:
+        return value == expected
+    return isinstance(value, str) and value.strip().lower() in (str(expected), label.lower())
+
+
+def _v3_task_code(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or len(value) > 200 or any(ord(ch) < 32 for ch in value):
+        return ""
+    return value
+
+
+def _claim_completed_v3_tasks(tasks: object, campaign_group_code: str, cookie: str) -> dict | None:
+    """Claim only live V3 tasks the official page marks claimable.
+
+    Completion events are never synthesized here. The daily work task has an
+    official special payload that requires its returned instance ID; direct
+    claims use the returned group and item codes; completed tasks require the
+    returned server task ID.
+    """
+    if not isinstance(tasks, list):
+        return None
+
+    eligible = []
+    seen = set()
+    special_item_code = "pc_task_complete_work_task_daily"
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        if task.get("campaign_code") == "daily_signin":
+            continue  # daily sign-in has its own endpoint and receipt rules
+        status_value = task.get("task_status")
+        status_name = {0: "unknown", 1: "created", 2: "completed",
+                       3: "rewarded", 4: "inprogress"}.get(status_value) if type(status_value) is int else (
+                           status_value.strip().lower() if isinstance(status_value, str) else "")
+        if status_name in ("0", "1", "2", "3", "4"):
+            status_name = {"0": "unknown", "1": "created", "2": "completed",
+                           "3": "rewarded", "4": "inprogress"}[status_name]
+        reward_mode = task.get("reward_mode")
+        if (type(reward_mode) is int and reward_mode == 1) or (
+                isinstance(reward_mode, str) and reward_mode.strip().lower() in ("1", "completethenclaim")):
+            mode = "complete_then_claim"
+            if status_name != "completed":
+                continue
+        elif (type(reward_mode) is int and reward_mode == 2) or (
+                isinstance(reward_mode, str) and reward_mode.strip().lower() in ("2", "directclaim")):
+            mode = "direct_claim"
+            if status_name not in ("created", "completed", "inprogress"):
+                continue
+        else:
+            continue
+
+        item_code = _v3_task_code(task.get("campaign_code"))
+        if not item_code:
+            continue
+        instance_id = _v3_task_code(task.get("task_id"))
+        if item_code == special_item_code:
+            group_code = _v3_task_code(task.get("campaign_group_code")) or campaign_group_code
+            if not instance_id or not group_code:
+                continue
+            payload = {"task_id": instance_id, "campaign_group_code": group_code,
+                       "campaign_item_code": item_code}
+        elif mode == "direct_claim":
+            group_code = _v3_task_code(task.get("campaign_group_code")) or campaign_group_code
+            if not group_code:
+                continue
+            payload = {"task_id": "", "campaign_group_code": group_code,
+                       "campaign_item_code": item_code}
+        else:
+            if not instance_id:
+                continue
+            payload = {"task_id": instance_id}
+
+        identity = (item_code, instance_id)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        eligible.append({"campaign_code": item_code, "task_id": instance_id,
+                         "payload": payload})
+
+    if not eligible:
+        return None
+
+    attempts = []
+    for task in eligible:
+        try:
+            status, response = _doubao_post("/alice/ug/campaign/item/reward/claim/",
+                                             task["payload"], cookie)
+        except Exception as exc:  # noqa: BLE001
+            status, response = 0, {"_error": type(exc).__name__}
+        attempts.append({**task, "claim_ok": _response_ok(status, response)})
+        if status in (401, 403):
+            break
+
+    # A successful transport/business response is not proof the reward landed.
+    try:
+        verify_status, verification = _doubao_post(
+            "/alice/ug/campaign/v3/detail/",
+            {"campaign_group_code": campaign_group_code}, cookie)
+    except Exception:  # noqa: BLE001
+        verify_status, verification = 0, None
+    verify_data = _response_data(verification) if _response_ok(verify_status, verification) else None
+    verify_tasks = verify_data.get("tasks") if isinstance(verify_data, dict) else None
+    verified_activity = (isinstance(verify_data, dict) and
+                         verify_data.get("campaign_code") == campaign_group_code and
+                         isinstance(verify_tasks, list))
+
+    items = []
+    for attempt in attempts:
+        current = None
+        if verified_activity:
+            for task in verify_tasks:
+                if not isinstance(task, dict) or task.get("campaign_code") != attempt["campaign_code"]:
+                    continue
+                old_id = attempt["task_id"]
+                if old_id and task.get("task_id") != old_id:
+                    continue
+                current = task
+                break
+        if isinstance(current, dict) and _v3_task_status_is(current, 3, "rewarded"):
+            outcome = "rewarded"
+        elif not attempt["claim_ok"]:
+            outcome = "claim_failed"
+        else:
+            outcome = "unconfirmed"
+        items.append({"campaign_code": attempt["campaign_code"], "status": outcome})
+
+    counts = {name: sum(item["status"] == name for item in items)
+              for name in ("rewarded", "claim_failed", "unconfirmed")}
+    return {"attempted": len(attempts), **counts, "items": items}
+
+
 def checkin_http(dry: bool = False) -> dict:
     """Sign in through Doubao HTTP APIs using locally decrypted desktop cookies.
 
@@ -1148,13 +1284,31 @@ def checkin_http(dry: bool = False) -> dict:
                       task.get("campaign_code") == "daily_signin"), None) if isinstance(tasks, list) else None
         daily_state = daily.get("daily_checkin") if isinstance(daily, dict) else None
         checked_today = daily_state.get("checked_in_today") if isinstance(daily_state, dict) else None
-        if checked_today is True:
-            return {"ok": True, "status": "already", "message": "今日已签到"}
-        if checked_today is not False:
+        if checked_today is not True and checked_today is not False:
             return {"ok": False, "status": "failed",
                     "message": "豆包 V3 活动未确认 daily_signin.daily_checkin.checked_in_today，未提交签到"}
+        task_rewards = None
+        if isinstance(landing_data, dict) and landing_data.get("campaign_code") == code:
+            task_rewards = _claim_completed_v3_tasks(tasks, code, cookie)
+
+        def with_task_rewards(result: dict) -> dict:
+            if not task_rewards:
+                return result
+            output = dict(result)
+            output["task_rewards"] = task_rewards
+            summary = (f"其他任务领奖：已确认 {task_rewards['rewarded']} 项，"
+                       f"失败 {task_rewards['claim_failed']} 项，待确认 {task_rewards['unconfirmed']} 项")
+            output["message"] = f"{output.get('message', '')}；{summary}"
+            return output
+        if checked_today is True:
+            return with_task_rewards({"ok": True, "status": "already", "message": "今日已签到"})
     elif _is_explicitly_checked_in(landing_data):
         return {"ok": True, "status": "already", "message": "今日已签到"}
+    else:
+        task_rewards = None
+
+        def with_task_rewards(result: dict) -> dict:
+            return result
 
     status, result = _doubao_post("/alice/ug/campaign/landing/checkin", {"scene": code}, cookie)
     message = _response_error(result)
@@ -1177,23 +1331,30 @@ def checkin_http(dry: bool = False) -> dict:
             daily_state = daily.get("daily_checkin") if isinstance(daily, dict) else None
             checked_today = daily_state.get("checked_in_today") if isinstance(daily_state, dict) else None
             if checked_today is True:
-                return {"ok": True, "status": "already", "message": "豆包签到回执异常，复核确认今日已签到"}
+                return with_task_rewards({"ok": True, "status": "already", "message": "豆包签到回执异常，复核确认今日已签到"})
             if checked_today is False:
-                return {"ok": False, "status": "failed", "message": f"{failure_message}；复核确认今日未签到"}
-        return {"ok": False, "status": "failed", "message": f"{failure_message}；复核状态未确认"}
-    if _already_message(message):
+                return with_task_rewards({"ok": False, "status": "failed", "message": f"{failure_message}；复核确认今日未签到"})
+        return with_task_rewards({"ok": False, "status": "failed", "message": f"{failure_message}；复核状态未确认"})
+    if not is_v3 and _already_message(message):
         return {"ok": True, "status": "already", "message": message or "今日已签到"}
     if not _response_ok(status, result):
         message = message or (f"HTTP {status}" if status else "网络连接失败")
-        return {"ok": False, "status": "failed", "message": f"豆包签到请求失败：{message}"}
+        return with_task_rewards({"ok": False, "status": "failed", "message": f"豆包签到请求失败：{message}"})
 
     data = _response_data(result)
-    if isinstance(data, dict) and (data.get("checked_in") is True or str(data.get("checked_in")).lower() in ("1", "true", "yes")):
+    checked_in = data.get("checked_in") if isinstance(data, dict) else None
+    # V3 uses a boolean receipt. Display messages and truthy strings cannot
+    # confirm that a claim succeeded; keep the older protocol's compatibility.
+    if checked_in is True or (not is_v3 and str(checked_in).lower() in ("1", "true", "yes")):
         if data.get("idempotent") is True:
-            return {"ok": True, "status": "already", "message": "今日已签到"}
-        return {"ok": True, "status": "success", "message": "豆包签到成功"}
-    if _already_message(message):
+            return with_task_rewards({"ok": True, "status": "already", "message": "今日已签到"})
+        return with_task_rewards({"ok": True, "status": "success", "message": "豆包签到成功"})
+    if not is_v3 and _already_message(message):
         return {"ok": True, "status": "already", "message": message}
+    if is_v3:
+        unconfirmed = "豆包未确认签到成功（缺少 data.checked_in=true）"
+        return with_task_rewards({"ok": False, "status": "failed",
+                                  "message": f"{unconfirmed}；接口提示：{message}" if message else unconfirmed})
     return {"ok": False, "status": "failed", "message": message or "豆包未确认签到成功（缺少 data.checked_in=true）"}
 
 

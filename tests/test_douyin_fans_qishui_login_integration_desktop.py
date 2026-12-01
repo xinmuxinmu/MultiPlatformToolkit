@@ -42,6 +42,12 @@ def local_state(**extra):
             "native_qr_login_supported": True, **extra}
 
 
+def sms_state(stage="code_sent", **extra):
+    return {"ok": True, "stage": stage, "login_id": "c" * 32,
+            "session_saved": stage == "success", "retry_after_seconds": 60,
+            "expires_at": datetime.fromtimestamp(NOW + 300, timezone.utc).isoformat(), **extra}
+
+
 class FakeApi:
     def __init__(self):
         self.calls, self.pending = [], []
@@ -105,28 +111,29 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.application.processEvents()
 
-    def make(self, api=None):
+    def make(self, api=None, *, start_qr=True):
         api = api or FakeApi()
         dialog = QishuiLoginDialog(api, on_saved=self.saved)
         self.dialogs.append(dialog)
+        if start_qr:
+            dialog.tabs.setCurrentWidget(dialog.qr_login_widget)
         return api, dialog
 
     @staticmethod
     def paths(api):
         return [row[1].removeprefix(PREFIX) for row in api.calls]
 
-    def test_default_tab_requests_qr_and_keeps_import_secondary(self):
-        api, dialog = self.make()
-        self.assertEqual(dialog.windowTitle(), "汽水音乐扫码登录")
-        self.assertEqual(dialog.tabs.currentIndex(), 0)
-        self.assertIs(dialog.tabs.currentWidget(), dialog.qr_login_widget)
+    def test_default_phone_tab_never_sends_sms_or_requests_pc_qr(self):
+        api, dialog = self.make(start_qr=False)
+        self.assertEqual(dialog.windowTitle(), "汽水音乐登录")
+        self.assertIs(dialog.tabs.currentWidget(), dialog.sms_login_widget)
+        self.assertIs(dialog.tabs.currentWidget(), dialog.sms_login_widget)
         self.assertEqual([dialog.tabs.tabText(i) for i in range(dialog.tabs.count())],
-                         ["扫码登录", "其他方式"])
+                         ["手机号登录", "电脑扫码", "客户端登录", "导入会话"])
         self.assertTrue(dialog.session_tab.isAncestorOf(dialog.connection_file))
-        self.assertEqual(self.paths(api), ["/qr/start", "/status"])
-        self.assertEqual(api.calls[0], ("POST", PREFIX + "/qr/start", {}, True))
-        self.assertFalse(dialog.qr_login_widget.picture.pixmap().isNull())
-        self.assertIn("汽水音乐 App", dialog.qr_login_widget.message.text())
+        self.assertEqual(self.paths(api), ["/status"])
+        self.assertTrue(dialog.qr_login_widget.picture.pixmap().isNull())
+        self.assertEqual(dialog.sms_login_widget.phone.text(), "")
         self.saved.assert_not_called()
 
     def test_default_qr_page_shares_visible_local_state_and_read_only_controls(self):
@@ -137,20 +144,20 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
             self.assertTrue(widget.isVisibleTo(dialog))
         self.assertEqual(dialog.login_status.text(), "未登录")
         self.assertTrue(dialog.close_button.isEnabled())
-        self.assertEqual(dialog.tabs.currentIndex(), 0)
+        self.assertIs(dialog.tabs.currentWidget(), dialog.qr_login_widget)
 
     def test_pending_initial_status_keeps_qr_page_and_attempt_active(self):
         api = FakeApi()
         api.hold.add(PREFIX + "/status")
         api, dialog = self.make(api)
-        self.assertEqual(self.paths(api), ["/qr/start", "/status"])
-        self.assertEqual(dialog.tabs.currentIndex(), 0)
+        self.assertEqual(self.paths(api), ["/status", "/qr/start"])
+        self.assertIs(dialog.tabs.currentWidget(), dialog.qr_login_widget)
         self.assertTrue(dialog.tabs.isTabEnabled(0))
         self.assertTrue(dialog.qr_login_widget.timer.isActive())
         self.assertNotIn("/qr/cancel", self.paths(api))
         api.reply(local_state())
         self.assertFalse(dialog._busy)
-        self.assertEqual(dialog.tabs.currentIndex(), 0)
+        self.assertIs(dialog.tabs.currentWidget(), dialog.qr_login_widget)
         self.assertTrue(dialog.qr_login_widget.timer.isActive())
         self.saved.assert_not_called()
 
@@ -159,8 +166,8 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
         api.responses[PREFIX + "/status"] = local_state(stage="configured", session_configured=True)
         api.hold.add(PREFIX + "/verify")
         api, dialog = self.make(api)
-        self.assertEqual(self.paths(api), ["/qr/start", "/status", "/verify"])
-        self.assertEqual(dialog.tabs.currentIndex(), 0)
+        self.assertEqual(self.paths(api), ["/status", "/verify", "/qr/start"])
+        self.assertIs(dialog.tabs.currentWidget(), dialog.qr_login_widget)
         self.assertTrue(dialog.tabs.isTabEnabled(0))
         self.assertTrue(dialog.qr_login_widget.timer.isActive())
         self.assertNotIn("/qr/cancel", self.paths(api))
@@ -225,11 +232,11 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
 
     def test_switching_tabs_cancels_qr_then_reads_status_and_can_resume(self):
         api, dialog = self.make()
-        dialog.tabs.setCurrentIndex(1)
-        self.assertEqual(self.paths(api), ["/qr/start", "/status", "/qr/cancel", "/status"])
+        dialog.tabs.setCurrentWidget(dialog.session_tab)
+        self.assertEqual(self.paths(api), ["/status", "/qr/start", "/qr/cancel", "/status"])
         self.assertFalse(dialog.qr_login_widget.timer.isActive())
         self.assertEqual(dialog.login_status.text(), "未登录")
-        dialog.tabs.setCurrentIndex(0)
+        dialog.tabs.setCurrentWidget(dialog.qr_login_widget)
         self.assertEqual(self.paths(api)[-1], "/qr/start")
         self.assertTrue(dialog.qr_login_widget.timer.isActive())
         self.assertNotIn("/connect", self.paths(api))
@@ -239,9 +246,9 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
         api = FakeApi()
         api.hold.add(PREFIX + "/qr/start")
         api, dialog = self.make(api)
-        dialog.tabs.setCurrentIndex(1)
+        dialog.tabs.setCurrentWidget(dialog.session_tab)
         api.reply(qr_state())
-        self.assertEqual(self.paths(api), ["/qr/start", "/status", "/status", "/qr/cancel"])
+        self.assertEqual(self.paths(api), ["/status", "/qr/start", "/status", "/qr/cancel"])
         self.assertFalse(dialog.qr_login_widget.timer.isActive())
         self.saved.assert_not_called()
 
@@ -265,8 +272,8 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
         self.assertEqual(dialog.login_status.text(), "已登录")
         self.assertEqual(dialog.task_status.text(), "未接通")
         self.assertIn("尚未接通原生任务登录", dialog.message.text())
-        self.assertEqual(dialog.qr_login_widget.message.text(), "登录成功，已保存。任务状态请看下方。")
-        self.assertEqual(self.paths(api), ["/qr/start", "/status", "/qr/poll", "/status"])
+        self.assertEqual(dialog.qr_login_widget.message.text(), "电脑账号登录成功，已保存；手机任务会话仍需另行登录。")
+        self.assertEqual(self.paths(api), ["/status", "/qr/start", "/qr/poll", "/status"])
 
     def test_parent_refresh_failure_still_reads_back_and_shows_verified_login(self):
         api, dialog = self.make()
@@ -304,7 +311,7 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
         self.saved.reset_mock()
         api.responses[PREFIX + "/qr/start"] = qr_state(login_id="b" * 32)
         api.hold.add(PREFIX + "/qr/poll")
-        dialog.tabs.setCurrentIndex(0)
+        dialog.tabs.setCurrentWidget(dialog.qr_login_widget)
         self.assertEqual(dialog.qr_login_widget._login_id, "b" * 32)
         self.assertEqual(self.paths(api).count("/qr/start"), 2)
         dialog.qr_login_widget.poll()
@@ -399,7 +406,7 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
 
     def test_status_read_keeps_qr_tab_enabled_until_request_finishes(self):
         api, dialog = self.make()
-        dialog.tabs.setCurrentIndex(1)
+        dialog.tabs.setCurrentWidget(dialog.session_tab)
         api.hold.add(PREFIX + "/status")
         dialog.refresh_status()
         self.assertTrue(dialog.tabs.isTabEnabled(0))
@@ -413,10 +420,89 @@ class QishuiLoginIntegrationDesktopTests(unittest.TestCase):
                                                    "message": "private-cookie"}
         api, dialog = self.make(api)
         self.assertNotIn("private-cookie", dialog.qr_login_widget.message.text())
-        dialog.tabs.setCurrentIndex(1)
+        dialog.tabs.setCurrentWidget(dialog.session_tab)
         self.assertEqual(dialog.login_status.text(), "未登录")
         self.assertTrue(dialog.connection_file.isEnabled())
         self.saved.assert_not_called()
+
+    def test_phone_login_success_updates_shared_status_without_pc_qr(self):
+        api, dialog = self.make(start_qr=False)
+        native = local_state(stage="connected", connected=True, session_configured=True,
+                             api_available=True, tasks_available=True)
+        api.responses[PREFIX + "/sms/send"] = sms_state()
+        api.responses[PREFIX + "/sms/confirm"] = sms_state("success", connection=native)
+        widget = dialog.sms_login_widget
+        widget.phone.setText("13800000000")
+        widget.send_button.click()
+        self.assertEqual(widget._stage, "code_sent")
+        widget.code.setText("123456")
+        api.responses[PREFIX + "/status"] = native
+        widget.confirm_button.click()
+        self.assertTrue(dialog._sms_saved)
+        self.assertEqual(dialog.login_status.text(), "已登录")
+        self.assertEqual(dialog.task_status.text(), "可用")
+        self.assertEqual(widget.code.text(), "")
+        self.assertNotIn("/qr/start", self.paths(api))
+        self.saved.assert_called_once()
+
+    def test_logout_after_phone_success_allows_another_login(self):
+        api, dialog = self.make(start_qr=False)
+        native = local_state(stage="connected", connected=True, session_configured=True,
+                             api_available=True, tasks_available=True)
+        api.responses[PREFIX + "/sms/send"] = sms_state()
+        api.responses[PREFIX + "/sms/confirm"] = sms_state("success", connection=native)
+        api.responses[PREFIX + "/status"] = native
+        widget = dialog.sms_login_widget
+        widget.phone.setText("13800000000")
+        widget.send()
+        widget.code.setText("123456")
+        widget.confirm()
+        self.assertTrue(dialog._sms_saved)
+        api.responses[PREFIX + "/disconnect"] = local_state()
+        dialog.disconnect()
+        self.assertFalse(dialog._sms_saved)
+        self.assertEqual(widget._stage, "idle")
+        self.assertEqual(widget._login_id, "")
+        widget._retry_at = 0
+        widget.send()
+        self.assertEqual(self.paths(api).count("/sms/send"), 2)
+        self.assertEqual(widget._stage, "code_sent")
+
+    def test_switching_from_pending_phone_send_cancels_late_challenge(self):
+        api, dialog = self.make(start_qr=False)
+        api.hold.add(PREFIX + "/sms/send")
+        widget = dialog.sms_login_widget
+        widget.phone.setText("13800000000")
+        widget.send()
+        dialog.tabs.setCurrentWidget(dialog.qr_login_widget)
+        api.responses[PREFIX + "/sms/cancel"] = sms_state("cancelled", session_saved=False)
+        api.reply(sms_state(), repeat=True)
+        self.assertEqual(self.paths(api).count("/sms/cancel"), 1)
+        self.assertEqual(widget._login_id, "")
+        self.assertEqual(widget.code.text(), "")
+        self.assertTrue(dialog.qr_login_widget.timer.isActive())
+        self.saved.assert_not_called()
+
+    def test_late_old_status_cannot_override_phone_success(self):
+        api = FakeApi()
+        api.hold.add(PREFIX + "/status")
+        api, dialog = self.make(api, start_qr=False)
+        native = local_state(stage="connected", connected=True, session_configured=True,
+                             api_available=True, tasks_available=True)
+        api.responses[PREFIX + "/sms/send"] = sms_state()
+        api.responses[PREFIX + "/sms/confirm"] = sms_state("success", connection=native)
+        widget = dialog.sms_login_widget
+        widget.phone.setText("13800000000")
+        widget.send()
+        widget.code.setText("123456")
+        widget.confirm()
+        self.assertTrue(dialog._refresh_after_qr)
+        api.reply(local_state(ok=False, stage="session_expired", session_configured=True))
+        self.assertEqual(self.paths(api).count("/status"), 2)
+        api.reply(native)
+        self.assertTrue(dialog._sms_saved)
+        self.assertEqual(dialog.task_status.text(), "可用")
+        self.saved.assert_called_once()
 
 
 if __name__ == "__main__":

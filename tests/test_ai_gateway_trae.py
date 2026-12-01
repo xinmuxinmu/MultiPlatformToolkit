@@ -210,7 +210,8 @@ class TraeChatTests(unittest.TestCase):
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertTrue(provider.capabilities["chat"])
         self.assertEqual(chunks[0]["choices"][0]["delta"]["role"], "assistant")
-        self.assertEqual(chunks[-1]["usage"], {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14})
+        self.assertEqual(chunks[-1]["usage"], {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+                                              "completion_tokens_details": {"reasoning_tokens": 2}})
         for secret in ("opaque-private-signature", "private-session", "private-token", "machine-a"):
             self.assertNotIn(secret, json.dumps(chunks))
         self.assertTrue(catalog.closed and stream.closed)
@@ -447,6 +448,36 @@ class TraeChatTests(unittest.TestCase):
                 provider, _, _, stream = self.adapter([
                     ("output", {"response": "OK"}),
                     ("token_usage", {"prompt_tokens": bad, "completion_tokens": 4, "total_tokens": 14}),
+                    ("done", {"finish_reason": "stop"})])
+                with self.assertRaises(GatewayError) as caught:
+                    list(provider.chat(self.credential, self.payload))
+                self.assertEqual(caught.exception.code, "invalid_stream")
+                self.assertTrue(stream.closed)
+
+    def test_usage_keeps_cache_details_and_drops_private_extensions(self):
+        provider, _, _, stream = self.adapter([
+            ("output", {"response": "OK"}),
+            ("token_usage", {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+                             "prompt_tokens_details": {"cached_tokens": 5, "cache_creation_tokens": 2,
+                                                        "private": "private-usage-extension"},
+                             "completion_tokens_details": {"reasoning_tokens": 2},
+                             "private": "private-usage-extension"}),
+            ("done", {"finish_reason": "stop"})])
+        chunks = list(provider.chat(self.credential, self.payload))
+        self.assertEqual(chunks[-1]["usage"], {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+            "prompt_tokens_details": {"cached_tokens": 5, "cache_creation_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 2}})
+        self.assertNotIn("private-usage-extension", json.dumps(chunks))
+        self.assertTrue(stream.closed)
+
+    def test_invalid_usage_details_fail_and_close(self):
+        for details in ({"cached_tokens": True}, {"cached_tokens": -1}, {"cached_tokens": 11},
+                        {"cached_tokens": 1.5}, {"cached_tokens": "5"}, []):
+            with self.subTest(details=details):
+                provider, _, _, stream = self.adapter([
+                    ("output", {"response": "OK"}),
+                    ("token_usage", {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+                                     "prompt_tokens_details": details}),
                     ("done", {"finish_reason": "stop"})])
                 with self.assertRaises(GatewayError) as caught:
                     list(provider.chat(self.credential, self.payload))

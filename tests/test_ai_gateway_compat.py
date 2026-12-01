@@ -75,7 +75,25 @@ class CompatibilityTests(unittest.TestCase):
         anthropic = completion_to_anthropic(actual)
         self.assertEqual(anthropic["stop_reason"], "tool_use")
         self.assertEqual([b["id"] for b in anthropic["content"]], ["a", "b"])
-        self.assertEqual(anthropic["usage"], {"input_tokens": 12, "output_tokens": 9})
+        self.assertEqual(anthropic["usage"], {"input_tokens": 7, "output_tokens": 9, "cache_read_input_tokens": 5})
+
+    def test_anthropic_both_formats_keep_cache_breakdown_without_counting_it_twice(self):
+        usage = {"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27,
+                 "prompt_tokens_details": {"cached_tokens": 8, "cache_creation_tokens": 3}}
+        source = [chunk({"content": "OK"}, finish="stop"), {"choices": [], "usage": usage}]
+        expected = {"input_tokens": 9, "output_tokens": 7,
+                    "cache_read_input_tokens": 8, "cache_creation_input_tokens": 3}
+        response = completion_to_anthropic(collect_completion(iter(source), "fake/text"))
+        self.assertEqual(response["usage"], expected)
+        events = list(anthropic_events(iter(source), "fake/text"))
+        self.assertEqual(next(data["usage"] for event, data in events if event == "message_delta"), expected)
+
+    def test_anthropic_missing_usage_does_not_invent_final_measurement(self):
+        source = [chunk({"content": "OK"}, finish="stop")]
+        response = completion_to_anthropic(collect_completion(iter(source), "fake/text"))
+        self.assertEqual(response["usage"], {})
+        events = list(anthropic_events(iter(source), "fake/text"))
+        self.assertEqual(next(data["usage"] for event, data in events if event == "message_delta"), {})
 
     def test_nonstream_tool_input_requires_json_object(self):
         for arguments in ("[]", "123", '"string"', "null", "{broken"):

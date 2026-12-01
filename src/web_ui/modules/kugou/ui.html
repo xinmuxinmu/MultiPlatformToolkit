@@ -29,6 +29,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
     </div>
     <div class="actions">
       <button class="btn-ghost" id="btnRefresh">刷新状态</button>
+      <button class="btn-ghost" id="btnConceptSign">概念版签到</button>
       <button class="btn-main" id="btnSave">保存</button>
       <button class="btn-main" id="btnRun">执行任务</button>
     </div>
@@ -118,6 +119,13 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
         <span class="t">任务开关</span>
         <span class="s">关掉的不会执行</span>
       </div>
+      <div class="field">
+        <label>概念版每日签到</label>
+        <input type="text" class="grow" value="使用早期概念版签到接口，提交前执行风控检查" disabled
+               style="border:0;background:transparent;color:#94a3b8;padding-left:0">
+        <label class="switch"><input type="checkbox" id="concept_sign_enable"><span></span></label>
+      </div>
+      <div class="note">概念版签到使用单独接口；建议扫码登录时选择「概念版」。若风控检查需要客户端验证，软件会停止提交。</div>
       <div class="field">
         <label>听歌领 VIP</label>
         <input type="text" class="grow" value="上报一次听歌，换当天 VIP 时长" disabled
@@ -253,7 +261,7 @@ if (EMBED) document.body.classList.add('embed');
 
 const TEXT_IDS = ['cookie', 'userid', 'token', 'medal_singer_id'];
 const NUM_IDS = ['ad_times', 'ad_gap', 'gap_min', 'gap_max'];
-const BOOL_IDS = ['listen_enable', 'ad_enable', 'medal_enable', 'medal_tasks_enable', 'auto_all_nonpaid'];
+const BOOL_IDS = ['concept_sign_enable', 'listen_enable', 'ad_enable', 'medal_enable', 'medal_tasks_enable', 'auto_all_nonpaid'];
 let taskPickLoaded = false;
 let taskPickDirty = false;
 let selectionSaveTimer = null;
@@ -322,7 +330,11 @@ function renderMissions(s){
   const mt = ((s.medal || {}).tasks || []);
   const signTask = mt.find(t => t.task_id === 'sign_in') || {};
   const signed = (signTask.finish || 0) >= 1;
+  const concept = s.concept_sign || {};
+  const conceptSigned = !!concept.signed;
   const rows = [
+    {t: '概念版每日签到', d: concept.error || ('概念币 +' + (concept.award_coins || '—')),
+     ok: conceptSigned, badge: conceptSigned ? '已签到' : (concept.error ? '不可用' : '未签到')},
     {t: '听歌领 VIP', d: '上报一次听歌，换当天会员时长',
      ok: !!s.listen_done, badge: s.listen_done ? '已完成' : '未完成'},
     {t: '广告领 VIP', d: `今日 ${adDone}/${adMax} 次`,
@@ -340,7 +352,7 @@ function renderMissions(s){
       </div>
       <span class="badge ${r.ok ? 'ok' : 'wait'}">${esc(r.badge)}</span>
     </div>`).join('');
-  const total = 3, got = (s.listen_done ? 1 : 0) + (adDone >= adMax ? 1 : 0) + (signed ? 1 : 0);
+  const total = 4, got = (conceptSigned ? 1 : 0) + (s.listen_done ? 1 : 0) + (adDone >= adMax ? 1 : 0) + (signed ? 1 : 0);
   $('missionSummary').textContent = `${got}/${total} 项完成`;
 }
 
@@ -517,6 +529,37 @@ async function refresh(){
   }finally{
     btn.disabled = false;
     btn.textContent = '刷新状态';
+  }
+}
+
+async function conceptSign(){
+  const btn = $('btnConceptSign');
+  btn.disabled = true;
+  btn.textContent = '签到中…';
+  try{
+    if (!(await saveAll(true))) return;
+    const r = await fetch(API + '/concept-sign', {method: 'POST'});
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || '概念版签到失败');
+    toast(d.already ? '今天已经签到过了' : '概念版签到成功', 'ok');
+    if (d.state){
+      const current = state.cached || {};
+      const awards = ((d.result || {}).data || {}).awards || {};
+      const today = (d.state || {}).today || {};
+      current.concept_sign = {
+        signed: true,
+        today,
+        award_coins: awards.coins || today.award_coins || 0
+      };
+      state.cached = current;
+      applyState(current);
+    }
+    setTimeout(refresh, 300);
+  }catch(e){
+    toast(e.message || '概念版签到失败', 'err');
+  }finally{
+    btn.disabled = false;
+    btn.textContent = '概念版签到';
   }
 }
 
@@ -772,6 +815,7 @@ $('auto_all_nonpaid').addEventListener('change', () => {
 $('btnTaskNone').onclick = () => setTaskPicks([]);
 $('btnSave').onclick = () => saveAll(false);
 $('btnRefresh').onclick = refresh;
+$('btnConceptSign').onclick = conceptSign;
 $('btnLoadTasks').onclick = refresh;
 $('btnRun').onclick = run;
 

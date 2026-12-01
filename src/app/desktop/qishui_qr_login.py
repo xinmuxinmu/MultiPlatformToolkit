@@ -15,12 +15,12 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWi
 _STAGES = {"waiting", "scanned", "confirming", "verifying", "success",
            "expired", "cancelled", "error"}
 _ACTIVE = {"waiting", "scanned", "confirming", "verifying"}
-_SCANNERS = {"qishui": "请使用汽水音乐 App 扫码，并在手机上确认登录。",
+_SCANNERS = {"qishui": "请使用汽水音乐 App 扫码，确认电脑账号登录。",
              "douyin": "请使用抖音 App 扫码，并按手机提示确认登录。"}
 _MESSAGES = {"scanned": "已扫码，请在手机上确认登录。",
              "confirming": "正在等待官方登录确认…",
              "verifying": "正在核验扫码登录会话…",
-             "success": "登录成功，已保存。任务状态请看下方。",
+             "success": "电脑账号登录成功，已保存；手机任务会话仍需另行登录。",
              "expired": "二维码已过期，请刷新二维码后重试。",
              "cancelled": "本次扫码登录已取消，可刷新获取新二维码。",
              "error": "二维码登录未能完成，请刷新重试。"}
@@ -116,7 +116,7 @@ class QishuiQRLoginWidget(QWidget):
     """Own one QR login attempt; the containing dialog must call cleanup()."""
     PREFIX = "/douyin-fans/api/qishui-login/qr"
 
-    def __init__(self, api, parent=None, on_saved=None):
+    def __init__(self, api, parent=None, on_saved=None, *, auto_start=True):
         super().__init__(parent)
         self.api = api
         self.on_saved = on_saved
@@ -144,7 +144,7 @@ class QishuiQRLoginWidget(QWidget):
         self.picture.setTextFormat(Qt.TextFormat.PlainText)
         self.picture.setStyleSheet("background: #ffffff; color: #303030; border-radius: 4px;")
         box.addWidget(self.picture, alignment=Qt.AlignmentFlag.AlignHCenter)
-        self.note = QLabel("请在手机上确认登录。成功后不会自动执行任务。")
+        self.note = QLabel("此二维码用于电脑账号登录，不能提供手机任务会话。请使用手机号登录来连接任务。")
         self.note.setTextFormat(Qt.TextFormat.PlainText)
         self.note.setWordWrap(True)
         box.addWidget(self.note)
@@ -157,7 +157,11 @@ class QishuiQRLoginWidget(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(2000)
         self.timer.timeout.connect(self.poll)
-        self.start()
+        if auto_start:
+            self.start()
+        else:
+            self.message.setText("切换到此页后获取电脑账号登录二维码。")
+            self._controls()
 
     def _controls(self):
         self.picture.setVisible(self._stage != "success")

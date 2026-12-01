@@ -14,6 +14,7 @@ import uuid
 import httpx
 
 from modules.ai_gateway.base import GatewayError
+from modules.ai_gateway.compat import openai_usage, validated_usage
 from modules.ai_checkin.vendor.platforms import qwenwork as protocol
 
 MAAS_ORIGIN = "https://maas.xiaoluozi.cn"
@@ -188,7 +189,21 @@ def _anthropic_request(payload):
 
 
 def _anthropic_chunks(events, model):
-    mid, created, tools, prompt, output, finished, stopped = "chatcmpl-" + uuid.uuid4().hex, int(time.time()), {}, 0, 0, False, False
+    mid, created, tools, finished, stopped = "chatcmpl-" + uuid.uuid4().hex, int(time.time()), {}, False, False
+    usage_counts = {}
+    final_output_count = False
+
+    def add_usage(value):
+        if value is not None:
+            try:
+                for key, count in validated_usage(value).items():
+                    if isinstance(count, dict):
+                        usage_counts.setdefault(key, {}).update(count)
+                    else:
+                        usage_counts[key] = count
+            except ValueError:
+                raise GatewayError("千问办公模型用量无效", 502, "invalid_stream") from None
+
     def chunk(delta=None, reason=None, usage=None):
         value = {"id": mid, "object": "chat.completion.chunk", "created": created, "model": model,
                  "choices": [] if usage is not None else [{"index": 0, "delta": delta or {}, "finish_reason": reason}]}
@@ -203,7 +218,7 @@ def _anthropic_chunks(events, model):
         if kind == "message_start":
             message = value.get("message") or {}
             mid = str(message.get("id") or mid)
-            prompt = _number((message.get("usage") or {}).get("input_tokens"))
+            add_usage(message.get("usage"))
             yield chunk({"role": "assistant", "content": ""})
         elif kind == "content_block_start":
             block, index = value.get("content_block") or {}, value.get("index")
@@ -228,9 +243,12 @@ def _anthropic_chunks(events, model):
                     raise GatewayError("千问办公工具参数缺少对应调用", 502, "invalid_stream")
                 yield chunk({"tool_calls": [{"index": tools[index], "function": {"arguments": delta.get("partial_json", "")}}]})
         elif kind == "message_delta":
-            usage = value.get("usage") or {}
-            prompt = _number(usage.get("input_tokens", prompt))
-            output = _number(usage.get("output_tokens", output))
+            add_usage(value.get("usage"))
+            # message_start commonly reports output_tokens=0 before generation.
+            # Only a cumulative output counter from a delta can be the final usage.
+            delta_usage = value.get("usage")
+            final_output_count = final_output_count or (
+                isinstance(delta_usage, dict) and delta_usage.get("output_tokens") is not None)
             reason = (value.get("delta") or {}).get("stop_reason")
             if reason:
                 finished = True
@@ -240,7 +258,12 @@ def _anthropic_chunks(events, model):
             break
     if not stopped or not finished:
         raise GatewayError("千问办公模型流缺少完整结束事件", 502, "incomplete_stream")
-    yield chunk(usage={"prompt_tokens": prompt, "completion_tokens": output, "total_tokens": prompt + output})
+    try:
+        usage = openai_usage(usage_counts) if final_output_count else None
+    except ValueError:
+        raise GatewayError("千问办公模型用量无效", 502, "invalid_stream") from None
+    if usage is not None:
+        yield chunk(usage=usage)
 
 
 class QwenMaasTransport:

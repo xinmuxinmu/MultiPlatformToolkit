@@ -499,7 +499,7 @@ class QishuiQRLoginDesktopTests(unittest.TestCase):
         self.assertEqual(widget.message.text(), "正在核验扫码登录会话…")
         api.responses[PREFIX + "/poll"] = state("success")
         widget.poll()
-        self.assertEqual(widget.message.text(), "登录成功，已保存。任务状态请看下方。")
+        self.assertEqual(widget.message.text(), "电脑账号登录成功，已保存；手机任务会话仍需另行登录。")
 
     def test_scanner_change_or_foreign_poll_handle_fails_closed(self):
         for change in ({"scanner": "douyin"}, {"login_id": OTHER}):

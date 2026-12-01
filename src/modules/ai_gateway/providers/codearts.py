@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from modules.ai_gateway.base import GatewayError
+from modules.ai_gateway.compat import openai_usage
 from modules.ai_gateway.client_compat import ignored_parameters, validate_client_options
 
 
@@ -369,16 +370,9 @@ class CodeArtsProvider:
                                 or frame.get("error_msg") or frame.get("errorMsg")):
                             raise GatewayError("CodeArts 聊天请求被上游拒绝", 502, "upstream_error")
                         if frame.get("usage") is not None:
-                            counts = frame["usage"]
-                            keys = ("prompt_tokens", "completion_tokens", "total_tokens")
-                            if not isinstance(counts, dict) or any(
-                                    counts.get(key) is not None and (type(counts[key]) is not int or counts[key] < 0)
-                                    for key in keys):
-                                raise ValueError()
-                            if all(counts.get(key) is not None for key in keys[:2]):
-                                usage = {key: counts[key] for key in keys[:2]}
-                                usage["total_tokens"] = (counts["total_tokens"] if counts.get("total_tokens") is not None
-                                                         else counts["prompt_tokens"] + counts["completion_tokens"])
+                            counts = openai_usage(frame["usage"])
+                            if counts is not None:
+                                usage = counts
                         choices = frame.get("choices")
                         if not isinstance(choices, list) or len(choices) > 1:
                             raise ValueError()
