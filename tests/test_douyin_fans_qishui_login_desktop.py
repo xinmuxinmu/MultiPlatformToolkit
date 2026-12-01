@@ -116,9 +116,10 @@ class QishuiLoginDesktopTests(unittest.TestCase):
     def test_dialog_has_only_product_controls_and_one_file_input(self):
         from PySide6.QtWidgets import QLineEdit, QPushButton
         api, dialog = self.make()
-        self.assertEqual([dialog.tabs.tabText(i) for i in range(2)], ["扫码登录", "其他方式"])
+        self.assertEqual([dialog.tabs.tabText(i) for i in range(4)],
+                         ["手机号登录", "电脑扫码", "客户端登录", "导入会话"])
         self.assertEqual(dialog.tabs.currentIndex(), 0)
-        self.assertEqual(len(dialog.findChildren(QLineEdit)), 1)
+        self.assertEqual(len(dialog.findChildren(QLineEdit)), 3)
         self.assertTrue(dialog.session_tab.isAncestorOf(dialog.connection_file))
         labels = self.visible_text(dialog)
         for text in ("登录状态", "任务状态"):
@@ -126,7 +127,8 @@ class QishuiLoginDesktopTests(unittest.TestCase):
         for text in ("汽水 API", "本机会话", "最近检查", "今日粉丝任务"):
             self.assertNotIn(text, labels)
         buttons = [button.text() for button in dialog.findChildren(QPushButton)]
-        self.assertCountEqual(buttons, ["重新扫码", "选择文件", "连接", "退出登录", "关闭", "重试"])
+        self.assertCountEqual(buttons, ["重新扫码", "获取验证码", "登录", "扫描设备",
+                                        "导入客户端登录态", "选择文件", "连接", "退出登录", "关闭", "重试"])
         self.assertTrue(dialog.status_retry_button.isHidden())
         for name in ("refresh_button", "verify_button", "disconnect_button", "session_file",
                      "capture_file", "api_status", "checked_at", "session_status"):

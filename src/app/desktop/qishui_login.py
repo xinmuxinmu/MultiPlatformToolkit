@@ -12,10 +12,12 @@ from PySide6.QtWidgets import (
 )
 
 from .qishui_qr_login import QishuiQRLoginWidget
+from .qishui_client_login import QishuiClientLoginWidget
+from .qishui_sms_login import QishuiSMSLoginWidget
 
 
 _MESSAGES = {
-    "disconnected": "请使用汽水音乐扫码登录。",
+    "disconnected": "请使用本人手机号和短信验证码登录任务会话。",
     "configured": "已找到保存的登录信息，正在确认…",
     "connected": "已登录，今日任务可用。",
     "pc_connected": "汽水账号已登录；当前PC扫码会话尚未接通原生任务登录。",
@@ -77,10 +79,12 @@ class QishuiLoginDialog(QDialog):
         self._request_serial = 0
         self._state = {}
         self._qr_saved = False
+        self._sms_saved = False
+        self._client_saved = False
         self._refresh_after_qr = False
         self._auto_verify_attempted = False
         self._status_retry_suffix = ""
-        self.setWindowTitle("汽水音乐扫码登录")
+        self.setWindowTitle("汽水音乐登录")
         self.setMinimumWidth(620)
 
         outer = QVBoxLayout(self)
@@ -122,9 +126,13 @@ class QishuiLoginDialog(QDialog):
         retry_actions.addStretch()
         outer.addLayout(retry_actions)
         layout.addStretch()
-        self.qr_login_widget = QishuiQRLoginWidget(api, self, on_saved=self._qr_connected)
-        self.tabs.addTab(self.qr_login_widget, "扫码登录")
-        self.tabs.addTab(self.session_tab, "其他方式")
+        self.sms_login_widget = QishuiSMSLoginWidget(api, self, on_saved=self._sms_connected)
+        self.qr_login_widget = QishuiQRLoginWidget(api, self, on_saved=self._qr_connected, auto_start=False)
+        self.client_login_widget = QishuiClientLoginWidget(api, self, on_saved=self._client_connected)
+        self.tabs.addTab(self.sms_login_widget, "手机号登录")
+        self.tabs.addTab(self.qr_login_widget, "电脑扫码")
+        self.tabs.addTab(self.client_login_widget, "客户端登录")
+        self.tabs.addTab(self.session_tab, "导入会话")
         self.tabs.currentChanged.connect(self._tab_changed)
         close_actions = QHBoxLayout()
         self.exit_button = QPushButton("退出登录")
@@ -143,12 +151,40 @@ class QishuiLoginDialog(QDialog):
     def _tab_changed(self, index):
         if self._closed:
             return
-        if index == 0:
+        current = self.tabs.widget(index)
+        if current is not self.sms_login_widget:
+            self.sms_login_widget.pause()
+        if current is self.qr_login_widget:
             if not (self._busy and self._blocks_qr) and not self._qr_saved:
                 self.qr_login_widget.start()
         else:
             self.qr_login_widget.pause()
             self.refresh_status()
+
+    def _sms_connected(self, data):
+        if (self._closed or self._sms_saved or not isinstance(data, dict)
+                or data.get("ok") is not True or data.get("stage") != "success"
+                or data.get("session_saved") is not True):
+            return
+        safe = _safe_result(data.get("connection"))
+        if not safe or not safe["connected"] or safe["stage"] != "connected" or not safe["tasks_available"]:
+            return
+        self._sms_saved = True
+        self._notify_saved(safe)
+        if not self._closed:
+            self._refresh_after_qr = True
+            self.refresh_status()
+            self.adjustSize()
+
+    def _client_connected(self, data):
+        if self._closed or self._client_saved or not isinstance(data, dict):
+            return
+        self._client_saved = True
+        self._notify_saved({"ok": True, "stage": "success", "session_saved": True})
+        if not self._closed:
+            self._refresh_after_qr = True
+            self.refresh_status()
+            self.adjustSize()
 
     def _qr_connected(self, data):
         if (self._closed or self._qr_saved or not isinstance(data, dict)
@@ -171,7 +207,9 @@ class QishuiLoginDialog(QDialog):
 
     def _controls(self):
         ready = not self._busy and not self._closed
-        self.tabs.setTabEnabled(0, not self._closed and not (self._busy and self._blocks_qr))
+        login_ready = not self._closed and not (self._busy and self._blocks_qr)
+        for page in (self.qr_login_widget, self.sms_login_widget, self.client_login_widget):
+            self.tabs.setTabEnabled(self.tabs.indexOf(page), login_ready)
         for widget in (self.connection_file, self.browse_button):
             widget.setEnabled(ready)
         self.connect_button.setEnabled(ready and bool(self.connection_file.text().strip()))
@@ -194,6 +232,9 @@ class QishuiLoginDialog(QDialog):
         self._busy = True
         self._status_retry_suffix = ""
         self._blocks_qr = suffix in {"/connect", "/disconnect"}
+        if self._blocks_qr:
+            self.sms_login_widget.pause()
+            self.qr_login_widget.pause()
         self._request_serial += 1
         serial = self._request_serial
         self._controls()
@@ -256,6 +297,10 @@ class QishuiLoginDialog(QDialog):
     def _apply_state(self, data):
         self._status_retry_suffix = ""
         self._state = data
+        if self._sms_saved and not (data["connected"] and data["tasks_available"] and data["stage"] == "connected"):
+            self._sms_saved = False
+            self._client_saved = False
+            self.sms_login_widget.invalidate_saved()
         if self._qr_saved and not data["connected"] and data["stage"] in _MESSAGES:
             self._qr_saved = False
             self.qr_login_widget.invalidate_saved(disconnected=(data["stage"] == "disconnected"
@@ -266,7 +311,7 @@ class QishuiLoginDialog(QDialog):
              "session_invalid": "已失效"}.get(data["stage"], "尚未确认"))
         self.task_status.setText("可用" if data["connected"] and data["tasks_available"] else
             "未接通" if data["connected"] and data["stage"] == "pc_connected" else "未确认")
-        self.message.setText("保存的登录信息尚未确认，请重新扫码。"
+        self.message.setText("保存的登录信息尚未确认，请重新登录。"
             if data["stage"] == "configured" and self._auto_verify_attempted else data["message"])
         self._controls()
 
@@ -341,6 +386,7 @@ class QishuiLoginDialog(QDialog):
         self._closed = True
         self._request_serial += 1
         self.qr_login_widget.cleanup()
+        self.sms_login_widget.cleanup()
 
     def reject(self):
         self._mark_closed()

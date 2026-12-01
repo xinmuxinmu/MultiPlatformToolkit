@@ -1,5 +1,5 @@
 """Native-client API; GET state never opens or refreshes a browser."""
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 
 from . import core
@@ -58,22 +58,63 @@ def qishui_login_disconnect(body: dict = Body(...)):
     return qishui_login.disconnect()
 
 
-@router.post("/api/qishui-login/qr/start", summary="获取真实汽水音乐扫码登录二维码，不启动客户端")
+@router.post("/api/qishui-login/qr/start", summary="获取汽水 PC 电脑扫码登录二维码，不启动客户端")
 def qishui_qr_start(body: dict = Body(...)):
     from . import qishui_qr_login
     return qishui_qr_login.start(body)
 
 
-@router.post("/api/qishui-login/qr/poll", summary="查询扫码确认并核验保存本次汽水 PC 会话")
+@router.post("/api/qishui-login/qr/poll", summary="查询 PC 电脑扫码确认并核验保存本次汽水 PC 会话")
 def qishui_qr_poll(body: dict = Body(...)):
     from . import qishui_qr_login
     return qishui_qr_login.poll(body)
 
 
-@router.post("/api/qishui-login/qr/cancel", summary="取消本次本机扫码尝试并丢弃临时登录材料")
+@router.post("/api/qishui-login/qr/cancel", summary="取消本次 PC 电脑扫码尝试并丢弃临时登录材料")
 def qishui_qr_cancel(body: dict = Body(...)):
     from . import qishui_qr_login
     return qishui_qr_login.cancel(body)
+
+
+@router.post("/api/qishui-login/sms/send", summary="为本人汽水音乐账号请求短信验证码，不执行粉丝任务")
+def qishui_sms_send(request: Request, body: dict = Body(...)):
+    if request.query_params:
+        return JSONResponse({"ok": False, "error": "短信登录参数仅接受 JSON 请求正文。"}, status_code=400)
+    from . import qishui_sms_login
+    return qishui_sms_login.send(body)
+
+
+@router.post("/api/qishui-login/sms/confirm", summary="验证本人短信验证码并核验本次汽水会话，不执行粉丝任务")
+def qishui_sms_confirm(request: Request, body: dict = Body(...)):
+    if request.query_params:
+        return JSONResponse({"ok": False, "error": "短信登录参数仅接受 JSON 请求正文。"}, status_code=400)
+    from . import qishui_sms_login
+    return qishui_sms_login.confirm(body)
+
+
+@router.post("/api/qishui-login/sms/cancel", summary="取消本次汽水短信登录并丢弃临时登录材料")
+def qishui_sms_cancel(request: Request, body: dict = Body(...)):
+    if request.query_params:
+        return JSONResponse({"ok": False, "error": "短信登录参数仅接受 JSON 请求正文。"}, status_code=400)
+    from . import qishui_sms_login
+    return qishui_sms_login.cancel(body)
+
+
+@router.post("/api/qishui-login/client/scan", summary="只读检测已连接的 Android 设备与汽水客户端，不读取任何凭据")
+def qishui_client_scan(body: dict = Body(default={})):
+    from . import qishui_client_login
+    if body:
+        return {"ok": False, "stage": "error", "reason": "invalid_request",
+                "message": "设备扫描不接受参数。", "devices": []}
+    return qishui_client_login.scan()
+
+
+@router.post("/api/qishui-login/client/import", summary="读取已登录汽水客户端的本人凭据，核验后保存为任务会话")
+def qishui_client_import(request: Request, body: dict = Body(...)):
+    if request.query_params:
+        return JSONResponse({"ok": False, "error": "客户端导入参数仅接受 JSON 请求正文。"}, status_code=400)
+    from . import qishui_client_login
+    return qishui_client_login.import_session(body)
 
 
 def _start(action, task_id="", *, payload=None):
