@@ -254,7 +254,8 @@ def import_session(payload, *, transport=None):
                 if set(loaded["services"]) != {qishui.API_HOST, qishui.TASK_HOST}:
                     raise _Failure("save_failed", "会话保存后无法回读。")
                 saved = core.save_config({"qishui_session_file": str(created.resolve()),
-                                          "qishui_execution_enabled": False})
+                                          "qishui_execution_enabled": False,
+                                          "qishui_client_serial": serial})
                 qishui_login._remember(saved, checked)
                 created = None
         except _Failure as exc:

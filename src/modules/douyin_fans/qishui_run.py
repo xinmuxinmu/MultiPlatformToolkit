@@ -15,7 +15,7 @@ import re
 import stat
 
 from . import qishui, qishui_actions, qishui_jobs, qishui_listening_jobs
-from . import qishui_login, qishui_share_action_jobs, qishui_share_jobs
+from . import qishui_client_player, qishui_login, qishui_share_action_jobs, qishui_share_jobs
 
 DEFAULT_COMMENT = "只愿菌心似我心，定不负相思意！"
 PREFERRED_TRACK = "心字拼图"
@@ -167,6 +167,32 @@ def _uncertain_listening(root, tracks, today):
                       and record.get("task_counter_increased") is not True and record.get("task_complete") is not True)
         if active or unresolved:
             raise _Blocked("有尚未确认结果的原听歌请求，请先更新原结果；未用新请求补播。")
+
+
+def _client_listening(config, content, track_id, observe, session):
+    """Fall back to the client's own player when authorized media is stale.
+
+    Capture-derived media is bound to the token it was recorded with, so a new
+    session can never reuse it. The client still holds the native signature the
+    media endpoints require, so it plays and reports instead.
+    """
+    artist = ((content or {}).get("artist") or {}).get("name") or ""
+    if not isinstance(artist, str) or not artist.strip():
+        return False
+
+    def counter():
+        try:
+            return observe(qishui_share_jobs._tasks(config, session))["listening"]
+        except Exception:
+            return None
+
+    try:
+        played = qishui_client_player.play_until(
+            config.get("qishui_client_serial", ""), artist.strip(), track_id,
+            counter, _TASKS["listening"][1])
+    except Exception:
+        return False
+    return played.get("ok") is True
 
 
 def _bundle(record, latest):
@@ -333,6 +359,9 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                             {"request_id": child_id, "track_id": track}, journal_root=root,
                             on_update=listening_update, execution_allowed=permitted)
                         record["active_listening_request_id"] = ""
+                        if (child.get("listening_job") or {}).get("status") == "listening_blocked":
+                            if _client_listening(config, content, track, observe, session):
+                                child = {"listed": qishui_share_jobs._tasks(config, session)}
                     accept(child)
                     record["steps_completed"] += 1
                     job = child.get({"comment": "comment_job", "share": "share_action_job",
