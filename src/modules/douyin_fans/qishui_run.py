@@ -15,15 +15,13 @@ import re
 import stat
 
 from . import qishui, qishui_actions, qishui_jobs, qishui_listening_jobs
-from . import qishui_login, qishui_share_jobs
+from . import qishui_login, qishui_share_action_jobs, qishui_share_jobs
 
 DEFAULT_COMMENT = "只愿菌心似我心，定不负相思意！"
-DEFAULT_RECIPIENT = "nono"
 PREFERRED_TRACK = "心字拼图"
 _FORMAT = "qishui_run_v1"
 _TZ = timezone(timedelta(hours=8))
-_INPUTS = {"request_id", "text", "recipient_name", "comment_track_id",
-           "share_track_id", "listening_track_id"}
+_INPUTS = {"request_id", "text", "comment_track_id", "share_track_id", "listening_track_id"}
 _FIELDS = ("request_id", "status", "stage", "message", "observed_date",
            "steps_completed", "comment_completed", "share_completed", "listening_seconds",
            "comment_total", "share_total", "listening_total", "active_listening_request_id",
@@ -48,15 +46,11 @@ def _now():
 
 def validate_run_request(value):
     if not isinstance(value, dict) or set(value) != _INPUTS:
-        raise ValueError("开始任务需要请求标识、评论、接收人和三项歌曲选择。")
+        raise ValueError("开始任务需要请求标识、评论和三项歌曲选择。")
     identifier = value.get("request_id")
     if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", identifier):
         raise ValueError("开始任务的请求标识无效。")
     qishui_actions.validate_comment("1", value.get("text"))
-    name = value.get("recipient_name")
-    if (not isinstance(name, str) or not 1 <= len(name) <= 80 or name != name.strip()
-            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
-        raise ValueError("请填写本次明确的接收会话名称。")
     for key in ("comment_track_id", "share_track_id", "listening_track_id"):
         if not isinstance(value.get(key), str) or (value[key] and not re.fullmatch(r"[1-9][0-9]{0,31}", value[key])):
             raise ValueError("歌曲选择无效；留空可使用目标歌手的实时默认歌曲。")
@@ -138,10 +132,16 @@ def _comment_used(root, track_id, text):
                 or (Path(root) / "runs-v1" / ("comment-reserved-" + fingerprint + ".json")).exists())
 
 
-def _share_used(root, track_id, conversation_id):
-    fingerprint = qishui_jobs._digest([track_id, conversation_id])
-    return bool(_glob(root, "*/share/reserved-" + fingerprint + ".json")
-                or (Path(root) / "runs-v1" / ("share-reserved-" + fingerprint + ".json")).exists())
+def _share_used(root, track_id):
+    """Only an existing share-action record for this exact song blocks a resend."""
+    for path in _glob(root, "*/share-action-v1/share-action-job-*.json"):
+        try:
+            record = qishui_jobs._read(path)
+        except ValueError:
+            raise _Blocked("原分享动作记录无法核对，请先更新原结果；未重复提交。") from None
+        if isinstance(record, dict) and record.get("track_id") == track_id:
+            return True
+    return bool((Path(root) / "runs-v1" / ("share-reserved-" + qishui_jobs._digest([track_id]) + ".json")).exists())
 
 
 def _reserve(root, kind, fingerprint, request_id):
@@ -237,7 +237,7 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
             raise _Stopped("日期已变化，本次任务已停止；未追加或补报操作。")
 
     def accept(bundle):
-        for key in ("content", "listed", "comment_job", "share_job", "listening_job"):
+        for key in ("content", "listed", "comment_job", "share_action_job", "listening_job"):
             if bundle.get(key):
                 latest[key] = bundle[key]
         latest["attempts"] = (latest["attempts"] + list(bundle.get("attempts") or []))[-500:]
@@ -314,29 +314,14 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                         child = qishui_jobs.execute_comment(config, {"request_id": child_id,
                             "track_id": track, "text": payload["text"]}, journal_root=root, execution_allowed=permitted)
                     elif kind == "share":
-                        prepared = qishui_share_jobs.prepare_share(config, journal_root=root)
-                        accept(prepared)
-                        selection = prepared.get("share_prepare") or {}
-                        matches = [r for r in selection.get("recipients", [])
-                                   if r.get("label") == payload["recipient_name"]]
-                        if selection.get("available") is not True or len(matches) != 1:
-                            raise _Blocked("没有找到名称精确匹配且唯一的指定接收会话，未转发给其他人。")
-                        valid = {r["id"] for r in selection.get("tracks", [])}
-                        base = {"request_id": child_id, "selection_id": selection["selection_id"],
-                                "recipient_key": matches[0]["key"]}
-                        candidates = []
-                        for row in ordered[kind]:
-                            if row["id"] not in valid:
-                                continue
-                            candidate = {**base, "track_id": row["id"]}
-                            private = qishui_share_jobs._selection(config, candidate, root)
-                            if not _share_used(root, row["id"], private["conversation_id"]):
-                                candidates.append((candidate, private["conversation_id"]))
+                        candidates = [row for row in ordered[kind] if not _share_used(root, row["id"])]
                         if not candidates:
-                            raise _Blocked("这些歌曲向指定会话已有转发记录，未重复发送。")
-                        child_payload, conversation = candidates[0]
-                        _reserve(root, kind, qishui_jobs._digest([child_payload["track_id"], conversation]), child_id)
-                        child = qishui_share_jobs.execute_share(config, child_payload, journal_root=root, execution_allowed=permitted)
+                            raise _Blocked("这些歌曲已有转发动作记录，未重复提交分享动作。")
+                        track = candidates[0]["id"]
+                        _reserve(root, kind, qishui_jobs._digest([track]), child_id)
+                        child = qishui_share_action_jobs.execute_share_action(config,
+                            {"request_id": child_id, "track_id": track}, journal_root=root,
+                            execution_allowed=permitted)
                     else:
                         track = ordered[kind][index % len(ordered[kind])]["id"]
                         record["active_listening_request_id"] = child_id
@@ -350,7 +335,8 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                         record["active_listening_request_id"] = ""
                     accept(child)
                     record["steps_completed"] += 1
-                    job = child.get({"comment": "comment_job", "share": "share_job", "listening": "listening_job"}[kind]) or {}
+                    job = child.get({"comment": "comment_job", "share": "share_action_job",
+                                     "listening": "listening_job"}[kind]) or {}
                     if job.get("ambiguous") is True:
                         uncertain = True
                     try:
@@ -362,8 +348,10 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                     check()
                     if counts[kind][0] >= counts[kind][1]:
                         break
+                    comparable = (job.get("task_counter_increased") is True if kind == "share"
+                                  else job.get("counter_comparable") is True)
                     if (job.get("ambiguous") is True or job.get("accepted") is not True
-                            or job.get("counter_comparable") is not True
+                            or not comparable
                             or counts[kind][0] <= old_count):
                         uncertain = True
                         raise _Blocked("本项操作结果或同日进度增长尚未确认，已停止追加该项；请更新原结果。")

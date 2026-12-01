@@ -131,16 +131,20 @@ class QishuiSubmitCommentTests(unittest.TestCase):
                 self.assertEqual(self.seen[0].headers["cookie"], "sessionid=" + SECRET)
                 self.assertEqual(self.seen[0].url.host, API_HOST)
 
-    def test_count_can_be_exact_one_string_or_integer_but_not_other_scalars(self):
-        for count in (1, "1"):
-            with self.subTest(count=count):
-                self.assertTrue(self.submit(accepted_payload(count=count))["accepted"])
-        for count in (True, False, 1.0, "01", "1.0", 0, 2, None, [], {}):
+    def test_receipt_accepts_and_listed_count_only_marks_visibility(self):
+        # A new comment is often not listed yet (count 0 / missing), but the
+        # server-issued receipt still proves the create was accepted.
+        for count in (1, "1", 2, "2"):
             with self.subTest(count=count):
                 out = self.submit(accepted_payload(count=count))
-                self.assertFalse(out["accepted"])
-                self.assertTrue(out["ambiguous"])
-                self.assertEqual(out["receipt_id"], "")
+                self.assertTrue(out["accepted"])
+                self.assertTrue(out["visible"])
+        for count in (0, "0", True, False, 1.0, "01", "1.0", None, [], {}):
+            with self.subTest(count=count):
+                out = self.submit(accepted_payload(count=count))
+                self.assertTrue(out["accepted"])
+                self.assertFalse(out["visible"])
+                self.assertEqual(out["receipt_id"], RECEIPT)
                 self.assertEqual(len(self.seen), 1)
 
     def test_receipt_requires_a_positive_integer_string(self):
@@ -154,15 +158,23 @@ class QishuiSubmitCommentTests(unittest.TestCase):
         self.assertTrue(self.submit(accepted_payload(receipt="1"))["accepted"])
 
     def test_missing_details_and_unproven_business_code_types_are_ambiguous(self):
-        bodies = [{}, {"created_comment": RECEIPT}, {"view_detail": {"count": "1"}},
+        bodies = [{}, {"view_detail": {"count": "1"}},
+                  {"created_comment": RECEIPT},
                   {**accepted_payload(), "view_detail": []}]
-        bodies += [{**accepted_payload(), "status_code": code} for code in (False, True, "0", None, [])]
         for body in bodies:
             with self.subTest(body=body):
                 out = self.submit(body)
+                self.assertEqual(out["accepted"], body.get("created_comment") == RECEIPT)
+                self.assertEqual(out["ambiguous"], not out["accepted"])
+                self.assertEqual(len(self.seen), 1)
+                self.seen.clear()
+        for code in (False, True, "0", None, []):
+            with self.subTest(status_code=code):
+                out = self.submit({**accepted_payload(), "status_code": code})
                 self.assertFalse(out["accepted"])
                 self.assertTrue(out["ambiguous"])
                 self.assertEqual(len(self.seen), 1)
+                self.seen.clear()
         out = self.submit({**accepted_payload(), "status_code": 0})
         self.assertTrue(out["accepted"])
         self.assertEqual(out["attempts"][0]["business_code"], 0)

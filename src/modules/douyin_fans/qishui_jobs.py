@@ -350,7 +350,8 @@ def execute_comment(config, payload, *, journal_root, recheck=False, execution_a
     receipt = submitted.get("receipt_id")
     accepted = (submitted.get("accepted") is True and isinstance(receipt, str)
                 and re.fullmatch(r"[1-9][0-9]{0,31}", receipt) is not None)
-    record.update(accepted=accepted, ambiguous=not accepted and (submitted.get("ambiguous") is not False
+    record.update(accepted=accepted, visible=submitted.get("visible"),
+                  ambiguous=not accepted and (submitted.get("ambiguous") is not False
                   or submitted.get("accepted") is True),
                   status="comment_accepted" if accepted else "comment_rejected",
                   message="评论已返回创建回执，正在只读复查。" if accepted else

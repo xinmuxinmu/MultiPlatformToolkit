@@ -16,7 +16,7 @@ from modules.douyin_fans import core, routes
 
 
 PAYLOAD = {"request_id": "explicit-default-run-0001",
-           "text": "只愿菌心似我心，定不负相思意！", "recipient_name": "nono",
+           "text": "只愿菌心似我心，定不负相思意！",
            "comment_track_id": "", "share_track_id": "", "listening_track_id": ""}
 
 
@@ -85,7 +85,7 @@ class QishuiRunCoreTests(unittest.TestCase):
     def test_invalid_payload_never_opens_switch_or_queues(self):
         for body in ({}, {**PAYLOAD, "url": "https://invalid.example"},
                      {**PAYLOAD, "request_id": "short"},
-                     {**PAYLOAD, "recipient_name": ""}):
+                     {**PAYLOAD, "text": " "}):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 core.start("qishui-run", payload=body)
             self.assertFalse(core.load_config()["qishui_execution_enabled"])

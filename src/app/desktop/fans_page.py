@@ -33,7 +33,6 @@ _QISHUI_FIELDS = ("qishui_session_file", "qishui_capture_file", "qishui_artist_i
                   "qishui_anchor_uid", "qishui_room_id")
 _COMMENT_LIMIT = 300
 _DEFAULT_QISHUI_COMMENT = "只愿菌心似我心，定不负相思意！"
-_DEFAULT_QISHUI_RECIPIENT = "nono"
 _DEFAULT_QISHUI_TRACK = "心字拼图"
 _AUTO_QISHUI_TRACK = "自动选择歌手歌曲（优先《心字拼图》）"
 _SHANGHAI = timezone(timedelta(hours=8))
@@ -464,9 +463,6 @@ class FansPage(QWidget):
         prepare_row.addWidget(self.qishui_share_note, 1)
         self.qishui_share_card.box.addLayout(prepare_row)
         share_form = QFormLayout()
-        self.qishui_share_recipient = QLineEdit(_DEFAULT_QISHUI_RECIPIENT)
-        self.qishui_share_recipient.setMaxLength(80)
-        share_form.addRow("转发给", self.qishui_share_recipient)
         self.qishui_share_track = QComboBox()
         self.qishui_share_track.addItem(_AUTO_QISHUI_TRACK, "")
         self.qishui_share_track.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -584,7 +580,6 @@ class FansPage(QWidget):
         for widget in (self.qishui_comment_track, self.qishui_share_track, self.qishui_listening_track):
             widget.currentIndexChanged.connect(self._run_input_changed)
         self.qishui_comment_text.textChanged.connect(self._run_input_changed)
-        self.qishui_share_recipient.textChanged.connect(self._run_input_changed)
         for field in (self.artist, *(getattr(self, name) for name in _QISHUI_FIELDS)):
             field.textChanged.connect(self._update_provider_ui)
         self._update_provider_ui()
@@ -644,7 +639,7 @@ class FansPage(QWidget):
         self.manual_button.setVisible(not qishui)
         self.qr_button.setText("登录" if qishui else "扫码登录")
         self.qr_button.setEnabled(available)
-        self.qr_button.setToolTip("获取官方二维码，使用汽水音乐 App 扫码确认登录。" if qishui else "扫码登录抖音账号。")
+        self.qr_button.setToolTip("在软件内使用手机号验证码连接汽水任务会话；电脑扫码单独提供。" if qishui else "扫码登录抖音账号。")
         self.qishui_access_card.setVisible(qishui)
         execution_enabled = self._qishui_execution_enabled()
         self.qishui_execution_toggle.blockSignals(True)
@@ -671,7 +666,7 @@ class FansPage(QWidget):
                                       and task.get("kind") != "paid" and bool(can_open))
         if qishui:
             self.entry_note.setText("登录后刷新查看今日任务；签到使用独立粉丝圈会话。")
-            self.config_note.setText("在任务页扫码登录。需修改目标或导入本人记录时展开高级设置；汽水扫码不能替代圈子认证。")
+            self.config_note.setText("在任务页点击登录，使用手机号验证码连接汽水任务会话。修改目标或导入本人记录时展开高级设置；圈子认证单独核对。")
             self.limitations.setText("已预设评论、nono 转发和静音听歌；登录后到执行页点开始。")
         else:
             is_share = "/share/microapp" in self.circle_url.text()
@@ -754,17 +749,13 @@ class FansPage(QWidget):
         text = self.qishui_comment_text.toPlainText()
         if not text.strip() or len(text) > _COMMENT_LIMIT:
             return f"请填写 1 至 {_COMMENT_LIMIT} 字的评论。"
-        recipient = self.qishui_share_recipient.text().strip()
-        if not recipient or len(recipient) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in recipient):
-            return "请填写要转发到的准确会话名称。"
         return ""
 
     def _update_run_ui(self):
         qishui = self.provider.currentData() == "qishui"
         problem = self._run_context_problem()
         self.qishui_run_start.setEnabled(qishui and not problem)
-        self.qishui_run_start.setToolTip(problem or "先核对今日剩余任务，优先所选歌曲，再轮换同歌手有效歌曲；按预设评论、向指定会话转发并静音听歌。")
-        self.qishui_share_recipient.setEnabled(qishui and not self._running and not self._run_start_pending)
+        self.qishui_run_start.setToolTip(problem or "先核对今日剩余任务，优先所选歌曲，再轮换同歌手有效歌曲；按预设评论、分享动作并静音听歌，无需选择转发接收人。")
         job = self._qishui.get("run_job") or {}
         active = (self._run_start_pending or
                   (self._running and (bool(self._run_active_request_id) or
@@ -786,7 +777,6 @@ class FansPage(QWidget):
             self._set_status(problem)
             return
         body = {"text": self.qishui_comment_text.toPlainText(),
-                "recipient_name": self.qishui_share_recipient.text().strip(),
                 "comment_track_id": self.qishui_comment_track.currentData() or "",
                 "share_track_id": self.qishui_share_track.currentData() or "",
                 "listening_track_id": self.qishui_listening_track.currentData() or ""}

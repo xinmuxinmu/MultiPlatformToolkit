@@ -155,7 +155,7 @@ class DouyinFansDesktopTests(unittest.TestCase):
         for text in ("此前已绑定的原粉丝圈会话", "汽水扫码会话与其独立", "不自动入圈",
                      "只复查圈子资料和日历", "不代表汽水任务 9997 奖励已确认"):
             self.assertIn(text, message)
-        self.assertIn("汽水扫码不能替代圈子认证", self.page.config_note.text())
+        self.assertIn("圈子认证单独核对", self.page.config_note.text())
 
     def test_qishui_circle_checkin_unavailable_reason_blocks_action_before_confirmation(self):
         for available in (False, None, "true", 1):
@@ -656,13 +656,13 @@ class DouyinFansDesktopTests(unittest.TestCase):
         self.assertFalse(self.page.tabs.isTabVisible(self.page.qishui_execution_tab))
         self.assertTrue(self.page.qishui_share_card.isHidden())
 
-    def test_share_refresh_only_reads_state_and_never_sends_to_default_recipient(self):
+    def test_share_refresh_only_reads_state_and_has_no_recipient_field(self):
         value = share_state()
         value["tasks"] = [task(historical=True)]
         value["qishui"]["historical"] = True
         self.load(value)
         self.assertFalse(hasattr(self.page, "qishui_share_prepare"))
-        self.assertEqual(self.page.qishui_share_recipient.text(), "nono")
+        self.assertFalse(hasattr(self.page, "qishui_share_recipient"))
         self.assertEqual(self.page.qishui_share_track.currentData(), "")
         with patch("app.desktop.fans_page.QMessageBox.question") as confirmation:
             self.page.refresh_button.click()

@@ -100,7 +100,6 @@ class QishuiRunDesktopTests(unittest.TestCase):
 
     def test_presets_are_visible_and_initialization_never_starts_tasks(self):
         self.assertEqual(self.page.qishui_comment_text.toPlainText(), COMMENT)
-        self.assertEqual(self.page.qishui_share_recipient.text(), "nono")
         self.assertEqual(self.page.qishui_run_start.text(), "开始")
         self.assertEqual(self.page.qishui_run_stop.text(), "停止")
         self.assertTrue(self.page.qishui_manual_button.isCheckable())
@@ -149,11 +148,10 @@ class QishuiRunDesktopTests(unittest.TestCase):
         calls = self.posts()
         self.assertEqual(len(calls), 1)
         body = calls[0][2]
-        self.assertEqual(set(body), {"request_id", "text", "recipient_name",
+        self.assertEqual(set(body), {"request_id", "text",
                                      "comment_track_id", "share_track_id", "listening_track_id"})
         self.assertRegex(body["request_id"], r"^[A-Za-z0-9_-]{16,80}$")
         self.assertEqual(body["text"], COMMENT)
-        self.assertEqual(body["recipient_name"], "nono")
         self.assertEqual([body[key] for key in ("comment_track_id", "share_track_id",
                                                 "listening_track_id")], ["", "", ""])
         self.assertEqual([row for row in self.api.calls if row[0] == "POST"
@@ -283,7 +281,9 @@ class QishuiRunDesktopTests(unittest.TestCase):
         self.page.start_qishui_run()
         second = self.posts()[-1][2]["request_id"]
         self.assertNotEqual(second, first)
-        self.page.qishui_share_recipient.setText("另一位明确接收人")
+        self.page.qishui_comment_track.addItem("另一首明确歌曲", "9")
+        self.page.qishui_comment_track.setCurrentIndex(
+            self.page.qishui_comment_track.findData("9"))
         self.page.start_qishui_run()
         self.assertNotEqual(self.posts()[-1][2]["request_id"], second)
         self.load(run_state(tracks=[{"id": "7", "name": "离线歌曲"},
@@ -326,13 +326,6 @@ class QishuiRunDesktopTests(unittest.TestCase):
             self.page.start_qishui_run()
             self.assertEqual(self.posts(), [])
         self.page.qishui_comment_text.setPlainText(COMMENT)
-        self.page.qishui_share_recipient.setText("")
-        self.page.start_qishui_run()
-        self.assertEqual(self.posts(), [])
-        self.page.qishui_share_recipient.setText("x" * 1025)
-        if len(self.page.qishui_share_recipient.text()) > 512:
-            self.page.start_qishui_run()
-        self.assertEqual(self.posts(), [])
         self.load(run_state(provider="douyin"), load_config=True)
         self.page.start_qishui_run()
         self.assertEqual(self.posts(), [])

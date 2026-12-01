@@ -23,7 +23,7 @@ class QishuiRunTests(unittest.TestCase):
             "_session_scope": "a" * 64, "qishui_session_file": "offline-session.json",
             "qishui_artist_id": "123", "qishui_anchor_uid": "456", "qishui_room_id": "0"}
         self.payload = {"request_id": "offline-run-request-0001", "text": run.DEFAULT_COMMENT,
-            "recipient_name": "nono", "comment_track_id": "", "share_track_id": "", "listening_track_id": ""}
+            "comment_track_id": "", "share_track_id": "", "listening_track_id": ""}
         self.counts = {11004: 0, 11005: 0, 11003: 0}
         self.tracks = [{"id": str(i), "name": run.PREFERRED_TRACK if i == 3 else "offline-song-" + str(i),
                         "artist_ids": ["123"]} for i in range(1, 7)]
@@ -36,10 +36,8 @@ class QishuiRunTests(unittest.TestCase):
             "connected": True, "api_available": True, "tasks_available": True})
         self.tasks = self.patched(run.qishui_share_jobs, "_tasks", side_effect=lambda *_: self.listed())
         self.catalogue = self.patched(run.qishui_share_jobs, "_content", side_effect=lambda *_: deepcopy(self.content))
-        self.prepare = self.patched(run.qishui_share_jobs, "prepare_share", side_effect=self.prepared)
-        self.selection = self.patched(run.qishui_share_jobs, "_selection", return_value={"conversation_id": "999"})
         self.comment = self.patched(run.qishui_jobs, "execute_comment", side_effect=self.comment_job)
-        self.share = self.patched(run.qishui_share_jobs, "execute_share", side_effect=self.share_job)
+        self.share = self.patched(run.qishui_share_action_jobs, "execute_share_action", side_effect=self.share_job)
         self.listen = self.patched(run.qishui_listening_jobs, "execute_listening", side_effect=self.listening_job)
         self.patched(__import__("httpx"), "Client", side_effect=AssertionError("unexpected network"))
         self.comments = []
@@ -61,14 +59,16 @@ class QishuiRunTests(unittest.TestCase):
 
     def prepared(self, *_args, **_kwargs):
         return {"share_prepare": {"available": True, "selection_id": "b" * 32,
-            "tracks": self.tracks, "recipients": [{"key": "c" * 32, "label": "nono"}]},
+            "tracks": self.tracks, "recipients": []},
             "listed": self.listed()}
 
     def child(self, kind, identifier, *, delta=1, accepted=True, ambiguous=False):
         task = {"comment": 11004, "share": 11005, "listening": 11003}[kind]
         before = self.counts[task]
         self.counts[task] += delta
-        return {kind + "_job": {"request_id": identifier, "status": kind + "_counter_increased",
+        job_key = {"comment": "comment_job", "share": "share_action_job",
+                   "listening": "listening_job"}[kind]
+        return {job_key: {"request_id": identifier, "status": kind + "_counter_increased",
                 "accepted": accepted, "ambiguous": ambiguous, "counter_comparable": True,
                 "audio_muted": kind == "listening", "measured_seconds": max(5, delta),
                 "task_counter_increased": delta > 0, "observed_date": NOW.date().isoformat(),
@@ -111,7 +111,6 @@ class QishuiRunTests(unittest.TestCase):
         result = self.execute()
         disk = "".join(path.read_text(encoding="utf-8") for path in self.root.rglob("*.json"))
         self.assertNotIn(run.DEFAULT_COMMENT, disk)
-        self.assertNotIn("nono", disk)
         self.assertFalse(result["result"]["verified"])
 
     def test_remaining_tasks_use_real_jobs_and_default_artist_track_then_rotate(self):
@@ -136,11 +135,11 @@ class QishuiRunTests(unittest.TestCase):
         self.listen.assert_not_called()
         self.assertEqual(out["run_job"]["status"], "run_complete")
 
-    def test_all_completed_tasks_do_not_require_new_catalogue_or_prepare_recipients(self):
+    def test_all_completed_tasks_do_not_require_new_catalogue_or_share_actions(self):
         self.counts.update({11004: 4, 11005: 2, 11003: 1224})
         out = self.execute()
         self.assertEqual(out["run_job"]["status"], "run_complete")
-        self.catalogue.assert_not_called(); self.prepare.assert_not_called()
+        self.catalogue.assert_not_called()
         self.comment.assert_not_called(); self.share.assert_not_called(); self.listen.assert_not_called()
 
     def test_parallel_run_is_blocked_even_for_a_different_session_scope(self):
@@ -264,21 +263,20 @@ class QishuiRunTests(unittest.TestCase):
         self.assertEqual(len(self.comments), 2)
         self.assertEqual(out["run_job"]["status"], "run_blocked")
 
-    def test_recipient_is_exact_unique_and_has_no_personal_or_first_row_fallback(self):
+    def test_share_action_needs_no_recipient_and_never_sends_a_message(self):
         self.complete_other_tasks(11005)
-        for index, names in enumerate((["other"], ["Nono"], ["nono", "nono"], [])):
-            prepared = self.prepared()
-            prepared["share_prepare"]["recipients"] = [{"key": "c" * 32, "label": x} for x in names]
-            self.prepare.side_effect = None; self.prepare.return_value = prepared
-            out = self.execute(payload={**self.payload, "request_id": "offline-bad-recipient-" + str(index)})
-            self.assertEqual(out["run_job"]["status"], "run_blocked")
-        self.share.assert_not_called()
+        out = self.execute()
+        self.assertEqual(out["run_job"]["status"], "run_complete")
+        self.assertEqual(len(self.shares), 2)
+        self.assertEqual(set(self.shares[0]), {"request_id", "track_id"})
+        self.assertFalse(hasattr(run, "DEFAULT_RECIPIENT"))
 
-    def test_legacy_share_reservation_is_excluded_across_scopes(self):
+    def test_existing_share_action_record_excludes_that_song_across_scopes(self):
         self.complete_other_tasks(11005)
-        digest = qishui_jobs._digest(["3", "999"])
-        qishui_jobs._write(self.root / ("f" * 64) / "share" / ("reserved-" + digest + ".json"),
-                           {"request_id": "old-share-request"})
+        record = {"format": "qishui_share_action_job_v1", "operation": "count_shared",
+                  "track_id": "3", "status": "share_action_counter_increased"}
+        qishui_jobs._write(self.root / ("f" * 64) / "share-action-v1"
+                           / "share-action-job-old.json", record)
         self.execute()
         self.assertNotIn("3", {r["track_id"] for r in self.shares})
 

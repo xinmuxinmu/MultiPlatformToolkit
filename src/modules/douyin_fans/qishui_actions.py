@@ -138,7 +138,7 @@ def submit_comment(*, track_id, text, service, transport=None):
     private receipt_id publicly. Acceptance is neither moderation nor task
     progress verification. No credential or captured comment is imported here.
     """
-    out = {"accepted": False, "receipt_id": "", "ambiguous": False,
+    out = {"accepted": False, "receipt_id": "", "ambiguous": False, "visible": None,
            "attempts": [], "message": "评论内容、作品或汽水会话不能确认，未提交。"}
     service = _service(service)
     if not service:
@@ -163,9 +163,16 @@ def submit_comment(*, track_id, text, service, transport=None):
         receipt = _receipt(payload.get("created_comment"))
         detail = payload.get("view_detail")
         count = detail.get("count") if isinstance(detail, dict) else None
-        if (receipt and _public_id(receipt, secrets)
-                and (type(count) is int and count == 1 or type(count) is str and count == "1")):
+        # The server-issued comment receipt is the acceptance signal. A listed
+        # count of 0 only means the new comment is not displayed yet (review or
+        # cache delay), so visibility is recorded separately instead of turning
+        # an accepted comment into an ambiguous one.
+        visible = (count if type(count) is int else
+                   int(count) if isinstance(count, str)
+                   and re.fullmatch(r"0|[1-9][0-9]{0,8}", count) else None)
+        if receipt and _public_id(receipt, secrets):
             out.update(accepted=True, receipt_id=receipt,
+                       visible=visible >= 1 if visible is not None else False,
                        message="评论接口已返回有效提交回执；审核、可见性及任务计数仍待官方复查。")
             attempt["message"] = out["message"]
             return out
