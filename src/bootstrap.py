@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 _FALLBACK_OUTPUT = {}
 IMPORTS = ("fastapi", "uvicorn", "PySide6.QtWidgets", "playwright.sync_api", "Crypto", "apscheduler",
            "cryptography", "httpx", "PIL", "pillow_heif", "truststore", "certifi", "selenium", "schedule", "requests")
+_IMPORT_ENVIRONMENT = ("PYTHONPATH", "PYTHONHOME", "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONSAFEPATH")
 
 
 def truthy(value):
@@ -66,12 +67,91 @@ def environment_python(root=ROOT):
     return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def dependencies_ready(python):
-    probe = "import importlib; [importlib.import_module(name) for name in " + repr(IMPORTS) + "]"
+def _dependency_cache_path(python):
+    return python.parent.parent / ".toolkit-cache" / "dependencies.json"
+
+
+def _dependency_context(python, digest):
+    return {"version": 1, "python": str(python.resolve()), "requirements": digest,
+            "bootstrap": _path_stamp(__file__),
+            "imports": list(IMPORTS), "cwd": str(Path.cwd().resolve()),
+            "environment": {name: os.environ.get(name) for name in _IMPORT_ENVIRONMENT}}
+
+
+def _path_stamp(path):
+    try:
+        metadata = Path(path).stat()
+        return [metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns]
+    except FileNotFoundError:
+        return None
+
+
+def _cached_dependencies_ready(python, digest):
+    """Reuse a successful import probe only while its files and search paths match."""
+    try:
+        cache = json.loads(_dependency_cache_path(python).read_text(encoding="utf-8"))
+        if cache["context"] != _dependency_context(python, digest):
+            return False
+        paths = cache["paths"]
+        if not isinstance(paths, dict) or not paths or str(python.resolve()) not in paths:
+            return False
+        return all(_path_stamp(path) == stamp for path, stamp in paths.items())
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def dependencies_ready(python, *, requirements_digest=None):
+    # Collect the files of transitive imports too, so deleting or replacing a
+    # dependency invalidates the cache even if requirements.txt is unchanged.
+    if requirements_digest is not None:
+        try:
+            # Create this before measuring import search directories: writing a
+            # cache directly into the venv root would invalidate its own stamp.
+            _dependency_cache_path(python).parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    probe = """import importlib, json, os, sys
+from pathlib import Path
+[importlib.import_module(name) for name in IMPORT_NAMES]
+paths = {str(Path(path or os.getcwd()).resolve()) for path in sys.path}
+paths.update(str(Path(module.__file__).resolve()) for module in tuple(sys.modules.values())
+             if getattr(module, '__file__', None))
+paths.update(str(Path(path).resolve()) for path in
+             (sys.executable, getattr(sys, '_base_executable', sys.executable),
+              str(Path(sys.prefix) / 'pyvenv.cfg')))
+paths.update(str(Path(path).parent) for path in tuple(paths) if Path(path).is_file())
+def stamp(path):
+    try:
+        metadata = Path(path).stat()
+        return [metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns]
+    except FileNotFoundError:
+        return None
+print(json.dumps({path: stamp(path) for path in sorted(paths)}))
+""".replace("IMPORT_NAMES", repr(IMPORTS))
     result = subprocess.run([str(python), "-X", "utf8", "-c", probe], capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=40,
                             **_child_process_options(capture_output=True))
-    return result.returncode == 0
+    if result.returncode != 0:
+        try:
+            _dependency_cache_path(python).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    if requirements_digest is not None:
+        try:
+            paths = json.loads(getattr(result, "stdout", "").strip().splitlines()[-1])
+            cache = {"context": _dependency_context(python, requirements_digest), "paths": paths}
+            target = _dependency_cache_path(python)
+            temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".tmp")
+            try:
+                temporary.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except (OSError, ValueError, IndexError, TypeError, AttributeError):
+            # A read-only environment can still launch after a successful probe.
+            pass
+    return True
 
 
 def interpreter_usable(python):
@@ -83,7 +163,7 @@ def interpreter_usable(python):
         return False
 
 
-def prepare_environment(root=ROOT):
+def prepare_environment(root=ROOT, *, force_check=False):
     environment, python = root / ".venv", environment_python(root)
     if not python.is_file() or not interpreter_usable(python):
         print("正在创建 / 修复 Python 虚拟环境…", flush=True)
@@ -99,13 +179,16 @@ def prepare_environment(root=ROOT):
         installed = marker.read_text(encoding="ascii").strip()
     except OSError:
         installed = ""
-    if installed != digest or not dependencies_ready(python):
+    ready = installed == digest and (
+        (not force_check and _cached_dependencies_ready(python, digest))
+        or dependencies_ready(python, requirements_digest=digest))
+    if not ready:
         print("首次使用、依赖清单更新或环境缺少依赖，正在安装 Python 组件…", flush=True)
         result = subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)], cwd=root,
                                 **_child_process_options())
         if result.returncode:
             raise RuntimeError(f"依赖安装失败（退出码 {result.returncode}）。请检查上方网络/安装错误后重试；本次不会启动不完整的程序。")
-        if not dependencies_ready(python):
+        if not dependencies_ready(python, requirements_digest=digest):
             raise RuntimeError("依赖安装命令已结束，但组件仍无法导入。请在 .venv 中运行 src/main.py --check 查看详细错误。")
         temporary = marker.with_suffix(".tmp")
         temporary.write_text(digest, encoding="ascii")
@@ -179,7 +262,8 @@ def main(argv=None):
             print("需要 Python 3.10 或更新版本。", flush=True)
             return 1
         try:
-            return launch(prepare_environment(), list(sys.argv[1:] if argv is None else argv))
+            arguments = list(sys.argv[1:] if argv is None else argv)
+            return launch(prepare_environment(force_check="--check" in arguments), arguments)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"启动未完成：{exc}", flush=True)
             return 1

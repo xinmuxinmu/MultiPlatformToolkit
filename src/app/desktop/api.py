@@ -24,7 +24,10 @@ class Request(QRunnable):
     def run(self):
         base_url, method, path, body, params, headers = self.args
         try:
-            with httpx.Client(base_url=base_url, timeout=120, trust_env=False) as client:
+            scheme = httpx.URL(path).scheme or httpx.URL(base_url).scheme
+            # Plain HTTP has no TLS handshake, so loading the CA store is wasted work.
+            with httpx.Client(base_url=base_url, timeout=120, trust_env=False,
+                              verify=scheme != "http") as client:
                 response = client.request(method, path, json=body, params=params, headers=headers)
             try:
                 data = response.json()

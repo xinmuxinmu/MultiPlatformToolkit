@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+from importlib import import_module
 import sys
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
@@ -12,13 +13,18 @@ from PySide6.QtWidgets import (
 from app.paths import DATA_ROOT, SRC_ROOT
 from app.ui_settings import load_settings, save_settings
 from .api import Api
-from .task_page import TaskPage
 from . import theme
 from .icons import line_icon
 from .window_chrome import TitleBar, WindowControlBar, apply_round_corners, install_resize_handles
 from .gui_lifecycle import install_gui_gc
 
 WINDOW_TITLE = "多平台工具箱"
+
+
+def _page_factory(module, name, *args):
+    def create():
+        return getattr(import_module("." + module, __package__), name)(*args)
+    return create
 
 
 class Sidebar(QWidget):
@@ -239,10 +245,6 @@ class SettingsPage(QWidget):
 class DesktopWindow(QMainWindow):
     def __init__(self, base_url, *, on_close=None):
         super().__init__()
-        from .chat_pages import ExportPage, DouyinPage
-        from .service_pages import SparkPage, StarskyPage, OperationsPage
-        from .fans_page import FansPage
-        from .ai_gateway_page import AIGatewayPage
         application = QApplication.instance()
         install_gui_gc(application)
         theme.apply_theme(load_settings()["theme"], application)
@@ -257,23 +259,23 @@ class DesktopWindow(QMainWindow):
         self.resize(1240, 820)
         self.setMinimumSize(880, 560)
         self.specs = [
-            ("QQ 音乐", "每日任务", "play", lambda: TaskPage(self.api, "/qq", "QQ 音乐")),
-            ("一键签到", "每日任务", "table", lambda: TaskPage(self.api, "/signin", "一键签到")),
-            ("网易云乐迷团", "每日任务", "play", lambda: TaskPage(self.api, "/netease-fans", "网易云乐迷团")),
-            ("酷狗音乐", "每日任务", "play", lambda: TaskPage(self.api, "/kugou", "酷狗音乐")),
-            ("B站大会员", "每日任务", "table", lambda: TaskPage(self.api, "/bili-vip", "B站大会员")),
-            ("小黑盒", "每日任务", "table", lambda: TaskPage(self.api, "/heybox", "小黑盒")),
-            ("AI 工具签到", "每日任务", "table", lambda: TaskPage(self.api, "/ai-checkin", "AI 工具签到")),
-            ("抖音聊天", "聊天记录", "download", lambda: DouyinPage(self.api)),
-            ("抖音粉丝团", "每日任务", "play", lambda: FansPage(self.api)),
-            ("微博聊天", "聊天记录", "download", lambda: ExportPage(self.api, "/weibo-chat", "微博聊天记录")),
-            ("B站聊天", "聊天记录", "download", lambda: ExportPage(self.api, "/bili-chat", "B站聊天记录")),
-            ("淘宝聊天", "聊天记录", "download", lambda: ExportPage(self.api, "/taobao", "淘宝旺旺聊天记录")),
-            ("火花续期", "自动维护", "refresh", lambda: SparkPage(self.api)),
-            ("StarSky", "自动维护", "refresh", lambda: StarskyPage(self.api)),
-            ("高级操作", "自动维护", "sliders", lambda: OperationsPage(self.api)),
+            ("QQ 音乐", "每日任务", "play", _page_factory("task_page", "TaskPage", self.api, "/qq", "QQ 音乐")),
+            ("一键签到", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/signin", "一键签到")),
+            ("网易云乐迷团", "每日任务", "play", _page_factory("task_page", "TaskPage", self.api, "/netease-fans", "网易云乐迷团")),
+            ("酷狗音乐", "每日任务", "play", _page_factory("task_page", "TaskPage", self.api, "/kugou", "酷狗音乐")),
+            ("B站大会员", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/bili-vip", "B站大会员")),
+            ("小黑盒", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/heybox", "小黑盒")),
+            ("AI 工具签到", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/ai-checkin", "AI 工具签到")),
+            ("抖音聊天", "聊天记录", "download", _page_factory("chat_pages", "DouyinPage", self.api)),
+            ("抖音粉丝团", "每日任务", "play", _page_factory("fans_page", "FansPage", self.api)),
+            ("微博聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/weibo-chat", "微博聊天记录")),
+            ("B站聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/bili-chat", "B站聊天记录")),
+            ("淘宝聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/taobao", "淘宝旺旺聊天记录")),
+            ("火花续期", "自动维护", "refresh", _page_factory("service_pages", "SparkPage", self.api)),
+            ("StarSky", "自动维护", "refresh", _page_factory("service_pages", "StarskyPage", self.api)),
+            ("高级操作", "自动维护", "sliders", _page_factory("service_pages", "OperationsPage", self.api)),
             ("全局设置", "设置", "sliders", lambda: SettingsPage(self.api, self)),
-            ("AI 账号与反代", "自动维护", "refresh", lambda: AIGatewayPage(self.api)),
+            ("AI 账号与反代", "自动维护", "refresh", _page_factory("ai_gateway_page", "AIGatewayPage", self.api)),
         ]
         root = QWidget()
         root.setProperty("windowSurface", True)
@@ -291,14 +293,10 @@ class DesktopWindow(QMainWindow):
         content.addWidget(self.pages, 1)
         row.addLayout(content, 1)
         self.setCentralWidget(root)
-        for name, group, icon, factory in self.specs:
-            page = factory()
-            page.setProperty("pageSurface", True)
-            if page.layout():
-                page.layout().setContentsMargins(16, 16, 16, 16)
-                page.layout().setSpacing(12)
-            for label in page.findChildren(QLabel, "pageTitle"): label.hide()
-            self.pages.addWidget(page)
+        self._loaded_pages = {}
+        # Keep sidebar indices stable while creating only the page being opened.
+        for _ in self.specs:
+            self.pages.addWidget(QWidget())
         self.toast_label = QLabel(self)
         self.toast_label.setObjectName("desktopToast")
         self.toast_label.setWordWrap(True)
@@ -319,6 +317,18 @@ class DesktopWindow(QMainWindow):
 
     def select_page(self, index):
         if not hasattr(self, "pages") or not 0 <= index < self.pages.count(): return
+        if index not in self._loaded_pages:
+            page = self.specs[index][3]()
+            page.setProperty("pageSurface", True)
+            if page.layout():
+                page.layout().setContentsMargins(16, 16, 16, 16)
+                page.layout().setSpacing(12)
+            for label in page.findChildren(QLabel, "pageTitle"): label.hide()
+            placeholder = self.pages.widget(index)
+            self.pages.removeWidget(placeholder)
+            self.pages.insertWidget(index, page)
+            placeholder.deleteLater()
+            self._loaded_pages[index] = page
         self.pages.setCurrentIndex(index)
         self.side.select(index)
         name, group, icon, factory = self.specs[index]
@@ -335,8 +345,9 @@ class DesktopWindow(QMainWindow):
         self.side.refresh_icons()
         page_name, group, icon, factory = self.specs[self.pages.currentIndex()]
         self.top.refresh(group, page_name)
-        settings_page = self.pages.widget(15)
-        settings_page.theme.setCurrentIndex(1 if name == "dark" else 0)
+        settings_page = self._loaded_pages.get(15)
+        if settings_page is not None:
+            settings_page.theme.setCurrentIndex(1 if name == "dark" else 0)
 
     def toggle_theme(self):
         name = "light" if theme.is_dark() else "dark"

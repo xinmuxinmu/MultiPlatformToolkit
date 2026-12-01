@@ -105,25 +105,46 @@ def acquire_desktop(host, port):
 
 
 def read_runtime(url):
-    import httpx
-    with httpx.Client(timeout=3, trust_env=False) as client:
-        health = client.get(url + "/api/desktop/health")
-        runtime = client.get(url + "/api/desktop/runtime")
-        health.raise_for_status()
-        runtime.raise_for_status()
-        health, runtime = health.json(), runtime.json()
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+
+    address = urlsplit(url)
+    if address.scheme != "http" or not address.hostname:
+        raise ValueError("本机服务需要有效的 HTTP 地址")
+    # This is a plain HTTP readiness probe: constructing an HTTPS-capable
+    # client would load the system certificate store on every polling attempt.
+    connection = HTTPConnection(address.hostname, address.port, timeout=3)
+    try:
+        documents = []
+        for path in ("/api/desktop/health", "/api/desktop/runtime"):
+            connection.request("GET", address.path.rstrip("/") + path)
+            response = connection.getresponse()
+            body = response.read()
+            if not 200 <= response.status < 300:
+                raise ValueError(f"本机服务状态检查失败（HTTP {response.status}）")
+            documents.append(json.loads(body))
+        health, runtime = documents
+    finally:
+        connection.close()
+    if not isinstance(health, dict) or not isinstance(runtime, dict):
+        raise ValueError("端口未返回有效的工具箱状态")
     if health.get("app") != "MultiPlatformToolkit" or health.get("architecture") != "python-native":
         raise ValueError("端口由其他程序使用")
-    if Path(runtime.get("root") or "").resolve() != ROOT.resolve():
+    if not runtime.get("root") or Path(runtime["root"]).resolve() != ROOT.resolve():
         raise ValueError("端口由另一个项目副本使用")
     return runtime
 
 
-def wait_ready(url, token, thread, timeout=40):
+def wait_ready(url, token, thread, timeout=40, *, server=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not thread.is_alive():
             return False
+        # A server in this process exposes its listener state. Avoid opening
+        # sockets before it is listening (connection refusal is slow on Windows).
+        if server is not None and not server.started:
+            time.sleep(.02)
+            continue
         try:
             if read_runtime(url).get("token") == token:
                 return True
@@ -208,7 +229,7 @@ def main(argv=None):
                 return 0
             server_thread = threading.Thread(target=server.run, name="python-service", daemon=True)
             server_thread.start()
-            if not wait_ready(url, token, server_thread):
+            if not wait_ready(url, token, server_thread, server=server):
                 raise RuntimeError("Python 服务未能启动，请查看 data/logs/app.log，或使用 启动.bat --verbose 诊断。")
         from PySide6.QtCore import QTimer
         QTimer.singleShot(0, lambda: report_startup("ready", "原生桌面已就绪"))
