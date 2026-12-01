@@ -74,16 +74,61 @@ MedalHallRedPackSrv.GrabRedPack {MedalID, RedPackID, RetryCnt}
 - 实测当日 `LeftGrabCnt=0`（次数由服务端按活跃度发放），列表里仍有大量 `Status=2`
   的红包，所以「有红包但抢不了」是次数限制，不是接口失效。
 
-## 5. 仍未攻下的部分
+## 5. 逐类任务的真实边界（2026-12-01 二次实测）
+
+逐个 TaskType 直接调 `MedalTaskSrv.CgiReportCondition` 得到的分档（复现命令见文件末尾）：
+
+| TaskType | 上报 code | 结论 |
+| --- | --- | --- |
+| `share_song` / `share_medal` | 0，进度 +1 | 可直接报到 3/3 |
+| `watch_ads`（看视频得乐迷值，8 次） | **0，进度 +1** | **可直接报到 8/8**，服务端不校验广告 |
+| `page_browsed`（无链接，如小红书关注） | **0，进度 +1** | 可直接完成 |
+| `watch_ads_new`（大额乐迷值） | 20555 | 需广告平台回执 |
+| `watch_ads_spbox_singer`（福利任务） | 20555 | 需广告平台回执 |
+| `watch_ads_blind_box_singer`（欧气盲盒） | 20555 | 需广告平台回执 |
+| `listen_song`（完整收听） | 10014 | 见第 6 节 |
+| `mp_reward_light`（看视频推广） | 10014 | 需推广光照流水 |
+| `ai_sing_singer`（AI 应援） | 10014 | 需 AI 制作记录 |
+
+关键：**不能按前缀一刀切**。`watch_ads` 前缀包含四种任务，只有最老的 `watch_ads`
+服务端不校验，其余三种都必须真实广告。`page_browsed` 也一样：有网页链接的要求
+`NeedReportCondition=1` 才放行，无链接的（小程序/外部 App 协议）反而可以直接上报。
+
+## 6. 听歌任务：imusic_tj 能记账，但勋章不认（2026-12-01 实测）
+
+用网页凭据构造 App comm（`GetSession` 换 uid/sid + QIMEI + 设备信息）后向
+`stat6.y.qq.com/android/fcgi-bin/imusic_tj` 上报听歌流水，结果：
+
+| 观测 | 结果 |
+| --- | --- |
+| `imusic_tj` 响应 | `{"code":0}`，gzip XML 被接收 |
+| `ListenReportSvr.GetBar type=1` 的 `listenTimeSec` | 0 → 60 → 389 → 845（**每次上报都累加**） |
+| `ListenReportSvr.GetBar type=3` 的 `listenCnt` | 0 → 3（**完整收听了 3 首**） |
+| 勋章 `listen_song` 任务 | 一直 0/6，`CgiReportCondition` 仍 10014 |
+
+再补 `adtag="yuemixunzhang"`（勋章任务页的归因 tag）上报，勋章任务依旧不动。
+因此勋章听歌走的是 App 播放业务侧的独立记账，与统计网关 `imusic_tj` 是两套数据，
+纯 HTTP 只能写入「听歌时长/完整收听次数」，无法写勋章任务。
+
+顺带确认：网页播放页的 `fcg_h5_listen`、`PlayLyricInfo.GetPlayLyricInfo`、
+`CgiReportCondition` 带 SongID/SongMid/PlayTime 等字段，都不会让勋章任务 +1。
+
+## 7. 盖楼任务的记账修正
+
+官方 `settleGame` 传的是 `TowerStatus: collapsed ? 1 : 0`，本模块此前固定传 0。
+心数归零即塔倒，现在按实际状态传 1。结算校验（`SettleStatus=1`、floor/score 回读一致）
+照旧，任务是否记账待下一次免费次数验证。
+
+## 8. 仍未攻下的部分
 
 | 任务 | 结论 |
 | --- | --- |
-| 看视频得乐迷值（watch_ads / watch_ads_new / watch_ads_spbox / watch_ads_blind_box） | `CgiReportCondition` 返回 `20555`，需广告平台回执 |
+| `watch_ads_new` / `watch_ads_spbox_singer` / `watch_ads_blind_box_singer` | `20555`，需广告平台回执 |
 | 免费领礼物 `watch_ad_pick_one_reward`（0/4，每日 0/13/21 点补库存） | 4 个子任务全是激励视频/下载浏览，同上 |
 | 限时惊喜任务 `extra_download_active_user/new_user` | 需下载并激活对应 App，无网页凭证 |
 | 欧气盲盒阶梯（`GetLadderTaskInfo From=3`） | 条件类型就是 `watch_ads_blind_box_singer`，同上 |
-| 完整收听歌曲 `listen_song` | `10014`；网页 `fcg_h5_listen` 不计勋章，App 端流水是 `imusic_tj` |
-| 盖楼任务记账 | 结算成功但任务仍 0/1，`CgiReportCondition` 返回 `10014` |
+| 完整收听歌曲 `listen_song` | 见第 6 节，统计网关不驱动勋章 |
+| `mp_reward_light` / `ai_sing_singer` | 10014，需对应的推广光照 / AI 制作记录 |
 
 广告链在 [http_ad_native_20261130.md](http_ad_native_20261130.md)、
 [http_ad_position_mapping_20261130.md](http_ad_position_mapping_20261130.md) 里已经静态追到

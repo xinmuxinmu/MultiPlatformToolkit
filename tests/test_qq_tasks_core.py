@@ -191,7 +191,8 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertTrue(out["verify_error"])
 
     def test_manual_and_paid_tasks_cannot_be_promoted_by_report_flag(self):
-        kinds = ["watch_ads", "listen_song", "calendar_reminder",
+        kinds = ["watch_ads_new", "watch_ads_spbox_singer", "watch_ads_blind_box_singer",
+                 "listen_song", "calendar_reminder",
                  "farm_game_plant_fan_flower", "mini_game_singer", "ai_sing_singer",
                  "buy_product_singer"]
         before = [task(kind) for kind in kinds]
@@ -208,6 +209,28 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(result["skipped"], len(before))
         self.assertEqual(len(result["paid"]), 1)
         self.assertEqual(len(result["manual"]), len(before) - 1)
+
+    def test_watch_ads_reports_without_web_entry_or_ad_receipt(self):
+        before = task("watch_ads", BtnJumpURL="", TotalTimes=3)
+        self.assertEqual(core._task_capability(before)[0], "auto")
+        steps = [[deepcopy(before)]]
+        for n in (1, 2):
+            steps.append([{**deepcopy(before), "AchievedTimes": n}])
+        steps.append([{**deepcopy(before), "AchievedTimes": 3, "Status": 2}])
+        client = client_for([before])
+        client.task_list.side_effect = steps
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual(client.report_share.call_count, 3)
+        client.visit_task.assert_not_called()
+        self.assertEqual(out["auto"], 1)
+
+    def test_linkless_page_browsed_reports_but_paid_titles_stay_blocked(self):
+        free = task("page_browsed", BtnJumpURL="", NeedReportCondition=0)
+        self.assertEqual(core._task_capability(free)[0], "auto")
+        paid = task("page_browsed", BtnJumpURL="", Title="开通超级会员天卡！领取心动鱼你")
+        self.assertEqual(core._task_capability(paid)[0], "paid")
+        linked = task("page_browsed", BtnJumpURL="https://y.qq.com/", NeedReportCondition=0)
+        self.assertEqual(core._task_capability(linked)[0], "manual")
 
     def test_unknown_action_cannot_be_promoted_by_report_flag(self):
         for kind in ("future_action", "do_something_new", ""):

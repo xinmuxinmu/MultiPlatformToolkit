@@ -302,9 +302,11 @@ class _TowerGame:
         for _ in range(20):
             self.drop()
             if self.phase == "settling" and self.hearts == 0:
+                # 官方 settleGame 用 TowerStatus = collapsed ? 1 : 0；
+                # 心数归零即塔倒，必须如实上报，否则服务端可能不算这次参与。
                 return {"floor": self.floor, "score": self.score,
                         "elapsed_ms": int((self.clock() - self.started) * 1000),
-                        "drops": len(self.trace)}
+                        "drops": len(self.trace), "collapsed": True}
         raise TowerGameError("盖楼未自然结束，不提交或截断游戏结果")
 
 
@@ -331,7 +333,8 @@ def play_free_tower_game(client, object_id: str) -> dict:
         readback["result"] = {key: result[key] for key in ("floor", "score", "elapsed_ms", "drops")
                               if type(result.get(key)) is int}
         settled = http.request("SettleGame", {"OrderID": order, "SettleInfo": {
-            "Score": str(result["score"]), "Floor": str(result["floor"]), "TowerStatus": 0}})
+            "Score": str(result["score"]), "Floor": str(result["floor"]),
+            "TowerStatus": 1 if result.get("collapsed") else 0}})
         data = settled.get("SettleData")
         if (not isinstance(data, dict) or _integer(settled.get("SettleStatus")) != 1
                 or _integer(data.get("Score")) != result["score"]

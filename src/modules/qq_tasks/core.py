@@ -63,11 +63,15 @@ REPORT_TASK_TYPES = ("page_browsed", "homepage_browsed", "comm_jump",
 # 分享类任务没有网页入口，官方客户端的分享面板点击后就是发一次
 # CgiReportCondition（实测 code=0 且任务进度 +1），可逐次上报后回读核对。
 SHARE_TASK_TYPES = ("share_song", "share_medal")
-# 单次执行里每个分享任务最多上报几次，以及两次上报之间的最短间隔。
-SHARE_MAX_REPORTS = 5
+# 实测只有这几类任务的服务端不校验前置动作：watch_ads（看视频得乐迷值）
+# 直接上报 code=0 且进度 +1，而 watch_ads_new / watch_ads_spbox_singer /
+# watch_ads_blind_box_singer 仍返回 20555，必须真实广告回执。
+REPORT_ONLY_TASK_TYPES = (*SHARE_TASK_TYPES, "watch_ads")
+# 单次执行里每个「直接上报」类任务最多上报几次，以及两次上报之间的间隔。
+REPORT_MAX_ROUNDS = 20
 SHARE_REPORT_INTERVAL = 1.6
 
-AUTO_MEDAL_TASK_TYPES = (*REPORT_TASK_TYPES, *SHARE_TASK_TYPES, "medal_praised_singer")
+AUTO_MEDAL_TASK_TYPES = (*REPORT_TASK_TYPES, *REPORT_ONLY_TASK_TYPES, "medal_praised_singer")
 PAID_TYPE_RE = re.compile(
     r"(?:^buy_|^open_.*vip|supvip|supersubscr|super_subscr|paid|payment|"
     r"^mp_light_activity$|_light_activity_|^song_reward$|^gather_stars_|"
@@ -722,6 +726,10 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
         return "manual", "需开启“允许使用已有普通抽卡次数”，每任务最多1次，不自动购买"
     if typ in SHARE_TASK_TYPES:
         return "auto", "按客户端分享回调逐次上报，每报一次回读进度确认后再报下一次"
+    if typ in REPORT_ONLY_TASK_TYPES:
+        return "auto", "服务端只按客户端声明计数，逐次上报并回读进度（不触发任何真实广告）"
+    if typ == "page_browsed" and not _task_url(task):
+        return "auto", "该浏览任务没有网页入口，按客户端声明上报并回读进度"
     if "watch_ad" in typ or typ.startswith(("mp_reward_light", "second_click_ads")):
         return "manual", "需真实播放激励视频并由广告平台回执，HTTP 无可用完成凭证"
     if "listen" in typ or typ.startswith("song_listening"):
@@ -857,15 +865,19 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     raise QQError(f"本次点赞 {got}/{need}，可能没有可点赞对象")
             elif typ == "set_medal_role_ai_player_singer":
                 client.set_free_companion(task)
-            elif typ in SHARE_TASK_TYPES:
-                # 分享按次累加：每次上报后必须回读确认进度增长，才继续下一次。
-                rounds = min(need, SHARE_MAX_REPORTS)
+            elif typ in SHARE_TASK_TYPES or typ in REPORT_ONLY_TASK_TYPES or (
+                    typ == "page_browsed" and not _task_url(task)):
+                # 这类任务没有网页入口（分享 / watch_ads / 无链接的浏览），
+                # 官方客户端就是直接发一次 CgiReportCondition：按次上报，
+                # 每次都必须回读确认进度增长，才继续下一次。
+                rounds = min(need, REPORT_MAX_ROUNDS)
                 sent = 0
+                label = "分享" if typ in SHARE_TASK_TYPES else "上报"
                 for n in range(rounds):
                     ok, code = client.report_share(medal_id, task)
                     if not ok:
                         if not sent:
-                            raise QQError(f"分享上报被拒绝（code={code}）")
+                            raise QQError(f"{label}上报被拒绝（code={code}）")
                         break
                     sent += 1
                     if n + 1 >= rounds:
@@ -878,9 +890,9 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     if current is None or _task_done(current):
                         break
                     if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
-                        raise QQError("分享上报未计入任务进度，已停止继续上报")
+                        raise QQError(f"{label}上报未计入任务进度，已停止继续上报")
                     task = current
-                action = {"msg": f"已上报 {sent} 次分享，等待任务进度核对"}
+                action = {"msg": f"已上报 {sent} 次，等待任务进度核对"}
             elif typ == "medal_card_draw_card":
                 client.draw_card(_pool_id(task), allow_existing_chances=allow_card_draw)
             elif typ == "farm_game_plant_fan_flower":

@@ -199,6 +199,17 @@ class TowerFlowTests(unittest.TestCase):
         self.assertEqual(result["earned"], 3)
         self.flow_sleep.assert_not_called()
 
+    def test_collapsed_tower_reports_status_one(self):
+        result, calls, _, _ = self.run_flow([
+            state(2), {"OrderID": "order-1"}, {"Rule": {"HitPoint": 2}},
+            {"SettleStatus": 1, "SettleData": {"Floor": "2", "Score": "30", "RewardNum": 3}},
+            state(1, floor=102, score=2030)],
+            engine={"floor": 2, "score": 30, "elapsed_ms": 4000, "drops": 4,
+                    "collapsed": True})
+        self.assertEqual(calls[3][1]["SettleInfo"],
+                         {"Score": "30", "Floor": "2", "TowerStatus": 1})
+        self.assertTrue(result["verified"])
+
     def test_stale_homepage_then_synced_only_rechecks_reads(self):
         result, calls, _, _ = self.run_flow([
             state(1), {"OrderID": "order-1"}, {},
