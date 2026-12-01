@@ -28,15 +28,19 @@ def _page_factory(module, name, *args):
 
 
 class Sidebar(QWidget):
-    def __init__(self, specs, pick, toggle_theme, settings, parent=None):
+    def __init__(self, specs, pick, toggle_theme, settings, parent=None, *, defer_navigation=False):
         super().__init__(parent)
         self.setObjectName("workbenchSidebar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFixedWidth(228)
+        self.specs = specs
         self.pick_callback = pick
         self.buttons = []
+        self.groups = []
+        self._navigation_built = False
         self.current = -1
         outer = QVBoxLayout(self)
+        self.outer_layout = outer
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         brand = QWidget()
@@ -70,39 +74,10 @@ class Sidebar(QWidget):
         self.search.returnPressed.connect(self.pick_first_visible)
         search_box.addWidget(self.search)
         outer.addLayout(search_box)
-        scroll = QScrollArea()
-        scroll.setObjectName("workbenchNavScroll")
-        scroll.viewport().setObjectName("workbenchNavViewport")
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        holder = QWidget()
-        holder.setObjectName("workbenchNavItems")
-        box = QVBoxLayout(holder)
-        box.setContentsMargins(12, 0, 12, 8)
-        box.setSpacing(2)
-        self.groups = []
-        for group in ("每日任务", "聊天记录", "自动维护"):
-            label = QLabel(group)
-            label.setObjectName("workbenchGroup")
-            box.addWidget(label)
-            group_buttons = []
-            for index, (name, category, icon, factory) in enumerate(specs):
-                if category != group: continue
-                button = QPushButton(name)
-                button.setObjectName("workbenchNavButton")
-                button.setCheckable(True)
-                button.setCursor(Qt.CursorShape.PointingHandCursor)
-                button.setIconSize(QSize(18, 18))
-                button.setProperty("icon_name", icon)
-                button.setIcon(line_icon(icon, "PlaceholderText", 18))
-                button.clicked.connect(lambda checked=False, i=index: pick(i))
-                box.addWidget(button)
-                self.buttons.append((index, button))
-                group_buttons.append(button)
-            self.groups.append((label, group_buttons))
-        box.addStretch(1)
-        scroll.setWidget(holder)
-        outer.addWidget(scroll, 1)
+        self.navigation_placeholder = QLabel("正在准备功能菜单…")
+        self.navigation_placeholder.setObjectName("workbenchGroup")
+        self.navigation_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        outer.addWidget(self.navigation_placeholder, 1)
         footer = QVBoxLayout()
         footer.setContentsMargins(12, 8, 12, 12)
         footer.setSpacing(4)
@@ -116,6 +91,52 @@ class Sidebar(QWidget):
         settings_button.clicked.connect(settings)
         footer.addWidget(settings_button)
         outer.addLayout(footer)
+        self.refresh_icons()
+        if defer_navigation:
+            QTimer.singleShot(80, self.populate_navigation)
+        else:
+            self.populate_navigation()
+
+    def populate_navigation(self):
+        if self._navigation_built:
+            return
+        self._navigation_built = True
+        self.outer_layout.removeWidget(self.navigation_placeholder)
+        self.navigation_placeholder.deleteLater()
+        scroll = QScrollArea()
+        scroll.setObjectName("workbenchNavScroll")
+        scroll.viewport().setObjectName("workbenchNavViewport")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        holder.setObjectName("workbenchNavItems")
+        box = QVBoxLayout(holder)
+        box.setContentsMargins(12, 0, 12, 8)
+        box.setSpacing(2)
+        for group in ("每日任务", "聊天记录", "自动维护"):
+            label = QLabel(group)
+            label.setObjectName("workbenchGroup")
+            box.addWidget(label)
+            group_buttons = []
+            for index, (name, category, icon, factory) in enumerate(self.specs):
+                if category != group: continue
+                button = QPushButton(name)
+                button.setObjectName("workbenchNavButton")
+                button.setCheckable(True)
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+                button.setIconSize(QSize(18, 18))
+                button.setProperty("icon_name", icon)
+                button.setIcon(line_icon(icon, "PlaceholderText", 18))
+                button.clicked.connect(lambda checked=False, i=index: self.pick_callback(i))
+                box.addWidget(button)
+                self.buttons.append((index, button))
+                group_buttons.append(button)
+            self.groups.append((label, group_buttons))
+        box.addStretch(1)
+        scroll.setWidget(holder)
+        self.outer_layout.insertWidget(2, scroll, 1)
+        self.filter(self.search.text())
+        self.select(self.current)
         self.refresh_icons()
 
     def refresh_icons(self):
@@ -243,12 +264,19 @@ class SettingsPage(QWidget):
 
 
 class DesktopWindow(QMainWindow):
-    def __init__(self, base_url, *, on_close=None):
+    def __init__(self, base_url, *, on_close=None, service=None, on_ready=None, on_error=None,
+                 on_shown=None, defer_navigation=False):
         super().__init__()
         application = QApplication.instance()
         install_gui_gc(application)
         theme.apply_theme(load_settings()["theme"], application)
         self.on_close = on_close
+        self.service, self.on_ready, self.on_startup_error = service, on_ready, on_error
+        self.on_shown = on_shown
+        self._service_ready = service is None
+        self._startup_failed = False
+        self._service_start_scheduled = False
+        self._closing = False
         self.api = Api(base_url, self)
         self.api.error.connect(self.show_error)
         self.setWindowTitle(WINDOW_TITLE)
@@ -282,7 +310,8 @@ class DesktopWindow(QMainWindow):
         row = QHBoxLayout(root)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
-        self.side = Sidebar(self.specs, self.select_page, self.toggle_theme, lambda: self.select_page(15))
+        self.side = Sidebar(self.specs, self.select_page, self.toggle_theme,
+                            lambda: self.select_page(15), defer_navigation=defer_navigation)
         row.addWidget(self.side)
         content = QVBoxLayout()
         content.setContentsMargins(0, 0, 0, 0)
@@ -312,7 +341,12 @@ class DesktopWindow(QMainWindow):
         application.installEventFilter(self.wheel_guard)
         self.search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.search_shortcut.activated.connect(self.side.search.setFocus)
-        self.statusBar().showMessage("就绪 · 数据保存在本机")
+        self.statusBar().showMessage("就绪 · 数据保存在本机" if self._service_ready else "正在启动本机服务…")
+        self.startup_timer = QTimer(self)
+        self.startup_timer.setInterval(30)
+        self.startup_timer.timeout.connect(self.service_status)
+        if service is not None:
+            self.startup_timer.start()
         self._resize_handles = install_resize_handles(self)
 
     def select_page(self, index):
@@ -329,16 +363,51 @@ class DesktopWindow(QMainWindow):
             self.pages.insertWidget(index, page)
             placeholder.deleteLater()
             self._loaded_pages[index] = page
+        self.pages.widget(index).setEnabled(self._service_ready or index == 15)
         self.pages.setCurrentIndex(index)
         self.side.select(index)
         name, group, icon, factory = self.specs[index]
         self.top.refresh(group, name)
         activate = getattr(self.pages.currentWidget(), "on_activate", None)
-        if activate: activate()
+        if activate and self._service_ready: activate()
+
+    def service_status(self):
+        if self._service_ready or self._startup_failed:
+            return
+        if self.service.error:
+            self._startup_failed = True
+            self.startup_timer.stop()
+            self.show_error(self.service.error)
+            self.statusBar().showMessage(self.service.error)
+            if self.on_startup_error:
+                self.on_startup_error(self.service.error)
+        elif self.service.ready.is_set():
+            self.startup_timer.stop()
+            self._service_ready = True
+            for page in self._loaded_pages.values():
+                page.setEnabled(True)
+            self.statusBar().showMessage("就绪 · 数据保存在本机")
+            activate = getattr(self.pages.currentWidget(), "on_activate", None)
+            if activate:
+                activate()
+            if self.on_ready:
+                self.on_ready()
 
     def poll(self):
+        if not self._service_ready:
+            return
         function = getattr(self.pages.currentWidget(), "poll", None)
         if function: function()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.service is not None and not self._service_start_scheduled:
+            self._service_start_scheduled = True
+            QTimer.singleShot(0, self.start_service)
+
+    def start_service(self):
+        if not self._closing and self.isVisible():
+            self.service.start()
 
     def apply_theme(self, name):
         theme.apply_theme(name)
@@ -379,24 +448,30 @@ class DesktopWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         apply_round_corners(self)
+        if self.on_shown:
+            callback, self.on_shown = self.on_shown, None
+            callback()
 
     def resizeEvent(self, event):
         if hasattr(self, "side"): self.side.setFixedWidth(200 if self.width() < 1040 else 228)
         super().resizeEvent(event)
 
     def closeEvent(self, event: QCloseEvent):
+        self._closing = True
         self.timer.stop()
+        self.startup_timer.stop()
         QApplication.instance().removeEventFilter(self.wheel_guard)
         if self.on_close: self.on_close()
         super().closeEvent(event)
 
-
-def run_app_window(url, title=WINDOW_TITLE, *, on_close=None):
+def run_app_window(url, title=WINDOW_TITLE, *, on_close=None, service=None, on_shown=None, on_ready=None, on_error=None):
     application = QApplication.instance() or QApplication(sys.argv[:1])
     application.setApplicationName("MultiPlatformToolkit")
     application.setOrganizationName("MultiPlatformToolkit")
     application.setFont(QFont("Microsoft YaHei UI", 10))
-    window = DesktopWindow(url, on_close=on_close)
+    window = DesktopWindow(url, on_close=on_close, service=service, on_shown=on_shown,
+                           on_ready=on_ready, on_error=on_error,
+                           defer_navigation=True)
     window.setWindowTitle(WINDOW_TITLE)
     window.show()
     return application.exec()

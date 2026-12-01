@@ -163,9 +163,21 @@ def interpreter_usable(python):
         return False
 
 
+def _current_interpreter_matches(python):
+    """Trust the already-running interpreter when it is the selected venv Python."""
+    if sys.version_info < (3, 10):
+        return False
+    try:
+        current = os.path.normcase(os.path.realpath(sys.executable))
+        target = os.path.normcase(os.path.realpath(str(python)))
+        return current == target
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def prepare_environment(root=ROOT, *, force_check=False):
     environment, python = root / ".venv", environment_python(root)
-    if not python.is_file() or not interpreter_usable(python):
+    if not python.is_file() or not (_current_interpreter_matches(python) or interpreter_usable(python)):
         print("正在创建 / 修复 Python 虚拟环境…", flush=True)
         base = getattr(sys, "_base_executable", None) or sys.executable
         result = subprocess.run([base, "-m", "venv", str(environment)], cwd=root,
@@ -208,7 +220,7 @@ def wait_for_startup(process, status_path, timeout=60):
             status = json.loads(status_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             status = {}
-        if status.get("state") in ("ready", "activated"):
+        if status.get("state") in ("shown", "ready", "activated"):
             return True, status.get("message") or "桌面已启动"
         if status.get("state") == "error":
             return False, status.get("message") or "桌面启动失败"

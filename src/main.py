@@ -16,6 +16,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 _LOG_STREAM = None
+_STARTUP_STATUS_FINALIZED = False
 
 
 def truthy(value):
@@ -23,17 +24,23 @@ def truthy(value):
 
 
 def report_startup(state, message=""):
+    global _STARTUP_STATUS_FINALIZED
+    if _STARTUP_STATUS_FINALIZED:
+        return False
     value = os.environ.get("APP_STARTUP_STATUS")
     if not value:
-        return
+        return False
     try:
         target = Path(value)
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(".tmp")
         temporary.write_text(json.dumps({"state": state, "message": message, "pid": os.getpid()}, ensure_ascii=False), encoding="utf-8")
         os.replace(temporary, target)
+        if state == "shown":
+            _STARTUP_STATUS_FINALIZED = True
+        return True
     except OSError:
-        pass
+        return False
 
 
 def redirect_output_to_log():
@@ -135,10 +142,10 @@ def read_runtime(url):
     return runtime
 
 
-def wait_ready(url, token, thread, timeout=40, *, server=None):
+def wait_ready(url, token, thread, timeout=40, *, server=None, cancelled=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not thread.is_alive():
+        if (cancelled is not None and cancelled.is_set()) or not thread.is_alive():
             return False
         # A server in this process exposes its listener state. Avoid opening
         # sockets before it is listening (connection refusal is slow on Windows).
@@ -152,6 +159,102 @@ def wait_ready(url, token, thread, timeout=40, *, server=None):
             pass
         time.sleep(.15)
     return False
+
+
+def existing_runtime(host, port):
+    if not port_in_use(host, port):
+        return None
+    try:
+        return read_runtime(f"http://{host}:{port}")
+    except Exception as exc:
+        raise RuntimeError(f"端口 {port} 已被旧版、其他项目或其他程序占用。请先关闭对应程序或设置 APP_PORT；不会结束其他进程。") from exc
+
+
+def create_server(host, port, *, mode, quiet):
+    import uvicorn
+    from app.job import enable_kill_on_close
+    from app.server import app
+    enable_kill_on_close()
+    token = uuid.uuid4().hex
+    app.state.toolkit_runtime = {"root": str(ROOT.resolve()), "pid": os.getpid(),
+                                 "mode": mode, "token": token}
+    if not any(getattr(route, "path", "") == "/api/desktop/runtime" for route in app.routes):
+        @app.get("/api/desktop/runtime", include_in_schema=False)
+        def runtime_info():
+            return dict(app.state.toolkit_runtime)
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info", access_log=not quiet))
+    app.state.uvicorn_server = server
+    return server, token
+
+
+class DesktopService:
+    """Initialize the service after the desktop is visible, without blocking Qt."""
+
+    def __init__(self, host, port, *, quiet=False):
+        self.host, self.port, self.quiet = host, port, quiet
+        self.url = f"http://{host}:{port}"
+        self.ready = threading.Event()
+        self.finished = threading.Event()
+        self.cancelled = threading.Event()
+        self.error = ""
+        self.server = self.thread = self.server_thread = None
+
+    def start(self):
+        if self.thread is None and not self.cancelled.is_set():
+            self.thread = threading.Thread(target=self._initialize, name="service-startup", daemon=True)
+            self.thread.start()
+
+    def _initialize(self):
+        try:
+            runtime = existing_runtime(self.host, self.port)
+            if self.cancelled.is_set():
+                return
+            if runtime is not None:
+                if runtime.get("mode") != "headless":
+                    raise RuntimeError("已有桌面进程正在启动或退出，请稍后重新运行启动器以唤起窗口。")
+            else:
+                self.server, token = create_server(self.host, self.port, mode="desktop", quiet=self.quiet)
+                if self.cancelled.is_set():
+                    self.server.should_exit = True
+                    return
+                self.server_thread = threading.Thread(target=self._serve, name="python-service", daemon=True)
+                self.server_thread.start()
+                if not wait_ready(self.url, token, self.server_thread, server=self.server, cancelled=self.cancelled):
+                    if self.cancelled.is_set() or self.error:
+                        return
+                    raise RuntimeError("Python 服务未能启动，请查看 data/logs/app.log，或使用 启动.bat --verbose 诊断。")
+            if not self.cancelled.is_set():
+                self.ready.set()
+        except (Exception, SystemExit) as exc:
+            if not self.cancelled.is_set():
+                self.error = str(exc) or "Python 服务启动失败，请查看 data/logs/app.log。"
+                traceback.print_exc()
+            if self.server:
+                self.server.should_exit = True
+        finally:
+            self.finished.set()
+
+    def _serve(self):
+        try:
+            if not self.cancelled.is_set():
+                self.server.run()
+        except (Exception, SystemExit) as exc:
+            self.server.should_exit = True
+            if not self.cancelled.is_set():
+                self.error = str(exc) or "Python 服务启动失败，请查看 data/logs/app.log。"
+                traceback.print_exc()
+
+    def stop(self):
+        self.cancelled.set()
+        if self.server:
+            self.server.should_exit = True
+
+    def join(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        if self.thread is not None:
+            self.thread.join(timeout=max(0, deadline - time.monotonic()))
+        if self.server_thread is not None:
+            self.server_thread.join(timeout=max(0, deadline - time.monotonic()))
 
 
 def main(argv=None):
@@ -193,54 +296,34 @@ def main(argv=None):
         if existing:
             report_startup("activated", "已唤起运行中的桌面窗口")
             return 0
+        service = DesktopService(HOST, PORT, quiet=quiet)
+        try:
+            result = run_app_window(service.url, service=service, on_close=service.stop,
+                                    on_shown=lambda: report_startup("shown", "原生桌面窗口已显示"),
+                                    on_ready=lambda: report_startup("ready", "原生桌面与本机服务已就绪"),
+                                    on_error=lambda message: report_startup("error", message))
+            return 1 if service.error else result
+        finally:
+            service.stop()
+            service.join()
+            if guard:
+                guard.close()
     url = f"http://{HOST}:{PORT}"
-    server = server_thread = None
+    server = None
     try:
-        if port_in_use(HOST, PORT):
-            try:
-                runtime = read_runtime(url)
-            except Exception as exc:
-                raise RuntimeError(f"端口 {PORT} 已被旧版、其他项目或其他程序占用。请先关闭对应程序或设置 APP_PORT；不会结束其他进程。") from exc
-            if headless:
-                print(f"Python 服务已在运行：{url}")
-                report_startup("ready", "Python 服务已运行")
-                return 0
-            if runtime.get("mode") != "headless":
-                raise RuntimeError("已有桌面进程正在启动或退出，请稍后重新运行启动器以唤起窗口。")
-        else:
-            import uvicorn
-            from app.job import enable_kill_on_close
-            from app.server import app
-            enable_kill_on_close()
-            token = uuid.uuid4().hex
-            app.state.toolkit_runtime = {"root": str(ROOT.resolve()), "pid": os.getpid(),
-                                         "mode": "headless" if headless else "desktop", "token": token}
-            if not any(getattr(route, "path", "") == "/api/desktop/runtime" for route in app.routes):
-                @app.get("/api/desktop/runtime", include_in_schema=False)
-                def runtime_info():
-                    return dict(app.state.toolkit_runtime)
-            server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, log_level="info", access_log=not quiet))
-            app.state.uvicorn_server = server
-            if headless:
-                try:
-                    server.run()
-                except KeyboardInterrupt:
-                    pass
-                return 0
-            server_thread = threading.Thread(target=server.run, name="python-service", daemon=True)
-            server_thread.start()
-            if not wait_ready(url, token, server_thread, server=server):
-                raise RuntimeError("Python 服务未能启动，请查看 data/logs/app.log，或使用 启动.bat --verbose 诊断。")
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, lambda: report_startup("ready", "原生桌面已就绪"))
-        return run_app_window(url, on_close=lambda: setattr(server, "should_exit", True) if server else None)
+        if existing_runtime(HOST, PORT) is not None:
+            print(f"Python 服务已在运行：{url}")
+            report_startup("ready", "Python 服务已运行")
+            return 0
+        server, _ = create_server(HOST, PORT, mode="headless", quiet=quiet)
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            pass
+        return 0
     finally:
         if server:
             server.should_exit = True
-        if server_thread:
-            server_thread.join(timeout=10)
-        if guard:
-            guard.close()
 
 
 def entry(argv=None):

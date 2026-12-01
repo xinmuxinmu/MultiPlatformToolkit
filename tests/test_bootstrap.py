@@ -21,7 +21,7 @@ class BootstrapTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.environment = {"APP_LAUNCHER_HIDDEN": "1"}
-        platform = SimpleNamespace(name="nt", environ=self.environment, replace=os.replace)
+        platform = SimpleNamespace(name="nt", environ=self.environment, replace=os.replace, path=os.path)
         self.platform = platform
         patcher = patch.object(bootstrap, "os", platform)
         patcher.start()
@@ -112,6 +112,27 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(bootstrap.prepare_environment(self.root), self.python)
         probe.assert_not_called()
         run.assert_not_called()
+
+    def test_current_venv_interpreter_skips_redundant_version_child_process(self):
+        digest = hashlib.sha256((self.root / "requirements.txt").read_bytes()).hexdigest()
+        marker = self.python.parent.parent / "toolkit-requirements.sha256"
+        marker.write_text(digest, encoding="ascii")
+        with (patch.object(bootstrap.sys, "executable", str(self.python)),
+              patch.object(bootstrap.sys, "version_info", (3, 12, 0)),
+              patch.object(bootstrap, "interpreter_usable") as probe,
+              patch.object(bootstrap, "dependencies_ready", return_value=True),
+              patch.object(bootstrap.subprocess, "run") as run):
+            self.assertEqual(bootstrap.prepare_environment(self.root), self.python)
+        probe.assert_not_called()
+        run.assert_not_called()
+
+    def test_different_or_unsupported_interpreter_keeps_version_probe(self):
+        with (patch.object(bootstrap.sys, "executable", "C:/Python/python.exe"),
+              patch.object(bootstrap.sys, "version_info", (3, 12, 0))):
+            self.assertFalse(bootstrap._current_interpreter_matches(self.python))
+        with (patch.object(bootstrap.sys, "executable", str(self.python)),
+              patch.object(bootstrap.sys, "version_info", (3, 9, 9))):
+            self.assertFalse(bootstrap._current_interpreter_matches(self.python))
 
     def test_dependency_removal_runs_probe_and_repairs_missing_packages(self):
         self.cache_environment()
@@ -239,6 +260,18 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(bootstrap.launch(self.python, [], self.root), 1)
         self.assertIn("offline startup failure", output.getvalue())
         self.assertIn("app.log", output.getvalue())
+
+    def test_close_after_window_shown_is_success_even_if_process_already_exited(self):
+        status_path = self.root / "startup.json"
+        status_path.write_text(json.dumps({"state": "shown", "message": "窗口已显示"}), encoding="utf-8")
+        process = SimpleNamespace(poll=Mock(return_value=0))
+        self.assertEqual(bootstrap.wait_for_startup(process, status_path, timeout=0.1), (True, "窗口已显示"))
+
+    def test_process_exit_before_window_is_shown_remains_a_startup_failure(self):
+        process = SimpleNamespace(poll=Mock(return_value=0))
+        ready, message = bootstrap.wait_for_startup(process, self.root / "missing.json", timeout=0.1)
+        self.assertFalse(ready)
+        self.assertIn("退出码 0", message)
 
     def test_main_without_stdout_or_stderr_records_failure_and_restores_streams(self):
         with (patch.object(bootstrap, "ROOT", self.root),

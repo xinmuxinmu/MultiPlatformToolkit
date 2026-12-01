@@ -2,13 +2,15 @@
 import os
 from pathlib import Path
 import sys
+import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QWidget
 from app.desktop import window as desktop
 
@@ -41,9 +43,11 @@ class DesktopStartupTests(unittest.TestCase):
         self.window = desktop.DesktopWindow("http://127.0.0.1:9")
         self.addCleanup(self.cleanup_window)
 
-    def cleanup_window(self):
-        self.window.close()
-        self.window.deleteLater()
+    def cleanup_window(self, window=None):
+        window = self.window if window is None else window
+        window.close()
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.application.processEvents()
 
     def test_startup_creates_only_the_initial_page(self):
@@ -82,6 +86,34 @@ class DesktopStartupTests(unittest.TestCase):
         self.window.apply_theme("dark")
         self.assertEqual(settings_page.theme.currentData(), "dark")
 
+    def test_native_theme_does_not_enumerate_all_system_fonts(self):
+        app = SimpleNamespace(platformName=lambda: "windows", setStyle=Mock(),
+                              setPalette=Mock(), setStyleSheet=Mock())
+        with (patch.object(desktop.theme, "_fonts_ready", False),
+              patch.object(desktop.theme, "_dark", False),
+              patch.object(desktop.theme, "stylesheet", return_value=""),
+              patch.object(desktop.theme.QFontDatabase, "families",
+                           side_effect=AssertionError("native startup must not scan every font"))):
+            desktop.theme.apply_theme("dark", app)
+        app.setStyle.assert_called_once_with("Fusion")
+        app.setPalette.assert_called_once()
+        app.setStyleSheet.assert_called_once_with("")
+
+    def test_deferred_navigation_build_preserves_selected_page_and_search(self):
+        window = desktop.DesktopWindow("http://127.0.0.1:9", defer_navigation=True)
+        self.addCleanup(self.cleanup_window, window)
+        self.assertFalse(window.side._navigation_built)
+        window.select_page(2)
+        window.side.search.setText("网易")
+        self.assertEqual(window.side.buttons, [])
+        window.side.populate_navigation()
+        self.assertTrue(window.side._navigation_built)
+        self.assertEqual(window.side.current, 2)
+        checked = [index for index, button in window.side.buttons if button.isChecked()]
+        visible = [button.text() for _, button in window.side.buttons if not button.isHidden()]
+        self.assertEqual(checked, [2])
+        self.assertEqual(visible, ["网易云乐迷团"])
+
     def test_poll_only_reaches_the_current_page(self):
         initial = self.window.pages.currentWidget()
         self.window.select_page(1)
@@ -90,6 +122,99 @@ class DesktopStartupTests(unittest.TestCase):
             self.window.poll()
         initial_poll.assert_not_called()
         current_poll.assert_called_once_with()
+
+    def pending_window(self):
+        service = SimpleNamespace(ready=threading.Event(), error="", start=Mock())
+        ready, failed, closed = Mock(), Mock(), Mock()
+        window = desktop.DesktopWindow("http://127.0.0.1:9", service=service,
+                                       on_ready=ready, on_error=failed, on_close=closed)
+        self.addCleanup(self.cleanup_window, window)
+        return window, service, ready, failed, closed
+
+    def test_pending_service_keeps_window_responsive_without_sending_requests(self):
+        window, service, ready, failed, closed = self.pending_window()
+        window.show()
+        loop = QEventLoop()
+        heartbeat = []
+        QTimer.singleShot(0, lambda: (heartbeat.append(True), loop.quit()))
+        loop.exec()
+        self.assertTrue(window.isVisible())
+        self.assertEqual(heartbeat, [True])
+        self.assertFalse(window.pages.currentWidget().isEnabled())
+        self.assertEqual(window.api.calls, [])
+        for index in range(len(window.specs)):
+            with self.subTest(page=index):
+                window.select_page(index)
+                window.poll()
+                self.assertEqual(window.api.calls, [])
+                self.assertEqual(window.pages.currentWidget().isEnabled(), index == 15)
+        ready.assert_not_called()
+        failed.assert_not_called()
+
+    def test_service_initialization_starts_after_the_window_paints(self):
+        window, service, ready, failed, closed = self.pending_window()
+        service.start.side_effect = lambda: self.assertTrue(window.isVisible())
+        window.show()
+        self.application.processEvents()
+        self.application.processEvents()
+        service.start.assert_called_once_with()
+
+    def test_shown_callback_fires_once_before_a_fast_close(self):
+        shown = Mock()
+        window = desktop.DesktopWindow("http://127.0.0.1:9", on_shown=shown)
+        self.addCleanup(self.cleanup_window, window)
+        window.show()
+        shown.assert_called_once_with()
+        window.hide()
+        window.show()
+        shown.assert_called_once_with()
+        window.close()
+
+    def test_ready_activates_only_current_page_and_notifies_once(self):
+        window, service, ready, failed, closed = self.pending_window()
+        window.select_page(1)
+        service.ready.set()
+        window.service_status()
+        window.service_status()
+        self.assertEqual(window.api.calls, ["/signin/api/state"])
+        self.assertTrue(window.pages.currentWidget().isEnabled())
+        self.assertTrue(window.pages.widget(0).isEnabled())
+        ready.assert_called_once_with()
+        failed.assert_not_called()
+        self.assertFalse(window.startup_timer.isActive())
+
+    def test_settings_and_theme_work_before_service_is_ready(self):
+        window, service, ready, failed, closed = self.pending_window()
+        window.select_page(15)
+        self.assertTrue(window.pages.currentWidget().isEnabled())
+        window.apply_theme("light")
+        self.assertEqual(window.pages.currentWidget().theme.currentData(), "light")
+        self.assertEqual(window.api.calls, [])
+        service.ready.set()
+        window.service_status()
+        self.assertEqual(window.api.calls, [])
+        window.select_page(0)
+        self.assertEqual(window.api.calls, ["/qq/api/state"])
+
+    def test_startup_failure_is_visible_and_does_not_activate_business_pages(self):
+        window, service, ready, failed, closed = self.pending_window()
+        service.error = "测试端口已占用"
+        window.service_status()
+        window.service_status()
+        self.assertEqual(window.api.calls, [])
+        self.assertFalse(window.pages.currentWidget().isEnabled())
+        self.assertIn(service.error, window.statusBar().currentMessage())
+        failed.assert_called_once_with(service.error)
+        ready.assert_not_called()
+
+    def test_close_while_starting_stops_gui_timers_and_requests_shutdown(self):
+        window, service, ready, failed, closed = self.pending_window()
+        window.show()
+        window.close()
+        self.assertFalse(window.startup_timer.isActive())
+        self.assertFalse(window.timer.isActive())
+        closed.assert_called_once_with()
+        self.assertEqual(window.api.calls, [])
 
 
 if __name__ == "__main__":

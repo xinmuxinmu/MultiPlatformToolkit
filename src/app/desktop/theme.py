@@ -152,11 +152,14 @@ def apply_theme(name="light", app=None):
     if app:
         if not _fonts_ready:
             # The Windows offscreen backend does not enumerate system fonts.
-            # Register locally installed fonts for deterministic Chinese previews.
-            if "Microsoft YaHei UI" not in QFontDatabase.families():
-                font_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-                for name in ("msyh.ttc", "msyhbd.ttc"):
-                    if (font_dir / name).is_file(): QFontDatabase.addApplicationFont(str(font_dir / name))
+            # Register locally installed fonts for deterministic headless previews.
+            # Native Windows already exposes the installed font family; asking Qt
+            # to enumerate every family costs roughly 300 ms during first paint.
+            if str(app.platformName()).lower() == "offscreen":
+                if "Microsoft YaHei UI" not in QFontDatabase.families():
+                    font_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+                    for name in ("msyh.ttc", "msyhbd.ttc"):
+                        if (font_dir / name).is_file(): QFontDatabase.addApplicationFont(str(font_dir / name))
             _fonts_ready = True
         app.setStyle("Fusion")
         app.setPalette(build_palette(_dark))

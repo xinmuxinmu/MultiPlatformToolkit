@@ -12,6 +12,10 @@ Windows 日常使用请双击桌面的 **MultiPlatformToolkit.exe**，直接打�
 
 本机项目主目录为 `D:\PythonApps\MultiPlatformToolkit`，请从此目录启动和继续开发。主要代码位于 `src/`，说明文档位于 `docs/`。
 
+日常启动会复用已通过的依赖检查结果；依赖、解释器或导入环境变化时自动重新检查。使用 `启动.bat --check` 可强制完整检查。桌面先创建 QQ 音乐首页，其余页面首次打开时加载，切换后保留已填写的内容。
+
+桌面窗口和首页先显示，侧栏菜单及本机服务随后在后台初始化。期间可调整主题和全局设置；服务就绪后自动加载当前页面的数据并启用业务操作。启动失败时窗口会显示原因。火花续期的浏览器依赖在实际使用浏览器时加载，账号迁移和任务恢复仍按原顺序执行。
+
 需要 Python 3.10+，建议使用 Python 3.12，并安装 Chrome 或 Edge 供扫码登录与真实网页操作。没有本机浏览器时可用 `.venv\Scripts\python.exe -m playwright install chromium` 安装 Playwright Chromium。
 
 ```powershell

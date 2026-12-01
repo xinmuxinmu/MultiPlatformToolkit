@@ -32,12 +32,6 @@ import atexit
 import uvicorn
 from datetime import datetime
 
-from selenium.webdriver import Keys
-from selenium.webdriver.common.by import By
-from selenium.common.exceptions import NoSuchElementException
-from selenium.common.exceptions import SessionNotCreatedException
-from selenium.common.exceptions import WebDriverException
-
 from fastapi import FastAPI, Header, Request, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -119,7 +113,6 @@ from spark_backend.auth import (
     hash_pwd, verify_pwd, generate_token, remove_token,
     require_auth,
 )
-from spark_backend.douyin_core import Douyin
 from spark_backend.scheduler import (
     scheduled_tasks, save_tasks, schedule_task, restore_tasks, start_scheduler,
     unload_tasks,
@@ -308,6 +301,8 @@ def _douyin_logged_in():
 
 def _create_account_driver(account_id=None, force_visible=False):
     """按账号创建浏览器并完成基础配置；失败返回 (None, 响应dict)"""
+    from selenium.common.exceptions import SessionNotCreatedException, WebDriverException
+
     browser_name = normalize_browser_name(config.get('browser_name'))
     browser_path = (config.get('browser_path') or '').strip()
     try:
@@ -406,6 +401,8 @@ def _start_browser_session(account_id=None):
         return err
     runtime.driver = driver
     try:
+        from spark_backend.douyin_core import Douyin
+
         runtime.douyin = Douyin(driver)
         # 预置「昵称 -> 隐藏ID」：重启后还没刷新好友列表时，也能按 ID 找人
         runtime.douyin.load_cached_ids(load_friends())
@@ -685,6 +682,8 @@ def account_browser_login(payload: dict = Body(default=None), authorization: str
         if err:
             return err
         runtime.driver = driver
+        from spark_backend.douyin_core import Douyin
+
         runtime.douyin = Douyin(driver)
         runtime.douyin.load_cached_ids(load_friends())
         runtime.init = True
@@ -806,6 +805,9 @@ def Login(cooke: str = Body(default=None), gzip_flag: bool = Body(default=False)
         except Exception:
             return {'code': 404, 'data': 'Cookie格式错误，请检查'}
         runtime.driver.refresh()
+        from selenium.common.exceptions import NoSuchElementException
+        from selenium.webdriver.common.by import By
+
         try:
             runtime.driver.find_element(By.XPATH, '//*[@id="douyin_login_comp_flat_panel"]/picture')
             runtime.Login_is_bool = False
@@ -842,6 +844,9 @@ def PngLogin(authorization: str = Header(None)):
         return drv_err
     # 先回到聊天页（登录弹窗只在这里），否则停在别的页面会误判为「已登录」
     runtime.douyin.goto_login_page()
+    from selenium.common.exceptions import NoSuchElementException
+    from selenium.webdriver.common.by import By
+
     try:
         runtime.driver.find_element(By.XPATH, '//*[@id="douyin_login_comp_flat_panel"]/picture')
         # 找到登录弹窗 = 未登录
@@ -862,6 +867,9 @@ def GetLogin(authorization: str = Header(None)):
     if not runtime.init or runtime.driver is None:
         runtime.Login_is_bool = False
         return {'code': 200, 'data': 'No'}
+    from selenium.common.exceptions import NoSuchElementException
+    from selenium.webdriver.common.by import By
+
     try:
         # 不在聊天页时页面上的登录弹窗状态不可信（例如停在视频页），直接返回上次结果
         if not runtime.douyin._is_chat_url(runtime.driver.current_url):
@@ -886,10 +894,15 @@ def GetLoginPng(authorization: str = Header(None)):
     auth_err = require_auth(authorization)
     if auth_err:
         return auth_err
+    from selenium.common.exceptions import NoSuchElementException
+
     try:
         drv_err = check_driver()
         if drv_err:
             return drv_err
+        from selenium.webdriver.common.by import By
+        from spark_backend.douyin_core import Douyin
+
         runtime.douyin.goto_login_page()
         Douyin.LoginInit(runtime.douyin)
         try:
@@ -1253,6 +1266,9 @@ def LoginPhone(areacode: str, phone: str, authorization: str = Header(None)):
     drv_err = check_driver()
     if drv_err:
         return drv_err
+    from selenium.webdriver.common.by import By
+    from spark_backend.douyin_core import Douyin
+
     try:
         runtime.douyin.goto_login_page()
         Douyin.LoginInit(runtime.douyin)
@@ -1280,6 +1296,8 @@ def LoginPhoneInput(code: str, authorization: str = Header(None)):
     drv_err = check_driver()
     if drv_err:
         return drv_err
+    from selenium.webdriver.common.by import By
+
     try:
         inp = runtime.driver.find_element(By.XPATH, '//*[@id="button-input"]')
         inp.send_keys(code)

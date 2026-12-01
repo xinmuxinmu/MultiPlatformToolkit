@@ -5,9 +5,6 @@ import re
 import sys
 import subprocess
 import urllib.request
-from selenium import webdriver
-from selenium.common.exceptions import SessionNotCreatedException, WebDriverException
-from selenium.webdriver.common.by import By
 
 from spark_backend.config import config, normalize_browser_name
 from spark_backend import runtime
@@ -141,6 +138,8 @@ def _headless_user_agent(browser_name):
     return ua
 
 def build_browser_options(account_id=None, force_visible=False):
+    from selenium import webdriver
+
     browser_name = normalize_browser_name(config.get('browser_name'))
     browser_path = (config.get('browser_path') or '').strip()
     # force_visible：弹出浏览器登录时即使用户开了无头模式，也强制显示窗口
@@ -194,6 +193,8 @@ def build_browser_options(account_id=None, force_visible=False):
     return options
 
 def create_webdriver(account_id=None, force_visible=False):
+    from selenium import webdriver
+
     browser_name = normalize_browser_name(config.get('browser_name'))
     # 启动前先修掉两个常见的环境坑，否则会表现为「初始化失败」
     ensure_localhost_bypass_proxy()
