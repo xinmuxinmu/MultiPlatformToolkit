@@ -76,12 +76,28 @@ MedalHallRedPackSrv.GrabRedPack {MedalID, RedPackID, RetryCnt}
 
 ## 5. 逐类任务的真实边界（2026-12-01 二次实测）
 
+除了 GetTaskList 的 36 项主任务，勋章详情页还有一批按入口拆分、
+要用 `GetTaskInfo {From, GroupKeyType:1, GroupKey:medalID}` 单独读的任务：
+
+| From | TaskType | 数量 | 上报 |
+| --- | --- | --- | --- |
+| 1 | `watch_ads_lottery` 看视频赠抽奖球 | 0/4 | **0，可报** |
+| 2 | `second_click_ads_singer` 二次激励 | 0/12 | 20555 |
+| 3 | `second_click_ads_singer` | 0/4 | 20555 |
+| 5 | `second_click_ads_singer` | 0/4 | 20555 |
+| 6 | `blind_task_extra_watch_ad` 盲盒惊喜 | 0/1 | 20555 |
+| 7 | `npickone_task_extra_watch_ad` 好礼N选1 | 0/1 | 20555 |
+
+`watch_ads_lottery` 报到 4/4 后 `GetLotteryTicket` 立刻多出 4 个普通抽奖球，
+是当前唯一能靠纯 HTTP 增产抽奖球的入口。
+
 逐个 TaskType 直接调 `MedalTaskSrv.CgiReportCondition` 得到的分档（复现命令见文件末尾）：
 
 | TaskType | 上报 code | 结论 |
 | --- | --- | --- |
 | `share_song` / `share_medal` | 0，进度 +1 | 可直接报到 3/3 |
 | `watch_ads`（看视频得乐迷值，8 次） | **0，进度 +1** | **可直接报到 8/8**，服务端不校验广告 |
+| `watch_ads_lottery`（看视频赠抽奖球，4 次） | **0，进度 +1** | **可直接报到 4/4**，报到后抽奖球 +4 |
 | `page_browsed`（无链接，如小红书关注） | **0，进度 +1** | 可直接完成 |
 | `watch_ads_new`（大额乐迷值） | 20555 | 需广告平台回执 |
 | `watch_ads_spbox_singer`（福利任务） | 20555 | 需广告平台回执 |

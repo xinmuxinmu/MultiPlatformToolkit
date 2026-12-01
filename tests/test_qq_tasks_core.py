@@ -180,6 +180,45 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(out["auto"], 0)
         self.assertEqual(len(out["failed"]), 1)
 
+    def test_extra_task_from_get_task_info_is_reported(self):
+        extra = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=2)
+        client = Mock()
+        client.task_list.return_value = [task("sign_in")]
+        client.report_task.return_value = (True, 0)
+        client.report_share.return_value = (True, 0)
+        client.extra_tasks.side_effect = [
+            [deepcopy(extra)],
+            [{**deepcopy(extra), "AchievedTimes": 1}],
+        ]
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual(client.report_share.call_count, 2)
+        self.assertEqual(out["auto"], 1)
+        self.assertTrue(any("已上报" in m for m in out["action_messages"]))
+
+    def test_extra_task_progress_stall_stops(self):
+        extra = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=3)
+        client = Mock()
+        client.task_list.return_value = [task("sign_in")]
+        client.report_share.return_value = (True, 0)
+        client.extra_tasks.return_value = [deepcopy(extra)]
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual(client.report_share.call_count, 1)
+        self.assertEqual(out["auto"], 0)
+        self.assertEqual(len(out["failed"]), 1)
+
+    def test_extra_task_only_reports_known_report_only_types(self):
+        for kind in ("second_click_ads_singer", "npickone_task_extra_watch_ad",
+                     "blind_task_extra_watch_ad", "watch_ads_blind_box_singer"):
+            with self.subTest(kind=kind):
+                extra = task(kind, TaskID="x", TotalTimes=1)
+                client = Mock()
+                client.task_list.return_value = [task("sign_in")]
+                client.report_share.return_value = (True, 0)
+                client.extra_tasks.return_value = [deepcopy(extra)]
+                out = core.complete_medal_tasks(client, "1")
+                client.report_share.assert_not_called()
+                self.assertEqual(out["auto"], 0)
+
     def test_failed_readback_never_invents_completed_status(self):
         before = task("set_medal_role_ai_player_singer", BtnJumpURL=COMPANION_URL)
         client = client_for([before])

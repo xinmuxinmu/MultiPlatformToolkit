@@ -63,10 +63,13 @@ REPORT_TASK_TYPES = ("page_browsed", "homepage_browsed", "comm_jump",
 # 分享类任务没有网页入口，官方客户端的分享面板点击后就是发一次
 # CgiReportCondition（实测 code=0 且任务进度 +1），可逐次上报后回读核对。
 SHARE_TASK_TYPES = ("share_song", "share_medal")
-# 实测只有这几类任务的服务端不校验前置动作：watch_ads（看视频得乐迷值）
-# 直接上报 code=0 且进度 +1，而 watch_ads_new / watch_ads_spbox_singer /
-# watch_ads_blind_box_singer 仍返回 20555，必须真实广告回执。
-REPORT_ONLY_TASK_TYPES = (*SHARE_TASK_TYPES, "watch_ads")
+# 实测只有这几类任务的服务端不校验前置动作：watch_ads（看视频得乐迷值）、
+# watch_ads_lottery（看视频赠抽奖球）直接上报 code=0 且进度 +1，而
+# watch_ads_new / watch_ads_spbox_singer / watch_ads_blind_box_singer /
+# second_click_ads_singer 仍返回 20555，必须真实广告回执。
+REPORT_ONLY_TASK_TYPES = (*SHARE_TASK_TYPES, "watch_ads", "watch_ads_lottery")
+# 勋章详情页其余入口的单条任务：GetTaskInfo 用 From 区分入口。
+EXTRA_TASK_FROMS = (1, 2, 3, 5, 6, 7)
 # 单次执行里每个「直接上报」类任务最多上报几次，以及两次上报之间的间隔。
 REPORT_MAX_ROUNDS = 20
 SHARE_REPORT_INTERVAL = 1.6
@@ -382,6 +385,27 @@ class MusicClient:
         只按次累加，所以每次都单独上报并由调用方回读进度确认，不批量盲报。
         """
         return self.report_task(medal_id, task)
+
+    def extra_tasks(self, medal_id: str) -> list[dict]:
+        """勋章详情页其它入口的单条任务（抽奖球、二次激励、盲盒、N选1 等）。
+
+        GetTaskList 只给主任务列表；这些入口的任务要靠 GetTaskInfo 按 From 读取。
+        单个入口失败不影响其它入口。
+        """
+        out = []
+        for frm in EXTRA_TASK_FROMS:
+            try:
+                code, data = self._medal_call(
+                    "music.medalHall.MedalTaskSrv", "GetTaskInfo",
+                    {"From": frm, "GroupKeyType": 1, "GroupKey": str(medal_id)})
+            except QQError:
+                continue
+            if code != 0 or not isinstance(data, dict):
+                continue
+            info = data.get("Info")
+            if isinstance(info, dict) and str(info.get("TaskType") or "").strip():
+                out.append(info)
+        return out
 
     def visit_task(self, task: dict) -> None:
         """仅通过 HTTP 请求真实任务入口，不启动浏览器或本机客户端。"""
@@ -929,6 +953,50 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     action_messages.append(f"{title}：{message}")
         except QQError as exc:
             failures[_task_identity(task)] = f"{title}（{exc}）"
+
+    # 详情页其它入口的单条任务（如「看视频赠抽奖球」）：不在 GetTaskList 里，
+    # 需要按 From 单独读；它们同样可能「服务端只按客户端声明计数」。
+    extra_auto = 0
+    try:
+        extra_rows = list(client.extra_tasks(medal_id))
+    except Exception:  # noqa: BLE001 - 测试替身或接口异常都不能中断主流程
+        extra_rows = []
+    for task in extra_rows:
+        typ = str(task.get("TaskType") or "").strip()
+        if typ not in REPORT_ONLY_TASK_TYPES or _task_done(task):
+            continue
+        need = max(0, _number(task.get("TotalTimes"), 1)
+                   - _number(task.get("AchievedTimes")))
+        if not need:
+            continue
+        title = str(task.get("Title") or typ)
+        attempted.add(_task_identity(task))
+        sent = 0
+        try:
+            rounds = min(need, REPORT_MAX_ROUNDS)
+            for n in range(rounds):
+                ok, code = client.report_share(medal_id, task)
+                if not ok:
+                    if not sent:
+                        raise QQError(f"上报被拒绝（code={code}）")
+                    break
+                sent += 1
+                if n + 1 >= rounds:
+                    break
+                time.sleep(SHARE_REPORT_INTERVAL)
+                refreshed = list(client.extra_tasks(medal_id))
+                current = next((t for t in refreshed
+                                if _task_identity(t) == _task_identity(task)), None)
+                if current is None or _task_done(current):
+                    break
+                if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
+                    raise QQError("上报未计入任务进度，已停止继续上报")
+                task = current
+            extra_auto += 1
+            action_messages.append(f"{title}：已上报 {sent} 次")
+        except QQError as exc:
+            failures[_task_identity(task)] = f"{title}（{exc}）"
+
     verify_error = ""
     try:
         after = client.task_list(medal_id)
@@ -959,7 +1027,7 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                   and v["type"] != "sign_in")
     return {
         "total": len(views), "done": sum(1 for v in views if v["done"]),
-        "auto": auto_done, "fail": fail,
+        "auto": auto_done + extra_auto, "fail": fail,
         "skipped": skipped, "unfinished": unfinished,
         "unselected": sum(1 for v in views if not v["done"] and v["type"] != "sign_in"
                           and picked is not None and v["type"] not in picked),
