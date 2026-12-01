@@ -15,7 +15,8 @@ import re
 import stat
 
 from . import qishui, qishui_actions, qishui_jobs, qishui_listening_jobs
-from . import qishui_client_player, qishui_login, qishui_share_action_jobs, qishui_share_jobs
+from . import (qishui_client_player, qishui_listening_report, qishui_login,
+               qishui_public_audio, qishui_share_action_jobs, qishui_share_jobs)
 
 DEFAULT_COMMENT = "只愿菌心似我心，定不负相思意！"
 PREFERRED_TRACK = "心字拼图"
@@ -167,6 +168,37 @@ def _uncertain_listening(root, tracks, today):
                       and record.get("task_counter_increased") is not True and record.get("task_complete") is not True)
         if active or unresolved:
             raise _Blocked("有尚未确认结果的原听歌请求，请先更新原结果；未用新请求补播。")
+
+
+def _report_listening(config, content, observe, session):
+    """Advance 11003 over plain HTTP when no playable media is available."""
+    artist = config.get("qishui_artist_id")
+    anchor = config.get("qishui_anchor_uid")
+    tracks = [{"id": row["id"], "duration_ms": row["duration_ms"],
+               "artist_id": artist, "anchor_uid": anchor}
+              for row in (content.get("tracks") or [])
+              if isinstance(row, dict) and isinstance(row.get("duration_ms"), int)]
+    if not tracks:
+        return False
+
+    def counter():
+        try:
+            return observe(qishui_share_jobs._tasks(config, session))["listening"]
+        except Exception:
+            return None
+
+    mode = config.get("qishui_listening_source") or "report"
+    try:
+        if mode == "audio":
+            # Real playback of the song's own public audio, then report it.
+            played = qishui_public_audio.play_and_report(
+                config, session, tracks, counter, _TASKS["listening"][1])
+        else:
+            played = qishui_listening_report.report_listening(
+                config, session, tracks=tracks, counter=counter, target=_TASKS["listening"][1])
+    except Exception:
+        return False
+    return played.get("ok") is True
 
 
 def _client_listening(config, content, track_id, observe, session):
@@ -360,7 +392,10 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                             on_update=listening_update, execution_allowed=permitted)
                         record["active_listening_request_id"] = ""
                         if (child.get("listening_job") or {}).get("status") == "listening_blocked":
-                            if _client_listening(config, content, track, observe, session):
+                            advanced = _report_listening(config, content, observe, session)
+                            if not advanced:
+                                advanced = _client_listening(config, content, track, observe, session)
+                            if advanced:
                                 child = {"listed": qishui_share_jobs._tasks(config, session)}
                     accept(child)
                     record["steps_completed"] += 1
