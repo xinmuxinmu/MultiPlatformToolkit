@@ -52,6 +52,8 @@ DEFAULT_MUSIC = {"cookie": "", "sign_enable": True, "medal_enable": True,
                  "medal_tasks_enable": True, "medal_task_types": None,
                  "medal_selected_ids": None, "card_pool_enable": True,
                  "auto_all_free": True, "card_draw_enable": False,
+                 "lottery_enable": True, "family_enable": True, "family_id": "",
+                 "redpack_enable": True,
                  "schedule_enabled": False, "schedule_time": "09:30"}
 
 # 与官方勋章 H5 的跳转逻辑一致：访问成功后，只有明确声明
@@ -109,9 +111,13 @@ def save_music(cfg: dict):
         raise ValueError("Cookie 必须是文本")
     data["cookie"] = norm_cookie(data["cookie"])
     for key in ("sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable",
-                "auto_all_free", "card_draw_enable", "schedule_enabled"):
+                "auto_all_free", "card_draw_enable", "lottery_enable", "family_enable",
+                "redpack_enable", "schedule_enabled"):
         if not isinstance(data[key], bool):
             raise ValueError(f"{key} 必须是布尔值")
+    if not isinstance(data["family_id"], str):
+        raise ValueError("family_id 必须是文本")
+    data["family_id"] = data["family_id"].strip()
     for key in ("medal_task_types", "medal_selected_ids"):
         if data[key] is not None:
             if not isinstance(data[key], list) or any(not isinstance(x, (str, int))
@@ -1064,6 +1070,41 @@ class Task:
                 done += card.get("done", 0)
                 fail += card.get("fail", 0)
                 skipped += card.get("skipped", 0)
+
+            # 抽奖球与家族周奖励：只消耗账号已有的免费额度，不购买也不换球。
+            targets = [str(x) for x in (mc.get("medal_selected_ids") or [])
+                       if str(x).strip()] if isinstance(mc.get("medal_selected_ids"), list) else []
+            if not cookie or not targets:
+                pass
+            else:
+                if mc.get("lottery_enable", True):
+                    lot = self._run_lottery(cookie, targets)
+                    result["lottery"] = lot
+                    done += lot.get("done", 0)
+                    fail += lot.get("fail", 0)
+                    skipped += lot.get("skipped", 0)
+                else:
+                    self.log("info", "乐迷抽抽乐开关关着，跳过")
+                if mc.get("redpack_enable", True):
+                    pack = self._run_redpack(cookie, targets)
+                    result["redpack"] = pack
+                    done += pack.get("done", 0)
+                    fail += pack.get("fail", 0)
+                    skipped += pack.get("skipped", 0)
+                else:
+                    self.log("info", "荣誉榜红包开关关着，跳过")
+                family_id = str(mc.get("family_id") or "").strip()
+                if mc.get("family_enable", True):
+                    if family_id:
+                        fam = self._run_family(cookie, targets, family_id)
+                        result["family"] = fam
+                        done += fam.get("done", 0)
+                        fail += fam.get("fail", 0)
+                        skipped += fam.get("skipped", 0)
+                    else:
+                        self.log("info", "家族奖励：还没填家族 ID（家族页分享链接里的 family_id），跳过")
+                else:
+                    self.log("info", "家族奖励开关关着，跳过")
         except Exception as exc:  # noqa: BLE001
             self.log("error", f"出了点意外：{exc}")
             result["error"] = str(exc)
@@ -1074,6 +1115,88 @@ class Task:
                 self.summary = result
                 self.running = False
                 self.done = True
+
+    def _run_lottery(self, cookie: str, medal_ids: list[str]) -> dict:
+        """乐迷抽抽乐：只用已有抽奖球，逐次回读确认。"""
+        from modules.qq_tasks.medal_lottery import LotteryError, play_free_lottery
+        client = MusicClient(cookie)
+        done = fail = skipped = played = 0
+        rows = []
+        for mid in medal_ids:
+            try:
+                result = play_free_lottery(client, mid)
+            except QQError as exc:
+                self.log("warn", f"乐迷抽抽乐 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            except LotteryError as exc:
+                self.log("warn", f"乐迷抽抽乐 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            rows.append({"medal_id": mid, **result})
+            played += result.get("played", 0)
+            if result.get("played"):
+                self.log("success", f"乐迷抽抽乐 {mid}：{result['msg']}")
+                done += 1
+            else:
+                self.log("info", f"乐迷抽抽乐 {mid}：{result['msg']}")
+                skipped += 1
+        return {"ok": fail == 0, "rows": rows, "played": played,
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
+
+    def _run_redpack(self, cookie: str, medal_ids: list[str]) -> dict:
+        """荣誉榜抢红包：只在有剩余次数时抢可抢红包。"""
+        from modules.qq_tasks.red_pack import RedPackError, grab_red_packs
+        client = MusicClient(cookie)
+        done = fail = skipped = total = 0
+        rows = []
+        for mid in medal_ids:
+            try:
+                result = grab_red_packs(client, mid)
+            except (QQError, RedPackError) as exc:
+                self.log("warn", f"荣誉榜红包 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            rows.append({"medal_id": mid, **result})
+            total += len(result.get("grabbed") or [])
+            if result.get("grabbed"):
+                self.log("success", f"荣誉榜红包 {mid}：{result['msg']}")
+                done += 1
+            else:
+                self.log("info", f"荣誉榜红包 {mid}：{result['msg']}")
+                skipped += 1
+        return {"ok": fail == 0, "rows": rows, "grabbed": total,
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
+
+    def _run_family(self, cookie: str, medal_ids: list[str], family_id: str) -> dict:
+        """家族周荣誉值阶梯奖励：按从后往前（高档次优先）领取。"""
+        from modules.qq_tasks.family_rewards import FamilyError, claim_family_rewards
+        client = MusicClient(cookie)
+        done = fail = skipped = 0
+        rows = []
+        for mid in medal_ids:
+            try:
+                result = claim_family_rewards(client, mid, family_id=family_id)
+            except (QQError, FamilyError) as exc:
+                self.log("warn", f"家族奖励 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            rows.append({"medal_id": mid, **result})
+            if result.get("claimed"):
+                self.log("success", f"家族奖励 {mid}：{result['msg']}")
+                done += 1
+            else:
+                self.log("info", f"家族奖励 {mid}：{result['msg']}")
+                skipped += 1
+        return {"ok": fail == 0, "rows": rows, "family_id": family_id,
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
 
     def _run_medals(self, cookie: str, tasks_enable: bool = True, selected=None,
                     medal_ids=None, *, allow_card_draw: bool = False) -> dict:

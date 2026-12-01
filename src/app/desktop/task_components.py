@@ -27,6 +27,7 @@ FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
 RESERVED = {"medal_selected_ids", "medal_task_types", "mission_ids", "medal_task_ids", "auto_all_free"}
 PRIMARY = {
     "/qq": {"sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable", "card_draw_enable",
+            "lottery_enable", "family_enable", "family_id", "redpack_enable",
             "schedule_enabled", "schedule_time"},
     "/kugou": {"platform", "listen_enable", "ad_enable", "medal_enable", "medal_tasks_enable", "auto_all_nonpaid"},
     "/netease-fans": {"artist_name", "collect_enable", "like_note_enable", "like_note_count", "share_enable",
