@@ -379,9 +379,18 @@ class QishuiCoreTests(unittest.TestCase):
         action, queued, _ = worker.jobs.get_nowait()
         self.assertEqual(action, "refresh")
         self.assertEqual(queued["account_id"], "")
-        for invalid in ("checkin", "login", "open", "open-task", "resolve"):
+        for invalid in ("login", "open", "open-task", "resolve"):
             with patch.object(core, "load_config", return_value=config()), self.assertRaises(ValueError):
                 core.start(invalid)
+        # The daily check-in stays available even without a legacy circle
+        # binding; the worker reports the reason instead of blocking startup.
+        with (patch.object(core, "load_config", return_value=config()),
+              patch.object(core, "_WORKER", worker), patch.object(core, "_BUSY", False),
+              patch.object(core, "_LAST_RESULT", None), patch.object(core, "_LAST_RESULT_SCOPE", None)):
+            self.assertTrue(core.start("checkin")["started"])
+        action, queued, _ = worker.jobs.get_nowait()
+        self.assertEqual(action, "checkin")
+        self.assertIn("_circle_checkin_unavailable", queued)
 
     def test_worker_routes_qishui_without_ensuring_a_browser(self):
         worker = core.BrowserWorker()

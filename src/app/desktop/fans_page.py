@@ -657,15 +657,18 @@ class FansPage(QWidget):
         self.import_button.setEnabled(qishui and available)
         self.checkin_button.setText("签到" if qishui else "HTTP 免费签到")
         circle_available = self._circle_checkin.get("available") is True
-        self.checkin_button.setEnabled(available and (circle_available and self._configuration_saved()
-            if qishui else bool(self.circle_url.text().strip())))
+        # The daily check-in is always available. A missing legacy circle
+        # binding is reported by the backend as a readable diagnosis; it must
+        # not silently disable the entry after a Qishui login succeeded.
+        self.checkin_button.setEnabled(available and self._configuration_saved()
+            if qishui else available and bool(self.circle_url.text().strip()))
         selected = self.tasks.currentItem()
         task = self._tasks.get(selected.data(0, Qt.ItemDataRole.UserRole), {}) if selected else {}
         can_open = task.get("can_open_entry", task.get("can_open", True))
         self.manual_button.setEnabled(not qishui and available and bool(task)
                                       and task.get("kind") != "paid" and bool(can_open))
         if qishui:
-            self.entry_note.setText("登录后刷新查看今日任务；签到使用独立粉丝圈会话。")
+            self.entry_note.setText("登录后刷新查看今日任务；签到按钮常开，点击后按独立粉丝圈会话核对今日状态。")
             self.config_note.setText("在任务页点击登录，使用手机号验证码连接汽水任务会话。修改目标或导入本人记录时展开高级设置；圈子认证单独核对。")
             self.limitations.setText("已预设评论、nono 转发和静音听歌；登录后到执行页点开始。")
         else:
@@ -678,8 +681,10 @@ class FansPage(QWidget):
             self.limitations.setText("截图仅供参考；付费任务需本人在客户端处理。")
         self.checkin_button.setToolTip(
             ("设置有未保存修改，请先保存设置。" if not self._configuration_saved() else
-             "使用此前已绑定的原粉丝圈会话签到，结果与汽水音乐任务独立。" if circle_available else
-             self._circle_checkin.get("message") or "没有可用的原粉丝圈绑定会话；汽水扫码不能替代圈子认证。")
+             "签到常开：使用此前已绑定的原粉丝圈会话签到，结果与汽水音乐任务独立。" if circle_available else
+             "签到常开：" + (self._circle_checkin.get("message")
+                 or "没有可用的原粉丝圈绑定会话；汽水扫码不能替代圈子认证。")
+             + " 点击后只核对并说明原因，不会提交签到。")
             if qishui else "仅对已加入圈子且今日明确未签到的账号提交免费签到；提交后复查资料和日历。")
         self._update_comment_ui()
         self._update_share_ui()
@@ -1360,10 +1365,8 @@ class FansPage(QWidget):
         qishui = self.provider.currentData() == "qishui"
         if qishui:
             if action == "checkin":
-                if self._circle_checkin.get("available") is not True:
-                    self._set_status(self._circle_checkin.get("message")
-                        or "没有可用的原粉丝圈绑定会话；汽水扫码不能替代圈子认证。")
-                    return False
+                # Keep the daily entry open; the backend reports a missing
+                # legacy binding as an explicit, non-fatal diagnosis.
                 return True
             if action not in {"refresh", "import-capture"}:
                 self._set_status("请使用汽水专用读取入口，或在执行页明确提交评论和记录分享动作。")
@@ -1619,10 +1622,16 @@ class FansPage(QWidget):
     def checkin(self):
         if not self._guard_action("checkin"):
             return
-        message = ("使用此前已绑定的原粉丝圈会话尝试官方免费签到；汽水扫码会话与其独立，不自动入圈。"
-                   "签到后只复查圈子资料和日历，不代表汽水任务 9997 奖励已确认。现在执行？"
-                   if self.provider.currentData() == "qishui" else
-                   "将为当前已保存的账号和圈子尝试官方免费签到，并重新读取状态确认。不会自动入圈。现在执行？")
+        qishui = self.provider.currentData() == "qishui"
+        if qishui and self._circle_checkin.get("available") is not True:
+            message = ("当前没有可用的原粉丝圈绑定会话。签到入口保持常开，点击后只核对今日条件并说明原因，"
+                       "不会提交签到；绑定恢复后可直接签到。现在执行？")
+        elif qishui:
+            message = ("使用此前已绑定的原粉丝圈会话尝试官方免费签到；汽水扫码会话与其独立，不自动入圈。"
+                       "签到后只复查圈子资料和日历，不代表汽水任务 9997 奖励已确认。现在执行？")
+        else:
+            message = ("将为当前已保存的账号和圈子尝试官方免费签到，并重新读取状态确认。"
+                       "不会自动入圈。现在执行？")
         if QMessageBox.question(self, "免费签到确认", message,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:

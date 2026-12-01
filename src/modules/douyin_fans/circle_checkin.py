@@ -45,11 +45,20 @@ def _context(config):
     return {**binding, "scope": scope}, _NOTICE
 
 
-def pin_config(config):
-    """Pin only the uniquely verified original circle binding before queueing."""
+def pin_config(config, *, required=True):
+    """Pin the uniquely verified circle binding, or record why it is missing.
+
+    The daily check-in stays available even when the historical binding file is
+    gone.  Callers that still require a hard gate (e.g. tests or other flows)
+    keep the original ``required=True`` behaviour; the queued check-in uses
+    ``required=False`` so the worker can return an explicit diagnosis instead
+    of failing before it is started.
+    """
     context, message = _context(config)
     if context is None:
-        raise ValueError(message)
+        if required:
+            raise ValueError(message)
+        return {**config, "_circle_checkin_unavailable": message}
     return {**config, "_circle_checkin_scope": context["scope"]}
 
 
@@ -58,7 +67,21 @@ def public_state(config, receipt=None):
     context, message = _context(config)
     value = {"available": context is not None, "message": message,
              "source": "original_bound_circle_session", "notice": _NOTICE}
-    if (context is None or not isinstance(receipt, dict)
+    if context is None:
+        # Keep the check-in entry permanently usable: surface only the latest
+        # explicit "binding unavailable" diagnosis, never a historical success.
+        if isinstance(receipt, dict):
+            result = receipt.get("result")
+            if (isinstance(result, dict)
+                    and result.get("status") == "circle_binding_unavailable"):
+                value["result"] = copy.deepcopy(result)
+                value["message"] = result.get("message") or message
+                for key in ("checked_at", "observed_date"):
+                    if isinstance(receipt.get(key), str):
+                        value[key] = receipt[key]
+                value["historical"] = value.get("observed_date") != _now().date().isoformat()
+        return value
+    if (not isinstance(receipt, dict)
             or receipt.get("_scope") != context["scope"]):
         return value
     value.update(copy.deepcopy({key: item for key, item in receipt.items()
@@ -92,7 +115,9 @@ def execute(config):
 
     context, message = _context(config)
     expected_scope = config.get("_circle_checkin_scope")
-    if context is None or not expected_scope or context["scope"] != expected_scope:
+    if context is None:
+        return finish("circle_binding_unavailable", message)
+    if not expected_scope or context["scope"] != expected_scope:
         return finish("circle_binding_changed", "原粉丝圈绑定会话已变化或尚未核对，未提交签到。")
     receipt["_scope"] = context["scope"]
 

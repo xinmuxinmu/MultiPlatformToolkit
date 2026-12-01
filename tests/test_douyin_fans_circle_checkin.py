@@ -120,6 +120,53 @@ class CircleCheckinTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.pinned()
 
+    def test_optional_pin_records_missing_binding_without_raising(self):
+        self.config["native_auth_file"] = ""
+        with patch.object(core, "shared_accounts", side_effect=AssertionError("no binding")):
+            pinned = circle_checkin.pin_config(core._effective_config(self.config), required=False)
+        self.assertIn("_circle_checkin_unavailable", pinned)
+        self.assertNotIn("_circle_checkin_scope", pinned)
+
+    def test_execute_without_binding_returns_readable_diagnosis_without_http(self):
+        self.config["native_auth_file"] = ""
+        with patch("modules.douyin_fans.http_client.fetch_circle") as fetch:
+            result = core._perform_qishui(
+                circle_checkin.pin_config(core._effective_config(self.config), required=False),
+                "checkin")
+        fetch.assert_not_called()
+        self.assertEqual(result["status"], "circle_binding_unavailable")
+        self.assertFalse(result["verified"])
+        self.assertIn("原粉丝圈", result["message"])
+        self.assertEqual(self.snapshot()["circle_checkin"]["result"]["status"],
+                         "circle_binding_unavailable")
+
+    def test_public_state_surfaces_only_binding_diagnosis(self):
+        self.config["native_auth_file"] = ""
+        receipt = {"checked_at": "2026-12-02T00:00:00+08:00",
+                   "observed_date": "2026-12-02",
+                   "result": {"status": "circle_binding_unavailable", "verified": False,
+                              "operation": "circle_checkin",
+                              "message": "未配置此前已绑定的原粉丝圈会话。"}}
+        observed = circle_checkin.public_state(self.config, receipt)
+        self.assertFalse(observed["available"])
+        self.assertEqual(observed["result"]["status"], "circle_binding_unavailable")
+        self.assertIn("原粉丝圈", observed["message"])
+        stale = {**receipt, "result": {**receipt["result"], "status": "success", "verified": True}}
+        self.assertNotIn("result", circle_checkin.public_state(self.config, stale))
+
+    def test_start_queues_daily_checkin_without_a_legacy_binding(self):
+        self.config["native_auth_file"] = ""
+        worker = Mock()
+        worker.is_alive.return_value = True
+        worker.jobs = queue.Queue()
+        with (patch.object(core, "_WORKER", worker), patch.object(core, "_BUSY", False),
+              patch.object(core, "_LAST_RESULT", None), patch.object(core, "_LAST_RESULT_SCOPE", None)):
+            self.assertTrue(core.start("checkin")["started"])
+        action, queued, payload = worker.jobs.get_nowait()
+        self.assertEqual(action, "checkin")
+        self.assertIn("_circle_checkin_unavailable", queued)
+        self.assertNotIn("_circle_checkin_scope", queued)
+
     def test_wrong_share_artist_or_untrusted_source_never_sends_credentials(self):
         for key, value in (("music_aid", "999"), ("source", "capture_history"),
                            ("page_path", "unrelated/index"), ("fandom_id", "bad")):

@@ -119,12 +119,13 @@ class DouyinFansDesktopTests(unittest.TestCase):
     def share_selection(self, track_id="7"):
         self.page.qishui_share_track.setCurrentIndex(self.page.qishui_share_track.findData(track_id))
 
-    def test_qishui_hides_douyin_configuration_and_disables_unsupported_entries(self):
+    def test_qishui_hides_douyin_configuration_and_keeps_checkin_open(self):
         self.assertTrue(self.page.circle_url.isHidden())
         self.assertTrue(self.page.accounts.isHidden())
         self.assertEqual(self.page.accounts.count(), 1)
         self.assertTrue(self.page.qr_button.isEnabled())
-        self.assertFalse(self.page.checkin_button.isEnabled())
+        # The daily check-in must stay available even with no legacy binding.
+        self.assertTrue(self.page.checkin_button.isEnabled())
         self.assertFalse(self.page.open_button.isEnabled())
         self.assertFalse(self.page.manual_button.isEnabled())
         self.assertTrue(self.page.refresh_button.isEnabled())
@@ -157,20 +158,22 @@ class DouyinFansDesktopTests(unittest.TestCase):
             self.assertIn(text, message)
         self.assertIn("圈子认证单独核对", self.page.config_note.text())
 
-    def test_qishui_circle_checkin_unavailable_reason_blocks_action_before_confirmation(self):
+    def test_qishui_checkin_stays_open_and_reports_reason_when_binding_unavailable(self):
         for available in (False, None, "true", 1):
             with self.subTest(available=available):
                 value = state()
-                value["circle_checkin"] = {"available": available, "message": "原粉丝圈会话不可用，请重新核对绑定。"}
+                value["circle_checkin"] = {"available": available,
+                                           "message": "原粉丝圈会话不可用，请重新核对绑定。"}
                 self.load(value)
-                self.assertFalse(self.page.checkin_button.isEnabled())
+                self.assertTrue(self.page.checkin_button.isEnabled())
+                self.assertIn("签到常开", self.page.checkin_button.toolTip())
                 self.assertIn("原粉丝圈会话不可用", self.page.checkin_button.toolTip())
-                with patch("app.desktop.fans_page.QMessageBox.question") as confirmation:
-                    self.page.checkin()
-                    self.page.action("checkin")
-                confirmation.assert_not_called()
-                self.assertIn("原粉丝圈会话不可用", self.page.status.text())
-                self.assertEqual(self.posts(), [])
+                with patch("app.desktop.fans_page.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes) as confirmation:
+                    self.page.checkin_button.click()
+                confirmation.assert_called_once()
+                self.assertIn("不会提交签到", confirmation.call_args.args[2])
+                self.assertEqual(self.posts(), [("POST", "/douyin-fans/api/checkin", None)])
 
     def test_qishui_circle_checkin_blocks_busy_and_unsaved_settings_and_honors_cancel(self):
         value = state(session=False)
@@ -266,14 +269,16 @@ class DouyinFansDesktopTests(unittest.TestCase):
     def test_qishui_login_uses_own_dialog_and_unsupported_generic_actions_are_gated(self):
         with patch("app.desktop.fans_page.open_douyin_qr_login") as login, \
                 patch("app.desktop.fans_page.open_qishui_login") as qishui_login, \
-                patch("app.desktop.fans_page.QMessageBox.question") as confirmation:
+                patch("app.desktop.fans_page.QMessageBox.question",
+                      return_value=QMessageBox.StandardButton.No) as confirmation:
             self.page.qr_login()
+            # The daily check-in is always available, but still asks first.
             self.page.checkin()
-            for name in ("login", "open", "resolve", "checkin", "open-task"):
+            for name in ("login", "open", "resolve", "open-task"):
                 self.page.action(name)
         login.assert_not_called()
         qishui_login.assert_called_once_with(self.api, self.page, self.page._qishui_login_saved)
-        confirmation.assert_not_called()
+        self.assertEqual(confirmation.call_count, 1)
         self.assertEqual(self.posts(), [])
 
     def test_unsaved_settings_block_all_actions_without_a_confirmation_dialog(self):

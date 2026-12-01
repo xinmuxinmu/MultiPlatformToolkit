@@ -1274,7 +1274,9 @@ def start(action, task_id="", *, payload=None):
         if action == "checkin":
             from .circle_checkin import pin_config
 
-            config = pin_config(config)
+            # The daily check-in entry stays open. A missing historical binding
+            # is diagnosed by the worker instead of blocking the queue here.
+            config = pin_config(config, required=False)
         elif action != "import-capture":
             if not config.get("qishui_session_file"):
                 raise ValueError("请先保存本机汽水会话文件路径。")
@@ -1331,7 +1333,7 @@ def start(action, task_id="", *, payload=None):
                         "message": ("正在导入本地抓包…" if action == "import-capture" else
                                     "正在核对今日任务并按预设执行评论、转发和静音听歌…"
                                     if action == "qishui-run" else
-                                    "正在使用原粉丝圈绑定会话核对免费签到，随后复查资料和日历…"
+                                    "正在核对今日免费签到条件与圈子状态，绑定不可用时会说明原因…"
                                     if action == "checkin" and config.get("provider") == "qishui" else
                                     "正在只读复查官方听歌进度，不会重新播放或补报…" if action == "qishui-listen-recheck" else
                                     "正在核对授权素材并准备静音实际播放，可随时停止…" if action == "qishui-listen" else
