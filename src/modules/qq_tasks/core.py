@@ -55,10 +55,17 @@ DEFAULT_MUSIC = {"cookie": "", "sign_enable": True, "medal_enable": True,
                  "schedule_enabled": False, "schedule_time": "09:30"}
 
 # 与官方勋章 H5 的跳转逻辑一致：访问成功后，只有明确声明
-# NeedReportCondition 的浏览任务才上报。广告、分享、听歌不能用空上报代替。
+# NeedReportCondition 的浏览任务才上报。广告、听歌不能用空上报代替。
 REPORT_TASK_TYPES = ("page_browsed", "homepage_browsed", "comm_jump",
                      "jump_external_app_singer")
-AUTO_MEDAL_TASK_TYPES = (*REPORT_TASK_TYPES, "medal_praised_singer")
+# 分享类任务没有网页入口，官方客户端的分享面板点击后就是发一次
+# CgiReportCondition（实测 code=0 且任务进度 +1），可逐次上报后回读核对。
+SHARE_TASK_TYPES = ("share_song", "share_medal")
+# 单次执行里每个分享任务最多上报几次，以及两次上报之间的最短间隔。
+SHARE_MAX_REPORTS = 5
+SHARE_REPORT_INTERVAL = 1.6
+
+AUTO_MEDAL_TASK_TYPES = (*REPORT_TASK_TYPES, *SHARE_TASK_TYPES, "medal_praised_singer")
 PAID_TYPE_RE = re.compile(
     r"(?:^buy_|^open_.*vip|supvip|supersubscr|super_subscr|paid|payment|"
     r"^mp_light_activity$|_light_activity_|^song_reward$|^gather_stars_|"
@@ -356,6 +363,15 @@ class MusicClient:
              "MedalID": str(medal_id),
              "ExtInfoStr": str(task.get("ExtInfoStr") or "")})
         return code == 0, code
+
+    def report_share(self, medal_id: str, task: dict) -> tuple[bool, int]:
+        """上报一次分享完成。
+
+        分享类任务（share_song / share_medal）没有网页入口，官方客户端的
+        分享面板点完就是发一次 CgiReportCondition；服务端不校验分享渠道，
+        只按次累加，所以每次都单独上报并由调用方回读进度确认，不批量盲报。
+        """
+        return self.report_task(medal_id, task)
 
     def visit_task(self, task: dict) -> None:
         """仅通过 HTTP 请求真实任务入口，不启动浏览器或本机客户端。"""
@@ -698,12 +714,14 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
         if allow_card_draw and _pool_id(task):
             return "auto", "仅普通卡池使用1次已有抽卡次数；付费卡池或余额不明时跳过"
         return "manual", "需开启“允许使用已有普通抽卡次数”，每任务最多1次，不自动购买"
+    if typ in SHARE_TASK_TYPES:
+        return "auto", "按客户端分享回调逐次上报，每报一次回读进度确认后再报下一次"
     if "watch_ad" in typ or typ.startswith(("mp_reward_light", "second_click_ads")):
-        return "manual", "尚未确认纯 HTTP 的真实广告完成凭证来源"
+        return "manual", "需真实播放激励视频并由广告平台回执，HTTP 无可用完成凭证"
     if "listen" in typ or typ.startswith("song_listening"):
         return "manual", "尚未验证可计入勋章任务的 HTTP 收听记录流程"
     if "share" in typ or typ == "calendar_reminder":
-        return "manual", "尚未验证 HTTP 分享或日历操作的成功凭证"
+        return "manual", "此分享类型在官方客户端没有可复现的网页上报入口"
     if typ == "ai_sing_singer":
         return "manual", "尚未确认免费制作额度、有效音色模型及勋章计入条件"
     if typ == "set_medal_role_ai_player_singer":
@@ -833,6 +851,30 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     raise QQError(f"本次点赞 {got}/{need}，可能没有可点赞对象")
             elif typ == "set_medal_role_ai_player_singer":
                 client.set_free_companion(task)
+            elif typ in SHARE_TASK_TYPES:
+                # 分享按次累加：每次上报后必须回读确认进度增长，才继续下一次。
+                rounds = min(need, SHARE_MAX_REPORTS)
+                sent = 0
+                for n in range(rounds):
+                    ok, code = client.report_share(medal_id, task)
+                    if not ok:
+                        if not sent:
+                            raise QQError(f"分享上报被拒绝（code={code}）")
+                        break
+                    sent += 1
+                    if n + 1 >= rounds:
+                        break
+                    time.sleep(SHARE_REPORT_INTERVAL)
+                    refreshed = client.task_list(medal_id)
+                    last_confirmed_tasks = refreshed
+                    current = next((t for t in refreshed
+                                    if _task_identity(t) == _task_identity(task)), None)
+                    if current is None or _task_done(current):
+                        break
+                    if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
+                        raise QQError("分享上报未计入任务进度，已停止继续上报")
+                    task = current
+                action = {"msg": f"已上报 {sent} 次分享，等待任务进度核对"}
             elif typ == "medal_card_draw_card":
                 client.draw_card(_pool_id(task), allow_existing_chances=allow_card_draw)
             elif typ == "farm_game_plant_fan_flower":

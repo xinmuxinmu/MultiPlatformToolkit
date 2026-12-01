@@ -18,11 +18,14 @@ from urllib.parse import parse_qs, urlsplit
 
 _ENTRY = "https://game.y.qq.com/tmegames/web_pages/qm_tonglou/index.html"
 _BASE = "https://mapi.y.qq.com/build_tower.BuildTowerApi/"
+# 2026-12 发版：入口引用改为 103203/b115f7cd，同步核对了计分表
+# (perfect15/good8/warning5/miss0)、判定线 (0.9/0.7/0.6) 与
+# TowerStatus(normal=0/collapse=1)，与本模块实现一致。
 _ASSETS = (
-    ("js/index.web.103411.e1917548.js",
-     "7bf4231fc9ffd2c1ff3e3bb2afa60d02330994dabd1d6ef27cd2d7f731b15310"),
-    ("index.web.43fa639f.css",
-     "cf1175c47ee660d98c40e529925308a1a1ec8b461927f7417912b07f4e5c0bf1"),
+    ("js/index.web.103203.b115f7cd.js",
+     "8d50f9eb5beae5b4f0089a38194272e217704b8f3a5289d645346f2e388ce381"),
+    ("index.web.2f1b0198.css",
+     "690969b425cbc10a6860de9d04b133bc9093729cc28ec98821b40cdc15d3c913"),
 )
 _SCORES = {"perfect": 15, "good": 8, "warning": 5, "miss": 0}
 

@@ -35,6 +35,7 @@ def client_for(before, after=None):
     client = Mock()
     client.task_list.side_effect = [deepcopy(before), deepcopy(before if after is None else after)]
     client.report_task.return_value = (True, 0)
+    client.report_share.return_value = (True, 0)
     return client
 
 
@@ -143,6 +144,42 @@ class TaskRoutingTests(unittest.TestCase):
                 self.assertEqual(result["auto"], 0)
                 self.assertEqual(len(result["manual"]), 1)
 
+    def test_share_tasks_report_once_per_confirmed_progress(self):
+        for kind in ("share_song", "share_medal"):
+            with self.subTest(kind=kind):
+                before = task(kind, BtnJumpURL="", TotalTimes=3, NeedReportCondition=0)
+                self.assertEqual(core._task_capability(before)[0], "auto")
+                steps = [[deepcopy(before)]]
+                for n in (1, 2):
+                    steps.append([{**deepcopy(before), "AchievedTimes": n}])
+                steps.append([{**deepcopy(before), "AchievedTimes": 3, "Status": 2}])
+                client = client_for([before])
+                client.task_list.side_effect = steps
+                out = core.complete_medal_tasks(client, "1")
+                self.assertEqual(client.report_share.call_count, 3)
+                client.visit_task.assert_not_called()
+                client.report_task.assert_not_called()
+                self.assertEqual(out["auto"], 1)
+                self.assertTrue(out["tasks"][0]["done"])
+
+    def test_share_report_stops_when_progress_does_not_move(self):
+        before = task("share_song", BtnJumpURL="", TotalTimes=3, NeedReportCondition=0)
+        client = client_for([before])
+        client.task_list.side_effect = [[deepcopy(before)] for _ in range(4)]
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual(client.report_share.call_count, 1)
+        self.assertEqual(out["auto"], 0)
+        self.assertEqual(len(out["failed"]), 1)
+
+    def test_rejected_share_report_is_not_retried(self):
+        before = task("share_medal", BtnJumpURL="", TotalTimes=3, NeedReportCondition=0)
+        client = client_for([before])
+        client.report_share.return_value = (False, 20555)
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual(client.report_share.call_count, 1)
+        self.assertEqual(out["auto"], 0)
+        self.assertEqual(len(out["failed"]), 1)
+
     def test_failed_readback_never_invents_completed_status(self):
         before = task("set_medal_role_ai_player_singer", BtnJumpURL=COMPANION_URL)
         client = client_for([before])
@@ -154,13 +191,14 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertTrue(out["verify_error"])
 
     def test_manual_and_paid_tasks_cannot_be_promoted_by_report_flag(self):
-        kinds = ["watch_ads", "listen_song", "share_song", "calendar_reminder",
+        kinds = ["watch_ads", "listen_song", "calendar_reminder",
                  "farm_game_plant_fan_flower", "mini_game_singer", "ai_sing_singer",
                  "buy_product_singer"]
         before = [task(kind) for kind in kinds]
         client = client_for(before)
         core.complete_medal_tasks(client, "1")
         client.report_task.assert_not_called()
+        client.report_share.assert_not_called()
         client.visit_task.assert_not_called()
         client.play_http_game.assert_not_called()
         client.grow_free_fan_flowers.assert_not_called()
