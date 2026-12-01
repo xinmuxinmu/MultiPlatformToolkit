@@ -15,11 +15,15 @@ html{--task-accent:var(--mp-accent);--task-accent-fg:var(--mp-on-accent)}
 .card-head .nm{font-size:15px;font-weight:650;flex:1;min-width:0}
 .desc{font-size:12.5px;color:var(--mp-muted);line-height:1.6}
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.row input[type=text]{flex:1;min-width:120px}
+.row input[type=text],.row input[type=password]{flex:1;min-width:120px}
 .card-actions{display:flex;align-items:center;gap:10px;margin-top:auto}
 .card-actions .btn-main{margin-left:auto}
 .hint{font-size:11.5px;color:var(--mp-muted)}
 .hint.bad{color:var(--mp-warn)}
+.xingchi-accounts{display:flex;flex-direction:column;gap:8px}
+.xingchi-account{padding:9px 10px;border:1px solid var(--mp-border);border-radius:8px}
+.xingchi-account .account-name{flex:1;min-width:100px;word-break:break-word}
+.xingchi-account .hint{margin-top:5px;word-break:break-word}
 .line .msg{word-break:break-word;min-width:0}
 header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;margin:-10px 0 14px;
   box-shadow:0 8px 18px -16px rgba(0,0,0,.6)}
@@ -30,7 +34,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
   <header>
     <div>
       <h1><span class="dot"></span>AI 工具签到</h1>
-      <div class="sub">Trae CN · Qoder · WorkBuddy · 豆包 · MiniMax · DuMate · LobsterAI　通过 HTTP 签到、本地读取或解密登录态；不打开平台界面或浏览器</div>
+      <div class="sub">Trae CN · Qoder · WorkBuddy · 豆包 · MiniMax · DuMate · LobsterAI · 星驰 API　通过 HTTP 签到，使用本机登录态或保存的网页登录令牌</div>
     </div>
     <div class="actions">
       <button class="btn-ghost" id="btnKeepalive">续期登录态</button>
@@ -60,8 +64,8 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
     </div>
     <div class="logs" id="logs"><div class="empty">点上面的「签到」开始</div></div>
     <div class="note">
-      凭据与配置存在 <code id="cfgPath">data/ai_checkin/config.json</code>，多账号凭据在 <code>data/ai_checkin/auths</code>，
-      仅保存配置、运行状态与日志；平台登录态只从本机读取。
+      凭据与配置存在 <code id="cfgPath">data/ai_checkin/config.json</code>，星驰多账号凭据在 <code>data/ai_checkin/xingchi_accounts.json</code>，其他客户端账号在 <code>data/ai_checkin/auths</code>，
+      凭据保存在本机，请勿将令牌发送到聊天中；签到日志不记录令牌。
     </div>
   </div>
 </div>
@@ -69,7 +73,10 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
 <script>
 (function () {
   'use strict';
-  var state = { platforms: [], clients: {}, config: { platforms: {} }, seq: 0, timer: 0 };
+  var state = { platforms: [], clients: {}, config: { platforms: {} }, credentialBaseline: {},
+                seq: 0, timer: 0, taskBusy: false, login: {}, loginTimer: 0, loginEpoch: 0,
+                loginRequest: false, loginPollPending: false, xingchi_accounts: [], accountPending: {} };
+  var xingchiCredentials = ['xingchi_token', 'xingchi_refresh_token'];
   var $ = function (id) { return document.getElementById(id); };
   if (location.search.indexOf('embed=1') >= 0) document.body.classList.add('embed');
 
@@ -113,7 +120,26 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
     box.innerHTML = state.platforms.map(function (p) {
       var enabled = !!state.config.platforms[p.id];
       var cred = '';
-      if (p.cred === 'token') {
+      if (p.id === 'xingchi') {
+        cred = '<div class="row"><a class="btn-ghost" href="https://api.xingchiapi.com/login?redirect=/dashboard" target="_blank" rel="noopener noreferrer">常用浏览器登录</a>' +
+               '<button class="btn-ghost" type="button" data-xingchi-login>独立窗口登录</button>' +
+               '<button class="btn-ghost" type="button" data-xingchi-cancel hidden>取消登录</button></div>' +
+               '<div class="hint">独立窗口遇到验证失败时，请用常用浏览器登录，再从下方导入账号。可依次添加多个账号。</div>' +
+               '<div class="hint" id="xingchiLoginStatus" role="status">在官网窗口登录，成功后自动添加账号。</div>' +
+               '<div class="xingchi-accounts" id="xingchiAccounts"></div>' +
+               '<details><summary class="hint">从常用浏览器导入账号（支持多账号）</summary>' +
+               '<div class="hint">登录官网后按 F12 → 应用/Application → 本地存储/Local Storage → https://api.xingchiapi.com，复制 auth_token 和可选 refresh_token，在本机填写。</div>' +
+               '<div class="row"><input id="xingchiImportToken" type="password" autocomplete="off" placeholder="auth_token（必填）" aria-label="导入账号的 auth_token"></div>' +
+               '<div class="row"><input id="xingchiImportRefresh" type="password" autocomplete="off" placeholder="refresh_token（可选，用于续期）" aria-label="导入账号的 refresh_token"></div>' +
+               '<div class="row"><button class="btn-ghost" type="button" data-xingchi-import>验证并导入账号</button></div>' +
+               '<div class="hint">验证成功后添加到账号列表；同一账号会更新登录态，不修改其他账号。</div></details>' +
+               '<details><summary class="hint">手动填写登录凭据（可选）</summary>' +
+               '<div class="row"><input type="password" autocomplete="off" data-cred="xingchi_token" value="' +
+               esc(state.config.xingchi_token || '') + '" placeholder="网页 auth_token（不是 API 密钥）"></div>' +
+               '<div class="row"><input type="password" autocomplete="off" data-cred="xingchi_refresh_token" value="' +
+               esc(state.config.xingchi_refresh_token || '') + '" placeholder="网页 refresh_token（可选，用于续期）"></div>' +
+               '<div class="hint">未添加账号时使用；添加账号后以账号列表为准。可填写官网本地存储中的 auth_token 和 refresh_token。</div></details>';
+      } else if (p.cred === 'token') {
         var key = p.id === 'qoder_cn' ? 'qoder_cn_token' : 'qoder_token';
         var val = state.config[key] || '';
         cred = '<div class="row"><input type="text" data-cred="' + key + '" value="' + esc(val) +
@@ -139,6 +165,73 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
     box.querySelectorAll('[data-run]').forEach(function (btn) {
       btn.addEventListener('click', function () { run([btn.getAttribute('data-run')], false); });
     });
+    box.querySelectorAll('[data-xingchi-login]').forEach(function (btn) {
+      btn.addEventListener('click', startXingchiLogin);
+    });
+    box.querySelectorAll('[data-xingchi-cancel]').forEach(function (btn) {
+      btn.addEventListener('click', cancelXingchiLogin);
+    });
+    box.querySelectorAll('[data-xingchi-import]').forEach(function (btn) {
+      btn.addEventListener('click', startXingchiImport);
+    });
+    renderXingchiAccounts();
+    showXingchiLogin(state.login);
+  }
+
+  function setXingchiAccounts(accounts) {
+    state.xingchi_accounts = (Array.isArray(accounts) ? accounts : []).filter(function (account) {
+      return account && account.id;
+    }).map(function (account) {
+      return { id: String(account.id), name: String(account.name || '星驰账号'), enabled: !!account.enabled,
+               status: String(account.status || ''), message: String(account.message || ''), at: String(account.at || '') };
+    });
+    renderXingchiAccounts();
+  }
+
+  function renderXingchiAccounts() {
+    var box = $('xingchiAccounts');
+    if (!box) return;
+    var labels = { success: '已签到', already: '今日已签', failed: '执行失败', skipped: '已跳过' };
+    box.innerHTML = state.xingchi_accounts.length ? state.xingchi_accounts.map(function (account) {
+      var details = [labels[account.status] || account.status, account.at, account.message].filter(Boolean).join(' · ');
+      return '<div class="xingchi-account"><div class="row"><label><input type="checkbox" data-xingchi-enabled="' +
+        esc(account.id) + '"' + (account.enabled ? ' checked' : '') + '> 启用</label>' +
+        '<span class="account-name">' + esc(account.name) + '</span>' +
+        '<button class="btn-ghost btn-sm" type="button" data-xingchi-remove="' + esc(account.id) + '">删除</button></div>' +
+        (details ? '<div class="hint">' + esc(details) + '</div>' : '') + '</div>';
+    }).join('') : '<div class="hint">尚未添加星驰账号，点击上方按钮登录后自动保存。</div>';
+    box.querySelectorAll('[data-xingchi-enabled]').forEach(function (input) {
+      input.addEventListener('change', function () {
+        changeXingchiAccount(input.getAttribute('data-xingchi-enabled'), input.checked);
+      });
+    });
+    box.querySelectorAll('[data-xingchi-remove]').forEach(function (button) {
+      button.addEventListener('click', function () { changeXingchiAccount(button.getAttribute('data-xingchi-remove')); });
+    });
+    setBusy(state.taskBusy);
+  }
+
+  function changeXingchiAccount(id, enabled) {
+    if (state.taskBusy || loginActive() || state.accountPending[id]) return;
+    state.accountPending[id] = true;
+    setBusy(state.taskBusy);
+    var options = { method: enabled === undefined ? 'DELETE' : 'POST' };
+    if (enabled !== undefined) {
+      options.headers = { 'Content-Type': 'application/json' };
+      options.body = JSON.stringify({ enabled: !!enabled });
+    }
+    return fetch('/ai-checkin/api/xingchi-accounts/' + encodeURIComponent(id), options)
+      .then(function (r) { return r.json(); }).then(function (data) {
+        if (!data.ok) throw new Error('Account update failed');
+        setXingchiAccounts(data.xingchi_accounts || []);
+        toast(enabled === undefined ? '星驰账号已删除' : '星驰账号启用状态已保存', 'ok');
+      }).catch(function () {
+        renderXingchiAccounts();
+        toast('星驰账号更新失败，请重试', 'err');
+      }).finally(function () {
+        delete state.accountPending[id];
+        setBusy(state.taskBusy);
+      });
   }
 
   function collect() {
@@ -152,7 +245,12 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       time: ($('schedTime').value || '').trim()
     };
     document.querySelectorAll('[data-cred]').forEach(function (el) {
-      payload[el.getAttribute('data-cred')] = el.value.trim();
+      var key = el.getAttribute('data-cred');
+      var value = el.value.trim();
+      // A background task may rotate saved tokens while this page stays open.
+      if (xingchiCredentials.indexOf(key) >= 0 &&
+          value === String(state.credentialBaseline[key] || '').trim()) return;
+      payload[key] = value;
     });
     return payload;
   }
@@ -164,12 +262,20 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
         state.platforms = d.platforms || [];
         state.clients = d.clients || {};
         state.config = d.config || { platforms: {} };
+        setXingchiAccounts(d.xingchi_accounts || []);
+        xingchiCredentials.forEach(function (key) {
+          state.credentialBaseline[key] = String(state.config[key] || '');
+        });
         $('cfgPath').textContent = d.config_path || 'data/ai_checkin/config.json';
         render();
         var sched = d.config.schedule || {};
         $('schedEnabled').checked = !!sched.enabled;
         $('schedTime').value = sched.time || '10:20';
         fillLast(d.state);
+        showXingchiLogin(d.xingchi_login || {});
+        setBusy(state.taskBusy || !!d.running);
+        if (d.running) { clearTimeout(state.timer); poll(); }
+        if (loginActive()) scheduleLoginPoll();
       });
   }
 
@@ -187,9 +293,21 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
   }
 
   function refreshState() {
-    fetch('/ai-checkin/api/state', { cache: 'no-store' })
+    return fetch('/ai-checkin/api/state', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
-      .then(function (d) { fillLast(d.state); })
+      .then(function (d) {
+        fillLast(d.state);
+        setXingchiAccounts(d.xingchi_accounts || []);
+        xingchiCredentials.forEach(function (key) {
+          if (!d.config || !Object.prototype.hasOwnProperty.call(d.config, key)) return;
+          var value = String(d.config[key] || '');
+          var input = document.querySelector('[data-cred="' + key + '"]');
+          // Preserve edits made while the task was running.
+          if (input && input.value === state.credentialBaseline[key]) input.value = value;
+          state.config[key] = value;
+          state.credentialBaseline[key] = value;
+        });
+      })
       .catch(function () {});
   }
 
@@ -198,8 +316,12 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(collect())
     }).then(function (r) { return r.json(); }).then(function (d) {
-      if (d.ok) { toast('已保存', 'ok'); return load(); }
+      if (d.ok) { toast('已保存', 'ok'); return load().then(function () { return true; }); }
       toast(d.error || '保存失败', 'err');
+      return false;
+    }).catch(function () {
+      toast('保存失败，请检查连接后重试', 'err');
+      return false;
     });
   }
 
@@ -234,8 +356,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
           setBusy(true);
           state.timer = setTimeout(poll, 900);
         } else if (d.done) {
-          setBusy(false);
-          refreshState();
+          refreshState().then(function () { setBusy(false); });
           if (d.summary && d.summary.ok !== undefined) {
             addLog({ t: '', l: 'finish', p: '', m: '完成：成功 ' + d.summary.ok + '，失败 ' + d.summary.fail + '，跳过 ' + d.summary.skip }, true);
           }
@@ -250,12 +371,154 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
   }
 
   function setBusy(busy) {
-    ['btnAll', 'btnDry', 'btnKeepalive'].forEach(function (id) { $(id).disabled = busy; });
+    state.taskBusy = busy;
+    busy = busy || loginActive() || state.loginRequest;
+    ['btnAll', 'btnDry', 'btnKeepalive', 'btnSave'].forEach(function (id) { $(id).disabled = busy; });
     document.querySelectorAll('[data-run]').forEach(function (b) { b.disabled = busy; });
+    document.querySelectorAll('[data-xingchi-login]').forEach(function (b) { b.disabled = busy; });
+    document.querySelectorAll('[data-xingchi-import]').forEach(function (b) { b.disabled = busy; });
+    ['xingchiImportToken', 'xingchiImportRefresh'].forEach(function (id) {
+      var input = $(id);
+      if (input) input.disabled = busy;
+    });
+    ['data-xingchi-enabled', 'data-xingchi-remove'].forEach(function (attribute) {
+      document.querySelectorAll('[' + attribute + ']').forEach(function (control) {
+        control.disabled = busy || !!state.accountPending[control.getAttribute(attribute)];
+      });
+    });
+    document.querySelectorAll('[data-xingchi-cancel]').forEach(function (button) {
+      button.disabled = state.loginRequest;
+    });
+    xingchiCredentials.forEach(function (key) {
+      var input = document.querySelector('[data-cred="' + key + '"]');
+      if (input) input.disabled = loginActive();
+    });
+  }
+
+  function loginActive() {
+    return ['launching', 'waiting', 'verifying'].indexOf(state.login.stage) >= 0;
+  }
+
+  function showXingchiLogin(data) {
+    state.login = data || {};
+    var message = $('xingchiLoginStatus');
+    if (message) message.textContent = state.login.msg || '在官网窗口登录，成功后自动添加账号。';
+    document.querySelectorAll('[data-xingchi-cancel]').forEach(function (button) {
+      button.hidden = !loginActive();
+    });
+    setBusy(state.taskBusy);
+  }
+
+  function scheduleLoginPoll() {
+    clearTimeout(state.loginTimer);
+    var epoch = state.loginEpoch;
+    state.loginTimer = setTimeout(function () { if (epoch === state.loginEpoch) pollXingchiLogin(); }, 1200);
+  }
+
+  function pollXingchiLogin() {
+    clearTimeout(state.loginTimer);
+    if (state.loginPollPending || state.loginRequest) {
+      if (loginActive()) scheduleLoginPoll();
+      return;
+    }
+    var epoch = state.loginEpoch;
+    state.loginPollPending = true;
+    return fetch('/ai-checkin/api/xingchi-login/status', { cache: 'no-store' })
+      .then(function (r) { return r.json(); }).then(function (data) {
+        if (epoch !== state.loginEpoch) return;
+        showXingchiLogin(data);
+        if (loginActive()) { scheduleLoginPoll(); return; }
+        if (data.stage === 'success') {
+          return refreshState().then(function () { toast(data.msg || '星驰账号已添加', 'ok'); });
+        }
+      }).catch(function () { if (epoch === state.loginEpoch) scheduleLoginPoll(); })
+      .finally(function () { state.loginPollPending = false; });
+  }
+
+  function startXingchiLogin() {
+    if (loginActive() || state.taskBusy || state.loginRequest) return;
+    var epoch = ++state.loginEpoch;
+    clearTimeout(state.loginTimer);
+    state.loginRequest = true;
+    showXingchiLogin({ stage: 'launching', msg: '正在打开星驰官网登录窗口…' });
+    return fetch('/ai-checkin/api/xingchi-login', { method: 'POST' })
+      .then(function (r) { return r.json(); }).then(function (data) {
+        if (epoch !== state.loginEpoch) return;
+        showXingchiLogin(data);
+        if (loginActive()) { scheduleLoginPoll(); return; }
+        if (data.ok && data.stage === 'success') return refreshState();
+        if (!data.ok) toast(data.msg || '登录未能启动', 'err');
+      }).catch(function () {
+        if (epoch !== state.loginEpoch) return;
+        toast('暂时无法读取登录状态，正在重新检查', 'err');
+        scheduleLoginPoll();
+      }).finally(function () {
+        if (epoch === state.loginEpoch) { state.loginRequest = false; setBusy(state.taskBusy); }
+      });
+  }
+
+  function startXingchiImport() {
+    if (state.taskBusy || loginActive() || state.loginRequest) return;
+    var tokenInput = $('xingchiImportToken'), refreshInput = $('xingchiImportRefresh');
+    if (!tokenInput || !tokenInput.value.trim()) { toast('请填写官网本地存储中的 auth_token', 'err'); return; }
+    var payload = { auth_token: tokenInput.value, refresh_token: refreshInput ? refreshInput.value : '' };
+    tokenInput.value = '';
+    if (refreshInput) refreshInput.value = '';
+    var epoch = ++state.loginEpoch;
+    clearTimeout(state.loginTimer);
+    state.loginRequest = true;
+    showXingchiLogin({ stage: 'verifying', msg: '正在核实导入的星驰登录状态…' });
+    return fetch('/ai-checkin/api/xingchi-import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      if (epoch !== state.loginEpoch) return;
+      showXingchiLogin(data);
+      if (loginActive()) { scheduleLoginPoll(); return; }
+      if (data.ok && data.stage === 'success') return refreshState();
+      if (!data.ok) toast(data.msg || '账号导入未启动', 'err');
+    }).catch(function () {
+      if (epoch !== state.loginEpoch) return;
+      toast('暂时无法读取导入状态，正在重新检查', 'err');
+      scheduleLoginPoll();
+    }).finally(function () {
+      if (epoch === state.loginEpoch) { state.loginRequest = false; setBusy(state.taskBusy); }
+    });
+  }
+
+  function cancelXingchiLogin() {
+    if (!loginActive() || state.loginRequest) return;
+    var epoch = ++state.loginEpoch;
+    clearTimeout(state.loginTimer);
+    state.loginRequest = true;
+    setBusy(state.taskBusy);
+    return fetch('/ai-checkin/api/xingchi-login/cancel', { method: 'POST' })
+      .then(function (r) { return r.json(); }).then(function (data) {
+        if (epoch !== state.loginEpoch) return;
+        clearTimeout(state.loginTimer);
+        showXingchiLogin(data);
+        if (loginActive()) { scheduleLoginPoll(); return; }
+        if (data.stage === 'success') return refreshState();
+      }).catch(function () {
+        if (epoch !== state.loginEpoch) return;
+        toast('取消请求未完成，正在重新检查登录状态', 'err');
+        scheduleLoginPoll();
+      }).finally(function () {
+        if (epoch === state.loginEpoch) { state.loginRequest = false; setBusy(state.taskBusy); }
+      });
   }
 
   function run(targets, dry) {
+    if (loginActive()) { toast('请完成或取消星驰登录后再签到', 'err'); return; }
+    if (state.taskBusy || state.loginRequest) return;
     if (!targets.length) { toast('没有启用的平台', 'err'); return; }
+    setBusy(true);
+    return save().then(function (saved) {
+      if (!saved) { setBusy(false); return; }
+      startRun(targets, dry);
+    });
+  }
+
+  function startRun(targets, dry) {
     setBusy(true);
     targets.forEach(function (id) { setChip(id, '排队中', 'wait'); });
     $('logStat').textContent = dry ? '预览中…' : '运行中…';
@@ -273,6 +536,9 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       }
       clearTimeout(state.timer);
       poll();
+    }).catch(function () {
+      setBusy(false);
+      toast('启动失败，请检查连接后重试', 'err');
     });
   }
 
@@ -284,7 +550,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
     return ids;
   }
 
-  $('btnAll').addEventListener('click', function () { save().then(function () { run(enabledIds(), false); }); });
+  $('btnAll').addEventListener('click', function () { run(enabledIds(), false); });
   $('btnDry').addEventListener('click', function () { run(enabledIds(), true); });
   $('btnSave').addEventListener('click', save);
   $('btnKeepalive').addEventListener('click', function () {

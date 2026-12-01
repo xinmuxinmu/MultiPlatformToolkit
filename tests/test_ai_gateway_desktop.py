@@ -186,6 +186,37 @@ class GatewayDesktopTests(unittest.TestCase):
         self.page.models.setCurrentItem(self.page.models.topLevelItem(1))
         self.assertEqual(self.page.model_id.text(), "trae/Doubao-Seed-Code")
 
+    def test_named_catalog_models_are_searchable_and_keep_full_id_in_requests(self):
+        self.api.info["models"][1]["name"] = "豆包专业模型"
+        self.page.load_models()
+        item = self.page.models.topLevelItem(1)
+        self.assertEqual(item.text(1), "豆包专业模型")
+        self.page.model_search.setText("豆包专业")
+        self.assertFalse(item.isHidden())
+        self.assertTrue(self.page.models.topLevelItem(0).isHidden())
+        self.page.models.setCurrentItem(item)
+        self.assertIn("豆包专业模型", self.page.model_picker.currentText())
+        self.assertIn("trae/Doubao-Seed-Code", self.page.model_picker.currentText())
+        self.page.copy_request_json()
+        self.assertEqual(json.loads(self.application.clipboard().text())["model"], "trae/Doubao-Seed-Code")
+        self.page.model_search.setText("trae cn")
+        self.assertFalse(item.isHidden())
+
+    def test_doubao_history_support_is_not_labeled_single_user_only(self):
+        providers = deepcopy(STATE["providers"]) + [
+            {"id": "doubao", "name": "豆包",
+             "capabilities": {"chat": True, "tools_supported": False,
+                              "api_formats": ["openai-chat-completions"]}}]
+        self.api.info = build_connection_info(STATE["base_url"], providers, STATE["accounts"],
+                                               MODELS + [{"id": "doubao/doubao", "name": "豆包默认"}])
+        self.page.load_models()
+        item = self.page.models.topLevelItem(3)
+        self.assertEqual(item.text(0), "doubao/doubao")
+        self.assertEqual(item.text(2), "豆包")
+        self.assertIn("OpenAI", item.text(3))
+        self.assertEqual(item.text(4), "纯文本上下文；不适合 Agent")
+        self.assertEqual(self.page.models.topLevelItem(1).text(4), "仅单条 user；不适合 Agent")
+
     def test_copy_guide_explains_full_url_and_does_not_read_or_contain_key(self):
         self.select("workbuddy/deepseek-v4.1-flash")
         self.page.copy_connection_guide()

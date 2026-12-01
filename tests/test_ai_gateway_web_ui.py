@@ -273,6 +273,20 @@ assert.equal(clipboard.at(-1),'explicitly-requested-test-key');
 assert(!Object.values(ids).map(texts).join(' ').includes('explicitly-requested-test-key'));
 ''')
 
+    def test_named_models_render_as_text_and_search_copy_and_requests_keep_full_ids(self):
+        self.run_js(r'''
+fixture.models[1].name='豆包专业模型 <img src=x onerror=boom>';await run('loadConnection()');
+get('modelSearch').value='豆包专业';get('modelSearch').oninput();
+assert.equal(get('modelRows').children.length,1);
+assert(texts(get('modelRows')).includes(fixture.models[1].name));
+assert.equal(get('exampleModel').children[0].textContent,fixture.models[1].name+' · kimi/alpha');
+assert.equal(get('exampleModel').value,'kimi/alpha');
+assert.equal(run('exampleRequest()').body.model,'kimi/alpha');
+await get('copyModel').onclick();assert.equal(clipboard.at(-1),'kimi/alpha');
+await get('copyExample').onclick();assert.equal(JSON.parse(clipboard.at(-1)).model,'kimi/alpha');
+assert.equal(keyRequests().length,1);
+''')
+
     def test_export_preserves_legacy_fields_and_adds_connection_metadata(self):
         self.run_js(r'''
 assert.equal(keyRequests().length,1);await get('export').onclick();

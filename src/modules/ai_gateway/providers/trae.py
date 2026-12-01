@@ -13,6 +13,7 @@ import uuid
 import requests
 
 from modules.ai_gateway.base import GatewayError
+from modules.ai_gateway.client_compat import ignored_parameters, validate_client_options
 
 ORIGIN = "https://api.trae.cn"
 CHAT_ORIGIN = "https://trae-api-cn.mchost.guru"
@@ -59,6 +60,7 @@ def _checkin_adapter():
 class TraeProvider:
     id = "trae"
     name = "Trae CN"
+    ignored_parameters = staticmethod(ignored_parameters)
     capabilities = dict(
         login=False, local_import=True, chat=True, checkin=True,
         reason="支持 Trae CN 本地登录态导入、模型目录及单轮纯文本聊天；暂不支持 system、历史消息、工具和多模态",
@@ -196,9 +198,7 @@ class TraeProvider:
     def _prepare(payload):
         if not isinstance(payload, dict):
             raise GatewayError("Trae CN 请求格式无效", 400, "invalid_request")
-        if set(payload) - {"model", "messages", "stream", "n"}:
-            raise GatewayError("Trae CN 仅支持纯文本 messages、model、stream 和 n=1",
-                               400, "unsupported_parameter")
+        validate_client_options(payload, "Trae CN", {"model", "messages", "stream", "n"})
         if (not isinstance(payload.get("n", 1), int) or isinstance(payload.get("n", 1), bool)
                 or payload.get("n", 1) != 1
                 or not isinstance(payload.get("stream", True), bool)):
@@ -211,14 +211,23 @@ class TraeProvider:
             raise GatewayError("Trae CN 当前仅支持一条 user 纯文本消息", 400, "unsupported_messages")
         message = messages[0]
         if (not isinstance(message, dict) or set(message) - {"role", "content"}
-                or message.get("role") != "user"
-                or not isinstance(message.get("content"), str)):
+                or message.get("role") != "user"):
             raise GatewayError("Trae CN 当前仅支持一条 user 纯文本消息",
                                400, "unsupported_messages")
-        if not message["content"].strip():
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list) and all(isinstance(block, dict) and block.get("type") == "text"
+                and isinstance(block.get("text"), str) and set(block) <= {"type", "text"}
+                for block in content):
+            text = "\n".join(block["text"] for block in content)
+        else:
+            raise GatewayError("Trae CN 当前仅支持一条 user 纯文本消息",
+                               400, "unsupported_messages")
+        if not text.strip():
             raise GatewayError("Trae CN 需要非空用户消息", 400, "invalid_messages")
         return model, [{"role": "user",
-                        "content": [{"type": "text", "text": message["content"]}]}]
+                        "content": [{"type": "text", "text": text}]}]
 
     @staticmethod
     def _events(response):

@@ -1,4 +1,5 @@
 import base64
+import copy
 import json
 import sys
 import unittest
@@ -328,15 +329,25 @@ class TraeChatTests(unittest.TestCase):
         self.assertFalse(stream.closed)
 
     def test_unverified_parameters_and_non_text_messages_reject_before_network(self):
-        changes = [{"n": 2}, {"n": True}, {"n": 1.0}, {"stream": "yes"}, {"tools": []},
-                   {"temperature": 0.1}, {"messages": []},
+        changes = [{"n": 2}, {"n": True}, {"n": 1.0}, {"stream": "yes"},
+                   {"tools": [{"type": "function", "function": {"name": "secret-tool"}}]},
+                   {"functions": [{"name": "secret-tool"}]}, {"tool_choice": "auto"},
+                   {"parallel_tool_calls": True}, {"logprobs": True}, {"stop": ["secret-stop"]},
+                   {"response_format": {"type": "json_object"}}, {"temperature": True},
+                   {"temperature": 3}, {"top_p": -0.1}, {"max_tokens": 0}, {"max_tokens": 1.5},
+                   {"stream_options": {"include_usage": "true"}}, {"stream_options": []},
+                   {"stream_options": {"unknown": True}}, {"unknown": None}, {"messages": []},
                    {"messages": [{"role": "tool", "content": "hi"}]},
-                   {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]},
+                   {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image"}}]}]},
+                   {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "extra": True}]}]},
+                   {"messages": [{"role": "user", "content": []}]},
                    {"messages": [{"role": "assistant", "content": "hi"}]},
                    {"messages": [{"role": "system", "content": "hi"}]},
                    {"messages": [{"role": "user", "content": "hi"},
                                  {"role": "user", "content": "again"}]},
                    {"messages": [{"role": "user", "content": "hi", "name": "extra"}]},
+                   {"messages": [{"role": "user", "content": "hi", "tool_calls": []}]},
+                   {"messages": [{"role": "user", "content": "hi", "tool_calls": None}]},
                    {"messages": [{"role": "user", "content": " "}]},
                    {"encrypted_model_params": "client-override"}]
         for change in changes:
@@ -345,6 +356,40 @@ class TraeChatTests(unittest.TestCase):
                 with self.assertRaises(GatewayError):
                     list(TraeProvider(http).chat(self.credential, dict(self.payload, **change)))
                 self.assertEqual(http.calls, [])
+
+    def test_client_default_options_are_accepted_and_generation_hints_are_disclosed(self):
+        defaults = {"stream": False, "n": 1, "temperature": 0.7, "top_p": 1,
+                    "max_tokens": 128, "max_completion_tokens": 256, "seed": -1,
+                    "frequency_penalty": 0, "presence_penalty": 0,
+                    "tools": [], "functions": [], "tool_choice": "none",
+                    "function_call": "none", "parallel_tool_calls": False, "logprobs": False,
+                    "stop": [], "response_format": {"type": "text"},
+                    "stream_options": {"include_usage": True}}
+        payload = dict(self.payload, **defaults)
+        before = copy.deepcopy(payload)
+        provider, http, catalog, stream = self.adapter([
+            ("output", {"response": "OK"}), ("done", {"finish_reason": "stop"})])
+        chunks = list(provider.chat(self.credential, payload))
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(payload, before)
+        self.assertEqual(provider.ignored_parameters(payload), ["frequency_penalty",
+            "max_completion_tokens", "max_tokens", "presence_penalty", "seed", "temperature", "top_p"])
+        self.assertTrue((set(defaults) - {"stream"}).isdisjoint(http.calls[1][1]["json"]))
+        self.assertTrue(http.calls[1][1]["json"]["stream"])
+        self.assertTrue(catalog.closed and stream.closed)
+        self.assertEqual(provider.ignored_parameters({"temperature": None, "tools": []}), [])
+
+    def test_standard_text_blocks_are_joined_without_accepting_multimodal_content(self):
+        payload = dict(self.payload, messages=[{"role": "user", "content": [
+            {"type": "text", "text": "one"}, {"type": "text", "text": "two"}]}])
+        before = copy.deepcopy(payload)
+        provider, http, _, stream = self.adapter([
+            ("output", {"response": "OK"}), ("done", {"finish_reason": "stop"})])
+        list(provider.chat(self.credential, payload))
+        self.assertEqual(http.calls[1][1]["json"]["messages"], [{"role": "user", "content": [
+            {"type": "text", "text": "one\ntwo"}]}])
+        self.assertEqual(payload, before)
+        self.assertTrue(stream.closed)
 
     def test_repeated_deltas_are_appended_without_deduplication(self):
         provider, _, _, stream = self.adapter([

@@ -334,15 +334,46 @@ class ZhipuGatewayTests(unittest.TestCase):
             chat_payload(messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image"}}]}]),
             chat_payload(messages=[{"role": "user", "content": "hi", "tool_calls": []}]),
             chat_payload(messages=[{"role": "user", "content": " "}]),
-            chat_payload(tools=[]), chat_payload(tool_choice="auto"), chat_payload(temperature=0.5),
-            chat_payload(max_tokens=128), chat_payload(n=2), chat_payload(n=True),
+            chat_payload(tools=[{"type": "function", "function": {"name": "secret-tool"}}]),
+            chat_payload(functions=[{"name": "secret-tool"}]), chat_payload(tool_choice="auto"),
+            chat_payload(function_call="auto"), chat_payload(parallel_tool_calls=True),
+            chat_payload(logprobs=True), chat_payload(stop=["secret-stop"]),
+            chat_payload(response_format={"type": "json_object"}),
+            chat_payload(temperature=True), chat_payload(temperature=3), chat_payload(top_p=-0.1),
+            chat_payload(max_tokens=0), chat_payload(max_tokens=1.5),
+            chat_payload(n=2), chat_payload(n=True), chat_payload(n=1.0), chat_payload(stream="yes"),
             chat_payload(stream_options={"unknown": True}), chat_payload(stream_options=[]),
+            chat_payload(stream_options={"include_usage": "true"}),
         ]
         for payload in inputs:
             http = ChatHttp()
             with self.assertRaises(GatewayError):
                 list(zhipu.ZhipuProvider(http=http).chat(chat_credential(), payload))
             self.assertEqual(http.calls, [])
+
+    def test_client_default_options_are_accepted_and_generation_hints_are_disclosed(self):
+        defaults = {"stream": False, "n": 1, "temperature": 0.7, "top_p": 1,
+                    "max_tokens": 128, "max_completion_tokens": 256, "seed": -1,
+                    "frequency_penalty": 0, "presence_penalty": 0,
+                    "tools": [], "functions": [], "tool_choice": "none",
+                    "function_call": "none", "parallel_tool_calls": False, "logprobs": False,
+                    "stop": [], "response_format": {"type": "text"},
+                    "stream_options": {"include_usage": True}, "unknown": None}
+        payload = chat_payload(**defaults)
+        before = copy.deepcopy(payload)
+        response = Response(content_type="text/event-stream", events=[chat_frame("OK", status="finish")])
+        http = ChatHttp(response)
+        provider = zhipu.ZhipuProvider(http=http)
+        result = collect_completion(provider.chat(chat_credential(), payload), "m")
+        self.assertEqual(result["choices"][0]["message"]["content"], "OK")
+        self.assertEqual(payload, before)
+        self.assertEqual(provider.ignored_parameters(payload), ["frequency_penalty",
+            "max_completion_tokens", "max_tokens", "presence_penalty", "seed", "temperature", "top_p"])
+        body = http.calls[0][2]["json"]
+        self.assertTrue(set(defaults).isdisjoint(body))
+        self.assertTrue(set(defaults).isdisjoint(body["meta_data"]))
+        self.assertTrue(response.closed)
+        self.assertEqual(provider.ignored_parameters({"temperature": None, "tools": []}), [])
 
     def test_chat_rejects_model_outside_confirmed_main_catalog(self):
         http = ChatHttp()

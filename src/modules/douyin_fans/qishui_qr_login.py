@@ -25,12 +25,14 @@ import qrcode
 from . import qishui, qishui_login
 
 _HOST = "https://api.qishui.com"
-_NEXT = "https://luna-pc.bytedance.net/login"
+_NEXT = "https://api.qishui.com"
 _SCAN = "https://bff-pc.qishui.com/light/invoke/scan_login"
 _CREATE = "/passport/web/get_qrcode/"
 _POLL = "/passport/web/check_qrconnect/"
 _TTL = 180
 _POLL_SECONDS = 2
+_MAX_TRANSIENT_POLL_FAILURES = 3
+_TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 _MAX_RESPONSE = 1024 * 1024
 _LOCK = threading.RLock()
 _ATTEMPTS = {}
@@ -49,6 +51,10 @@ class _Failure(Exception):
         self.reason, self.failure_step = reason, failure_step
 
 
+class _TransientPoll(_Failure):
+    """An explicit temporary upstream response; safe to retry within budget."""
+
+
 @dataclass(repr=False)
 class _Attempt:
     login_id: str
@@ -60,6 +66,7 @@ class _Attempt:
     reason: str = ""
     phone_confirmed: bool = False
     failure_step: str = ""
+    transient_poll_failures: int = 0
     saved_signature: tuple | None = field(default=None, repr=False)
     connection: dict = field(default_factory=dict, repr=False)
     born: float = field(default_factory=time.monotonic)
@@ -159,6 +166,11 @@ def _passport(client, method, path, *, params=None, form=None):
         kwargs["content"] = body
     with client.stream(method, _HOST + path, **kwargs) as response:
         if response.status_code != 200:
+            if (method == "POST" and path == _POLL
+                    and response.status_code in _TRANSIENT_HTTP_STATUSES):
+                # Do not read or expose an error body. Poll may retry this
+                # explicit transient status a small, bounded number of times.
+                raise _TransientPoll()
             raise _Failure()
         chunks, size = [], 0
         for part in response.iter_bytes(chunk_size=65536):
@@ -432,8 +444,9 @@ def poll(payload):
             else:
                 raise _Failure("invalid_response")
         if status == "confirmed":
-            step = "callback"
-            _redirects(attempt, data.get("redirect_url"))
+            # The official PC SDK supplies a success callback and verifies the
+            # account directly; its SSO-only redirect branch is not used. A
+            # poll redirect is therefore neither requested nor a login gate.
             with _LOCK:
                 if attempt.stage not in _ACTIVE:
                     return _result(attempt)
@@ -442,8 +455,21 @@ def poll(payload):
     except _Failure as exc:
         with _LOCK:
             if attempt.stage in _ACTIVE:
-                attempt.stage, attempt.reason = "error", exc.reason
-                attempt.failure_step = exc.failure_step or step
+                if isinstance(exc, _TransientPoll):
+                    attempt.transient_poll_failures += 1
+                    if attempt.transient_poll_failures >= _MAX_TRANSIENT_POLL_FAILURES:
+                        attempt.stage, attempt.reason = "error", "request_failed"
+                        attempt.failure_step = "poll"
+                else:
+                    attempt.stage, attempt.reason = "error", exc.reason
+                    attempt.failure_step = exc.failure_step or step
+    except (httpx.TimeoutException, httpx.NetworkError):
+        with _LOCK:
+            if attempt.stage in _ACTIVE:
+                attempt.transient_poll_failures += 1
+                if attempt.transient_poll_failures >= _MAX_TRANSIENT_POLL_FAILURES:
+                    attempt.stage, attempt.reason = "error", "request_failed"
+                    attempt.failure_step = "poll"
     except (httpx.HTTPError, ValueError, TypeError, OSError, UnicodeError, RecursionError, OverflowError):
         with _LOCK:
             if attempt.stage in _ACTIVE:

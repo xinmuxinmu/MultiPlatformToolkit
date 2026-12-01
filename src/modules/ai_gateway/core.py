@@ -283,7 +283,12 @@ class Gateway:
                 name = f"{provider.id}/{model_id}"
                 if name not in seen:
                     seen.add(name)
-                    result.append(dict(id=name, object="model", created=0, owned_by=provider.id))
+                    public = dict(id=name, object="model", created=0, owned_by=provider.id)
+                    label = model.get("name") if isinstance(model, dict) else None
+                    if (isinstance(label, str) and label.strip() and len(label) <= 200
+                            and not any(ord(char) < 32 for char in label)):
+                        public["name"] = label.strip()
+                    result.append(public)
         if failures and not result:
             raise GatewayError("无法从已启用账号获取模型，请检查登录状态和网络", 502, "models_unavailable")
         return result

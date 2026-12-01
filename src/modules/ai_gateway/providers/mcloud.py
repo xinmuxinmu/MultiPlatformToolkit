@@ -9,7 +9,6 @@ import base64
 import binascii
 from datetime import datetime
 import json
-import math
 import re
 import threading
 import time
@@ -18,6 +17,9 @@ import uuid
 import requests
 
 from modules.ai_gateway.base import GatewayError
+from modules.ai_gateway.client_compat import (
+    IGNORED_GENERATION_PARAMETERS, validate_client_options,
+)
 from .mcloud_login import MCloudQrLogin
 
 ORIGIN = "https://ai.yun.139.com"
@@ -30,10 +32,7 @@ MAX_EVENT_BYTES = 4 * 1024 * 1024
 STREAM_TIMEOUT = 300
 _locks_guard = threading.Lock()
 _account_locks = {}
-_IGNORED_GENERATION_PARAMETERS = (
-    "frequency_penalty", "max_completion_tokens", "max_tokens",
-    "presence_penalty", "seed", "temperature", "top_p",
-)
+_IGNORED_GENERATION_PARAMETERS = IGNORED_GENERATION_PARAMETERS
 
 
 def _string(value, limit=8192):
@@ -95,7 +94,14 @@ def _text(content):
     if isinstance(content, list) and all(isinstance(block, dict) and block.get("type") == "text"
                                          and isinstance(block.get("text"), str) for block in content):
         return "\n".join(block["text"] for block in content)
-    raise GatewayError("中国移动云盘当前仅支持文本消息", 400, "unsupported_content")
+    if isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") in ("image_url", "input_image")
+            for block in content):
+        raise GatewayError("中国移动云盘反代尚未接入图片上传，请在客户端高级配置中关闭图片/视觉能力"
+                           "（support_image），使用纯文本请求；vision 模型名不代表反代已支持图片",
+                           400, "unsupported_content")
+    raise GatewayError("中国移动云盘当前仅支持文本消息，content 需为字符串或 type=text 文本块列表",
+                       400, "unsupported_content")
 
 
 class _TextState:
@@ -130,57 +136,13 @@ class _TextState:
         return increment
 
 
-def _validate_generation_hints(payload):
-    ranges = {"temperature": (0, 2), "top_p": (0, 1),
-              "frequency_penalty": (-2, 2), "presence_penalty": (-2, 2)}
-    for field in _IGNORED_GENERATION_PARAMETERS:
-        value = payload.get(field)
-        if value is None:
-            continue
-        if field in ranges:
-            lower, upper = ranges[field]
-            valid = (isinstance(value, (int, float)) and not isinstance(value, bool) and
-                     (not isinstance(value, float) or math.isfinite(value)) and lower <= value <= upper)
-        else:
-            valid = (isinstance(value, int) and not isinstance(value, bool) and
-                     (field == "seed" or value > 0))
-        if not valid:
-            raise GatewayError(f"中国移动云盘参数 {field} 的类型或范围无效", 400, "unsupported_parameter")
-
-
 def _dialogue(payload):
-    if not isinstance(payload, dict):
-        raise GatewayError("聊天请求必须是对象", 400, "invalid_request")
-    for field in ("tools", "functions"):
-        if payload.get(field) is not None and payload[field] != []:
-            raise GatewayError(f"中国移动云盘暂不支持工具调用（{field}）", 400, "unsupported_parameter")
-    for field in ("tool_choice", "function_call"):
-        if payload.get(field) is not None and payload[field] != "none":
-            raise GatewayError(f"中国移动云盘暂不支持工具调用（{field}）", 400, "unsupported_parameter")
-    for field in ("parallel_tool_calls", "logprobs"):
-        if payload.get(field) is not None and payload[field] is not False:
-            raise GatewayError(f"中国移动云盘暂不支持参数 {field}", 400, "unsupported_parameter")
-    if payload.get("stop") is not None and payload["stop"] != []:
-        raise GatewayError("中国移动云盘暂不支持非空 stop 停止词", 400, "unsupported_parameter")
-    if payload.get("response_format") is not None and payload["response_format"] != {"type": "text"}:
-        raise GatewayError("中国移动云盘暂不支持所请求的 response_format", 400, "unsupported_parameter")
-    allowed = {"model", "messages", "stream", "stream_options", "n", "reasoning_effort",
-               "thinking", "enable_thinking", "enable_reasoning", "web_search",
-               "tools", "functions", "tool_choice", "function_call", "parallel_tool_calls",
-               "stop", "response_format", "logprobs", *_IGNORED_GENERATION_PARAMETERS}
-    unknown = [key for key in payload if key not in allowed]
-    if unknown:
-        names = sorted({key if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key)
-                        else "invalid_field" for key in unknown})
-        fields = "、".join(names[:8]) + ("等" if len(names) > 8 else "")
-        raise GatewayError("中国移动云盘不支持生成参数：" + fields, 400, "unsupported_parameter")
-    _validate_generation_hints(payload)
+    validate_client_options(payload, "中国移动云盘", {
+        "model", "messages", "stream", "n", "reasoning_effort",
+        "thinking", "enable_thinking", "enable_reasoning", "web_search",
+    })
     if "n" in payload and (isinstance(payload["n"], bool) or payload["n"] != 1):
         raise GatewayError("中国移动云盘仅支持 n=1", 400, "unsupported_parameter")
-    options = payload.get("stream_options")
-    if options is not None and (not isinstance(options, dict) or set(options) - {"include_usage"}
-                                or ("include_usage" in options and not isinstance(options["include_usage"], bool))):
-        raise GatewayError("stream_options 格式无效", 400, "unsupported_parameter")
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         raise GatewayError("messages 必须是非空数组", 400, "invalid_messages")
@@ -219,8 +181,8 @@ class MCloudProvider:
     name = "中国移动云盘（灵犀）"
     ignored_generation_parameters = _IGNORED_GENERATION_PARAMETERS
     capabilities = dict(login=True, local_import=False, credential_import=True, chat=True, checkin=False,
-                        tools_supported=False, api_formats=["openai-chat-completions"],
-                        reason="支持官方 App/微信扫码、导入本人 Basic 凭据及文本对话；采样及长度参数按上游默认处理；扫码待确认链路已验证，完整账号对话尚待本人授权联调；不支持工具与附件")
+                        tools_supported=False, thinking_supported=True, api_formats=["openai-chat-completions"],
+                        reason="支持官方 App/微信扫码、导入本人 Basic 凭据及文本对话；采样及长度参数按上游默认处理；真实账号文本对话已验证，扫码确认入库完整链路尚未独立实测；不支持工具与附件")
 
     def __init__(self, http=None):
         self.http = http or requests.Session()
@@ -269,7 +231,7 @@ class MCloudProvider:
                                429 if status == 429 else 502, "upstream_error")
         return response
 
-    def _json(self, url, authorization, body, *, require_success=True):
+    def _json(self, url, authorization, body, *, require_success=True, allow_empty_data=False):
         response = None
         try:
             response = self._request(url, authorization, body=body)
@@ -282,6 +244,8 @@ class MCloudProvider:
                     (require_success and result.get("success") is not True)):
                 raise GatewayError("中国移动云盘拒绝了请求，请检查授权与账号权限", 502, "upstream_error")
             data = result.get("data", {})
+            if data is None and allow_empty_data:
+                return {}
             if not isinstance(data, dict):
                 raise ValueError()
             return data
@@ -354,7 +318,7 @@ class MCloudProvider:
             settings = dict(userId=user_id, sourceChannel=CHANNEL, modelType=model, modelThinkingStatus=thinking)
             if "web_search" in payload:
                 settings["networkSearchStatus"] = payload["web_search"]
-            self._json(ORIGIN + CONFIG_PATH, authorization, settings)
+            self._json(ORIGIN + CONFIG_PATH, authorization, settings, allow_empty_data=True)
             body = dict(userId=user_id, sessionId="", applicationType="chat", applicationId="",
                         sourceChannel=CHANNEL, dialogueInput=dict(
                             dialogue=dialogue, prompt=system, inputTime=datetime.now().astimezone().isoformat(timespec="milliseconds"),
@@ -399,10 +363,10 @@ class MCloudProvider:
                 if any(isinstance(error, str) and re.search(r"失败|错误|异常|超时|拒绝|无效|error|fail|timeout|denied|invalid", error, re.I)
                        for error in errors):
                     raise GatewayError("中国移动云盘模型返回错误", 502, "upstream_error")
-                finish = flow.get("finishReason") or data.get("finishReason")
-                if finish and finish != "stop":
+                finish_reasons = (flow.get("finishReason"), data.get("finishReason"))
+                if any(reason and reason not in ("processing", "stop") for reason in finish_reasons):
                     raise GatewayError("中国移动云盘返回未支持的结束状态", 502, "invalid_stream")
-                terminal = finish == "stop" or data.get("isTypeWriteEnd") is True
+                terminal = "stop" in finish_reasons or data.get("isTypeWriteEnd") is True
                 delta = {}
                 for source, target, state in (("outContent", "content", text_state), ("reasoningContent", "reasoning_content", reasoning_state)):
                     incoming = flow.get(source, "")

@@ -23,6 +23,7 @@ from PIL import Image
 import io
 
 from modules.ai_gateway.base import GatewayError
+from modules.ai_gateway.client_compat import ignored_parameters, validate_client_options
 
 ORIGIN = "https://chatglm.cn"
 SIGN_SECRET = "8a1317a7468aa3ad86e997d08f3f31cb"  # Published first-party client constant.
@@ -61,16 +62,13 @@ def _chat_events(response):
 
 def _chat_text(payload):
     """Only the single-user text request emitted by the official UI is verified."""
-    allowed = {"model", "messages", "stream", "n", "stream_options"}
-    if any(key not in allowed and value is not None for key, value in payload.items()):
-        raise GatewayError("智谱普通聊天暂不支持所请求的可选参数", 400, "unsupported_parameter")
-    if "n" in payload and (isinstance(payload["n"], bool) or payload["n"] != 1):
+    validate_client_options(payload, "智谱", {"model", "messages", "stream", "n"},
+                            allow_unknown_null=True)
+    if (not isinstance(payload.get("n", 1), int) or isinstance(payload.get("n", 1), bool)
+            or payload.get("n", 1) != 1):
         raise GatewayError("智谱普通聊天仅支持 n=1", 400, "unsupported_parameter")
-    options = payload.get("stream_options")
-    if options is not None and (not isinstance(options, dict) or
-                                any(k != "include_usage" for k in options) or
-                                any(not isinstance(v, bool) for v in options.values())):
-        raise GatewayError("智谱不支持所请求的 stream_options", 400, "unsupported_parameter")
+    if not isinstance(payload.get("stream", True), bool):
+        raise GatewayError("智谱普通聊天仅支持布尔 stream", 400, "unsupported_parameter")
     messages = payload.get("messages")
     if not isinstance(messages, list) or len(messages) != 1:
         raise GatewayError("智谱普通聊天当前仅支持单条 user 文本；多轮历史尚未核实",
@@ -266,6 +264,7 @@ def _read_local_cookies(profile):
 class ZhipuProvider:
     id = "zhipu"
     name = "智谱清言"
+    ignored_parameters = staticmethod(ignored_parameters)
     capabilities = dict(login=True, local_import=True, chat=True, checkin=True,
                         reason="支持官网扫码、本地导入、每日积分和单条 user 纯文本聊天；system、多轮历史、工具及图片尚未核实")
 

@@ -363,7 +363,7 @@ class AIGatewayPage(QWidget):
         model_box = QVBoxLayout(model_tab)
         filters = QHBoxLayout()
         self.model_search = QLineEdit()
-        self.model_search.setPlaceholderText("搜索模型 ID / 平台，例如 deepseek、trae")
+        self.model_search.setPlaceholderText("搜索模型名称 / ID / 平台，例如豆包、deepseek、trae")
         self.model_search.textChanged.connect(self.filter_models)
         filters.addWidget(self.model_search, 1)
         self.model_platform = QComboBox()
@@ -372,10 +372,11 @@ class AIGatewayPage(QWidget):
         filters.addWidget(self.model_platform)
         model_box.addLayout(filters)
         self.models = QTreeWidget()
-        self.models.setHeaderLabels(["完整模型 ID（原样填写）", "平台", "兼容格式", "使用范围"])
+        self.models.setHeaderLabels(["完整模型 ID（原样填写）", "模型名称", "平台", "兼容格式", "使用范围"])
         self.models.setColumnWidth(0, 330)
-        self.models.setColumnWidth(1, 130)
-        self.models.setColumnWidth(2, 170)
+        self.models.setColumnWidth(1, 180)
+        self.models.setColumnWidth(2, 130)
+        self.models.setColumnWidth(3, 170)
         self.models.setMinimumHeight(170)
         self.models.currentItemChanged.connect(self.model_selected)
         self.models.itemDoubleClicked.connect(lambda *_: self.copy_model())
@@ -630,11 +631,15 @@ class AIGatewayPage(QWidget):
         self.messages_url.setText(data["endpoints"]["messages"])
         self.model_picker.blockSignals(True)
         for row in self.model_rows:
-            self.model_picker.addItem(row["provider_name"] + " · " + row["id"].split("/", 1)[-1], row["id"])
-            item = QTreeWidgetItem([row["id"], row["provider_name"], self.format_names(row),
-                                   "仅单条 user；不适合 Agent" if row.get("agent_compatible") is False else "以所选上游模型能力为准"])
+            name = row.get("name") or row["id"].split("/", 1)[-1]
+            self.model_picker.addItem(row["provider_name"] + " · " + name + " · " + row["id"], row["id"])
+            scope = ("仅单条 user；不适合 Agent" if row.get("input_mode") == "single_user_text"
+                     else "纯文本上下文；不适合 Agent" if row.get("agent_compatible") is False
+                     else "以所选上游模型能力为准")
+            item = QTreeWidgetItem([row["id"], name, row["provider_name"], self.format_names(row),
+                                   scope])
             item.setData(0, Qt.ItemDataRole.UserRole, row["id"])
-            for column in range(4):
+            for column in range(5):
                 item.setToolTip(column, row.get("usage_note", ""))
             self.models.addTopLevelItem(item)
         index = self.model_picker.findData(self.previous_model)
@@ -676,7 +681,7 @@ class AIGatewayPage(QWidget):
         for index in range(self.models.topLevelItemCount()):
             item = self.models.topLevelItem(index)
             model_id = item.data(0, Qt.ItemDataRole.UserRole)
-            matches = (not query or query in (item.text(0) + " " + item.text(1)).casefold())
+            matches = (not query or query in " ".join(item.text(column) for column in range(3)).casefold())
             matches = matches and (not provider or model_id.startswith(provider + "/"))
             item.setHidden(not matches)
             shown += bool(matches)

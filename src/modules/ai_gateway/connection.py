@@ -25,7 +25,8 @@ def _public_base_url(base_url):
     return urlunsplit((parts.scheme, authority, path, "", ""))
 
 
-def _usage_note(chat_enabled, enabled_accounts, model_count, single_user_text, formats, tools_supported):
+def _usage_note(chat_enabled, enabled_accounts, model_count, single_user_text, formats, tools_supported,
+                thinking_supported):
     notes = []
     if not enabled_accounts:
         notes.append("当前没有启用账号，请先扫码、导入本机登录态或导入反代凭据。")
@@ -35,13 +36,14 @@ def _usage_note(chat_enabled, enabled_accounts, model_count, single_user_text, f
         notes.append("该平台尚未接入统一网关聊天，当前没有可调用的聊天接口。")
         return "".join(notes)
     if single_user_text:
-        notes.append("仅支持单轮纯文本：messages 只能包含一条 user 字符串消息；"
-                     "不支持 system、历史消息、tools、图片、max_tokens、temperature。"
+        notes.append("仅支持单轮纯文本：messages 只能包含一条 user 消息，content 可为字符串或 type=text 文本块列表；"
+                     "不支持 system、历史消息、tools 和图片。"
                      "IDE 默认 Agent 请求不兼容，请使用普通单轮聊天模式。")
     elif tools_supported is False:
         notes.append("支持 OpenAI Chat Completions 纯文本 system/user/assistant 消息，历史消息以文本上下文发送；"
-                     "不支持 tools、工具结果和图片，不兼容 IDE 默认 Agent 请求。"
-                     "思考开关按 reasoning_effort 或 enable_thinking 设置。")
+                     "不支持 tools、工具结果和图片，不兼容 IDE 默认 Agent 请求。")
+        if thinking_supported:
+            notes.append("思考开关按 reasoning_effort 或 enable_thinking 设置。")
         if _ANTHROPIC_FORMAT not in formats:
             notes.append("暂不提供 Anthropic Messages 接入。")
     else:
@@ -65,6 +67,7 @@ def build_connection_info(base_url, providers, accounts, models):
     }
     public_providers = []
     provider_by_id = {}
+    thinking_by_provider = {}
     enabled_accounts = Counter(
         row["provider"] for row in accounts
         if isinstance(row, dict) and row.get("enabled") is True
@@ -98,6 +101,7 @@ def build_connection_info(base_url, providers, accounts, models):
             "agent_compatible": False if text_only else None,
         }
         provider_by_id[provider_id] = provider
+        thinking_by_provider[provider_id] = capabilities.get("thinking_supported") is True
         public_providers.append(provider)
 
     public_models = []
@@ -119,15 +123,27 @@ def build_connection_info(base_url, providers, accounts, models):
             "tools_supported": provider["tools_supported"],
             "agent_compatible": provider["agent_compatible"],
         })
+        label = row.get("name")
+        if (isinstance(label, str) and label.strip() and len(label) <= 200
+                and not any(ord(char) < 32 for char in label)):
+            public_models[-1]["name"] = label.strip()
     for provider in public_providers:
         provider["usage_note"] = _usage_note(
             provider["chat_enabled"], provider["enabled_accounts"],
             provider["model_count"], provider["input_mode"] == "single_user_text",
-            provider["api_formats"], provider["tools_supported"])
-        if provider["id"] == "mcloud":
+            provider["api_formats"], provider["tools_supported"],
+            thinking_by_provider[provider["id"]])
+        if provider["chat_enabled"] and provider["id"] in {"doubao", "mcloud", "trae", "zhipu"}:
             provider["usage_note"] += ("兼容客户端附带的 temperature、top_p、max_tokens、max_completion_tokens、"
                                        "frequency_penalty、presence_penalty、seed；这些参数不传给上游，"
-                                       "采样与输出长度仍采用上游默认值，不保证客户端的输出 token 上限。")
+                                       "采样与输出长度仍采用上游默认值，不保证客户端的输出 token 上限。"
+                                       "响应通过 X-AI-Gateway-Ignored-Parameters 标头列出未生效参数。"
+                                       "在 Trae 自定义模型的高级配置中，将“支持图片输入”设为“不支持”。")
+        if provider["chat_enabled"] and provider["id"] == "codearts":
+            provider["usage_note"] += ("消息历史按原生角色发送。temperature、top_p、max_tokens 或 max_completion_tokens"
+                                       "会传给上游；两种 token 上限参数只能选一种。frequency_penalty、presence_penalty、seed"
+                                       "不传给上游，并通过 X-AI-Gateway-Ignored-Parameters 标头列出。"
+                                       "模型原生推理内容保留，但暂不支持客户端思考开关。")
     for model in public_models:
         model["usage_note"] = provider_by_id[model["provider"]]["usage_note"]
 
@@ -163,6 +179,8 @@ def build_connection_info(base_url, providers, accounts, models):
             "API Key 使用本工具生成的统一网关 Key，可通过 Authorization: Bearer 或 x-api-key 发送。",
             "Trae CN 与智谱清言仅支持 OpenAI 单轮纯文本；不兼容 IDE 默认 Agent 请求。",
             "中国移动云盘支持 OpenAI 纯文本上下文和思考输出，暂不支持工具、图片或 Anthropic Messages。",
+            "豆包与 CodeArts Agent 仅支持 OpenAI 纯文本聊天；暂不支持工具、图片或 Anthropic Messages。",
+            "接入中国移动云盘、Trae CN 或智谱清言时，在 Trae 自定义模型的高级配置中将“支持图片输入”设为“不支持”。",
             "其他平台的 tools 和 Agent 兼容性取决于上游模型，未逐项验证。",
             "刷新接入信息只查询模型目录；需要手动发送请求才会发起聊天。",
         ],

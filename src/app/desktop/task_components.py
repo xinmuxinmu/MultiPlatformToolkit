@@ -19,7 +19,7 @@ NAMES = {"workbuddy_ai": "WorkBuddy AI", "qwen": "千问办公", "zhipu": "智�
          "weibo": "微博超话", "pojie": "吾爱破解", "tieba": "百度贴吧",
          "trae": "Trae CN", "qoder": "Qoder 国际版", "qoder_cn": "Qoder 国内版",
          "workbuddy": "WorkBuddy", "doubao": "豆包", "minimax": "MiniMax Code",
-         "dumate": "百度搭子", "lobster": "LobsterAI"}
+         "dumate": "百度搭子", "lobster": "LobsterAI", "xingchi": "星驰API公益站"}
 FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
                 "medal_selected_ids": "勋章选择", "bili_chat_account": "复用的 B站账号",
                 "comment_texts": "评论文案", "repost_texts": "转发文案",
@@ -171,9 +171,12 @@ def overview_data(prefix, state, summary=None):
     elif prefix == "/ai-checkin":
         platforms = state.get("platforms") or [{"id": key, "name": NAMES.get(key, key)} for key in config.get("platforms", {})]
         results = (state.get("state") or {}).get("results") or {}
-        out["account"], out["login"], out["detail"] = "桌面客户端登录态", "从本机客户端读取", "启用需要签到的平台；凭据会在运行时读取。"
+        out["account"], out["login"], out["detail"] = "AI 平台登录态", "按平台读取登录凭据", "星驰支持添加多个网页账号，一键签到会处理全部启用账号；其他桌面平台读取本机登录态。"
         enabled = config.get("platforms") or {}
         out["metrics"] = [("启用平台", sum(bool(v) for v in enabled.values())), ("每日定时", (config.get("schedule") or {}).get("time") if (config.get("schedule") or {}).get("enabled") else "关闭")]
+        xingchi_accounts = state.get("xingchi_accounts") or []
+        if xingchi_accounts:
+            out["metrics"].append(("星驰账号", f"{sum(bool(account.get('enabled')) for account in xingchi_accounts)}/{len(xingchi_accounts)} 启用"))
         states = {"success": "已签到", "already": "今日已签", "failed": "执行失败", "skipped": "已跳过"}
         for platform in platforms:
             pid = platform["id"]
@@ -329,6 +332,10 @@ class TaskSettingsEditor(QWidget):
                 if secret(key):
                     widget.setEchoMode(QLineEdit.EchoMode.Password)
                     account_controls.append(widget)
+                if key == "xingchi_token":
+                    widget.setPlaceholderText("星驰网站登录后的 auth_token")
+                elif key == "xingchi_refresh_token":
+                    widget.setPlaceholderText("同一登录会话的 refresh_token，可选，用于自动续期")
                 widget.setClearButtonEnabled(True)
                 reader = widget.text
                 widget.textChanged.connect(lambda *_args: self.changed.emit())

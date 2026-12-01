@@ -193,6 +193,89 @@ class MCloudGatewayTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "model_not_available")
         self.assertEqual(len(http.calls), 1)
 
+    def test_successful_model_config_acknowledgement_may_have_null_data(self):
+        ack = Response({"success": True, "code": "0000", "data": None})
+        http = FakeHttp(_config_success({"modelList": [{"modelType": "model"}]}), ack, _chat_events())
+        chunks = list(mcloud.MCloudProvider(http=http).chat(
+            {"authorization": _authorization(), "user_id": "null-ack-user"},
+            {"model": "model", "messages": [{"role": "user", "content": "Hi"}]}))
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(len(http.calls), 3)
+        self.assertTrue(ack.closed)
+
+    def test_null_catalog_data_is_not_an_acknowledgement(self):
+        response = Response({"success": True, "code": "0000", "data": None})
+        http = FakeHttp(response)
+        with self.assertRaises(GatewayError) as caught:
+            mcloud.MCloudProvider(http=http).models(
+                {"authorization": _authorization(), "user_id": "null-catalog-user"})
+        self.assertEqual(caught.exception.code, "invalid_upstream_response")
+        self.assertEqual(len(http.calls), 1)
+        self.assertTrue(response.closed)
+
+    def test_processing_is_not_a_terminal_finish_reason(self):
+        for stop_location in ("both", "data", "flow", None):
+            with self.subTest(stop_location=stop_location):
+                packet = {"success": True, "data": {"finishReason": "processing", "flowResult": {
+                    "outContent": "OK", "finishReason": "processing", "errorCode": "0000"}}}
+                events = _sse(packet)
+                if stop_location:
+                    events += _sse({"success": True, "data": {
+                        "finishReason": "stop" if stop_location in ("both", "data") else "processing",
+                        "flowResult": {"outContent": "OK", "errorCode": "0000",
+                            "finishReason": "stop" if stop_location in ("both", "flow") else "processing"}}})
+                stream = Response(events=events + [b"data: [DONE]", b""])
+                http = FakeHttp(_config_success({"modelList": [{"modelType": "model"}]}),
+                                _config_success({}), stream)
+                chunks = mcloud.MCloudProvider(http=http).chat(
+                    {"authorization": _authorization(), "user_id": "processing-user"},
+                    {"model": "model", "messages": [{"role": "user", "content": "Hi"}]})
+                if stop_location:
+                    packets = list(chunks)
+                    text = "".join(c["choices"][0]["delta"].get("content", "") for c in packets)
+                    self.assertEqual(text, "OK")
+                    self.assertEqual(packets[-1]["choices"][0]["finish_reason"], "stop")
+                else:
+                    with self.assertRaises(GatewayError) as caught:
+                        list(chunks)
+                    self.assertEqual(caught.exception.code, "incomplete_stream")
+                self.assertTrue(stream.closed)
+
+    def test_conflicting_finish_reason_cannot_be_hidden_by_processing_or_stop(self):
+        for flow_finish, data_finish in (("processing", "length"), ("length", "processing"),
+                                         ("stop", "error"), ("error", "stop")):
+            for write_end in (False, True):
+                with self.subTest(flow=flow_finish, data=data_finish, write_end=write_end):
+                    packet = {"success": True, "data": {"finishReason": data_finish,
+                        "isTypeWriteEnd": write_end, "flowResult": {"outContent": "partial",
+                            "finishReason": flow_finish, "errorCode": "0000"}}}
+                    response = Response(events=_sse(packet) + [b"data: [DONE]", b""])
+                    http = FakeHttp(_config_success({"modelList": [{"modelType": "model"}]}),
+                                    _config_success({}), response)
+                    chunks = []
+                    with self.assertRaises(GatewayError) as caught:
+                        chunks.extend(mcloud.MCloudProvider(http=http).chat(
+                            {"authorization": _authorization(), "user_id": "conflicting-finish-user"},
+                            {"model": "model", "messages": [{"role": "user", "content": "Hi"}]}))
+                    self.assertEqual(caught.exception.code, "invalid_stream")
+                    self.assertTrue(all(chunk["choices"][0]["finish_reason"] is None for chunk in chunks))
+                    self.assertTrue(response.closed)
+
+    def test_image_request_explains_client_switch_without_sending_or_discarding_image(self):
+        http = FakeHttp()
+        payload = {"model": "vision", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Describe this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,private-image"}},
+        ]}]}
+        with self.assertRaises(GatewayError) as caught:
+            list(mcloud.MCloudProvider(http=http).chat(
+                {"authorization": _authorization(), "user_id": "image-user"}, payload))
+        self.assertEqual(caught.exception.code, "unsupported_content")
+        self.assertIn("support_image", str(caught.exception))
+        self.assertIn("关闭图片/视觉能力", str(caught.exception))
+        self.assertNotIn("private-image", str(caught.exception))
+        self.assertEqual(http.calls, [])
+
     def test_common_client_hints_and_disabled_features_use_upstream_defaults(self):
         http = FakeHttp(_config_success({"modelList": [{"modelType": "model"}]}),
                         _config_success({}), _chat_events())

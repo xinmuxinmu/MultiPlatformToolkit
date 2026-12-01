@@ -366,6 +366,20 @@ class GatewayCoreTests(unittest.TestCase):
             self.gateway.start_login("fake")
         self.assertEqual(caught.exception.code, "invalid_login_response")
 
+    def test_catalog_keeps_public_model_labels_without_private_routing_metadata(self):
+        self.add_account()
+        self.provider.models = lambda credential: [
+            {"id": "named", "name": " 豆包 2.1 Lite ", "model_extra_params": {"private": "secret"}},
+            {"id": "invalid-name", "name": "bad\nname"},
+            {"id": "object-name", "name": {"private": "secret"}},
+        ]
+        models = self.gateway.models()
+        self.assertEqual(models[0], {"id": "fake/named", "name": "豆包 2.1 Lite",
+                                     "object": "model", "created": 0, "owned_by": "fake"})
+        self.assertNotIn("name", models[1])
+        self.assertNotIn("name", models[2])
+        self.assertNotIn("secret", json.dumps(models))
+
     def test_models_returns_healthy_account_catalog_when_another_account_fails(self):
         self.store.upsert("fake", {"token": "broken"}, "stale", "Stale")
         self.store.upsert("fake", {"token": "healthy"}, "working", "Working")

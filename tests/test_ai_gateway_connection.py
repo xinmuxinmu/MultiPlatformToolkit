@@ -70,6 +70,21 @@ class ConnectionInfoTests(unittest.TestCase):
         self.assertEqual(len(info["providers"][0]["api_formats"]), 2)
         self.assertEqual((providers, accounts, models), before)
 
+    def test_public_model_name_is_optional_validated_and_preserves_routing_id(self):
+        for label in (" 豆包 2.1 Lite ", None, {}, "bad\nlabel", "x" * 201):
+            with self.subTest(label=label):
+                info = self.build([provider("doubao")], models=[
+                    {"id": "doubao/seed-lite-7b", "name": label,
+                     "model_extra_params": {"private": "secret"}}])
+                model = info["models"][0]
+                self.assertEqual(model["id"], "doubao/seed-lite-7b")
+                self.assertEqual(info["example"]["body"]["model"], model["id"])
+                self.assertNotIn("secret", json.dumps(info))
+                if isinstance(label, str) and label.strip() == "豆包 2.1 Lite":
+                    self.assertEqual(model["name"], "豆包 2.1 Lite")
+                else:
+                    self.assertNotIn("name", model)
+
     def test_single_user_text_platform_limits_are_explicit(self):
         info = self.build([provider("trae"), provider("zhipu")],
                           [{"provider": value, "enabled": True} for value in ("trae", "zhipu")],
@@ -81,6 +96,23 @@ class ConnectionInfoTests(unittest.TestCase):
             self.assertIs(row["agent_compatible"], False)
             for restriction in ("system", "历史", "tools", "图片", "max_tokens", "temperature", "IDE 默认 Agent"):
                 self.assertIn(restriction, row["usage_note"])
+            self.assertIn("type=text 文本块列表", row["usage_note"])
+
+    def test_fixed_text_adapters_disclose_ignored_hints_and_trae_image_setting(self):
+        provider_ids = ("mcloud", "trae", "zhipu")
+        info = self.build([provider(value) for value in provider_ids],
+                          [{"provider": value, "enabled": True} for value in provider_ids],
+                          [{"id": value + "/model"} for value in provider_ids])
+        for row in info["models"] + info["providers"]:
+            for hint in ("temperature", "top_p", "max_tokens", "max_completion_tokens",
+                         "frequency_penalty", "presence_penalty", "seed"):
+                self.assertIn(hint, row["usage_note"])
+            self.assertIn("不传给上游", row["usage_note"])
+            self.assertIn("不保证客户端的输出 token 上限", row["usage_note"])
+            self.assertIn("X-AI-Gateway-Ignored-Parameters", row["usage_note"])
+            self.assertIn("高级配置", row["usage_note"])
+            self.assertIn("“支持图片输入”设为“不支持”", row["usage_note"])
+        self.assertTrue(any("支持图片输入" in note for note in info["client_guidance"]))
 
     def test_other_chat_platforms_do_not_claim_verified_tools_or_agent_support(self):
         info = self.build([provider("workbuddy"), provider("kimi")],
@@ -112,6 +144,22 @@ class ConnectionInfoTests(unittest.TestCase):
     def test_accounts_without_enabled_credentials_get_platform_neutral_guidance(self):
         info = self.build([provider("mcloud")])
         self.assertIn("导入反代凭据", info["providers"][0]["usage_note"])
+
+    def test_thinking_guidance_uses_each_provider_declaration(self):
+        from modules.ai_gateway.providers.doubao import DoubaoProvider
+        doubao = {"id": "doubao", "name": "豆包", "capabilities": DoubaoProvider.capabilities}
+        mobile = provider("mcloud")
+        mobile["capabilities"].update(tools_supported=False, thinking_supported=True,
+                                      api_formats=["openai-chat-completions"])
+        for providers in ([mobile, doubao], [doubao, mobile]):
+            info = self.build(providers,
+                              [{"provider": value, "enabled": True} for value in ("doubao", "mcloud")],
+                              [{"id": "doubao/doubao"}, {"id": "mcloud/model"}])
+            by_id = {row["id"]: row for row in info["providers"]}
+            self.assertNotIn("reasoning_effort", by_id["doubao"]["usage_note"])
+            self.assertIn("reasoning_effort", by_id["mcloud"]["usage_note"])
+            self.assertEqual(by_id["doubao"]["api_formats"], ["openai-chat-completions"])
+            self.assertIn("X-AI-Gateway-Ignored-Parameters", by_id["doubao"]["usage_note"])
 
     def test_summary_deduplicates_models_and_only_counts_enabled_accounts(self):
         info = self.build(

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from urllib.parse import quote
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QHBoxLayout, QMessageBox, QPlainTextEdit, QPushButton,
     QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
@@ -26,6 +28,15 @@ class TaskPage(QWidget):
         self.state, self._summary = {}, {}
         self._dirty = self._was_running = False
         self._login_pending = False
+        self._xingchi_login_stage = "idle"
+        self._xingchi_login_message = ""
+        self._xingchi_login_request = self._xingchi_status_request = False
+        self._xingchi_login_epoch = 0
+        self.xingchi_login_button = self.xingchi_cancel_button = None
+        self.xingchi_browser_button = self.xingchi_import_button = None
+        self._xingchi_import_dialog = None
+        self._xingchi_accounts, self._xingchi_account_controls = [], []
+        self._xingchi_account_requests = set()
         self._dialogs = []
         self.setProperty("pageSurface", True)
         layout = QVBoxLayout(self)
@@ -110,11 +121,23 @@ class TaskPage(QWidget):
             self.add_button(login_actions, "微博扫码登录", lambda: self.action("weibo-qr-login"))
             self.add_button(login_actions, "吾爱网页登录", lambda: self.action("pojie-login"))
         elif prefix == "/ai-checkin":
+            self.xingchi_browser_button = self.add_button(login_actions, "常用浏览器登录", self.xingchi_open_browser)
+            self.xingchi_import_button = self.add_button(login_actions, "导入登录账号", self.xingchi_import)
+            self.xingchi_login_button = self.add_button(login_actions, "独立窗口登录", self.xingchi_login)
+            self.xingchi_cancel_button = self.add_button(login_actions, "取消星驰登录", self.xingchi_cancel_login)
+            self.xingchi_login_button.setEnabled(False)
+            self.xingchi_cancel_button.setEnabled(False)
             self.add_button(login_actions, "预览状态", lambda: self.run(dry=True))
             self.add_button(login_actions, "续期登录态", lambda: self.action("keepalive"))
         login_actions.addStretch()
         if prefix != "/heybox":
             self.account_settings.content.addLayout(login_actions)
+        if prefix == "/ai-checkin":
+            self.xingchi_accounts_widget = QWidget()
+            self.xingchi_accounts_layout = QVBoxLayout(self.xingchi_accounts_widget)
+            self.xingchi_accounts_layout.setContentsMargins(0, 0, 0, 0)
+            self.account_settings.content.addWidget(self.xingchi_accounts_widget)
+            self._render_xingchi_accounts()
         self.target_checks = {}
         if prefix == "/signin":
             choices = QHBoxLayout()
@@ -160,7 +183,7 @@ class TaskPage(QWidget):
         return button
 
     def _login_hint(self):
-        if self.prefix == "/ai-checkin": return "先在对应桌面客户端登录；程序读取本机登录态。可选凭据在下方收起的账号设置中。"
+        if self.prefix == "/ai-checkin": return "推荐点击“常用浏览器登录”，完成官网验证后用“导入登录账号”添加账号；也可尝试“独立窗口登录”自动读取登录态。每次添加一个账号，一键签到处理所有启用账号。未添加账号时可使用下方手动 Token；添加后以账号列表为准。其他桌面平台读取本机登录态。"
         if self.prefix == "/bili-vip": return "默认复用 B站聊天账号。请先在 B站聊天页登录，或切换为手动 Cookie。"
         if self.prefix == "/kugou": return "App 扫码用于听歌与广告任务；勋章需另存网页登录态。两种登录态分别保留。"
         if self.prefix == "/signin": return "选择本次要签到的平台。微博和吾爱支持浏览器登录，贴吧可在下方手动填写 Cookie。"
@@ -215,11 +238,16 @@ class TaskPage(QWidget):
     def loaded(self, state, *, merge_login=False):
         self.state = deepcopy(state)
         config = state.get("music" if self.prefix == "/qq" else "config") or {}
+        xingchi_login = state.get("xingchi_login") if self.prefix == "/ai-checkin" else None
+        if isinstance(xingchi_login, dict) and self._login_pending and xingchi_login.get("stage") == "success":
+            merge_login = True
         if not self.config_loaded or not self._dirty:
             self.settings.set_config(config)
-        elif merge_login:
+        elif merge_login and self.prefix != "/ai-checkin":
             self.settings.merge_login(config)
         self.config_loaded = True
+        if self.prefix == "/ai-checkin":
+            self._set_xingchi_accounts(state.get("xingchi_accounts") or [])
         if self.heybox_login_form:
             self.heybox_login_form.update_state(state)
         if self.selection: self.selection.set_state(state)
@@ -233,6 +261,12 @@ class TaskPage(QWidget):
                             self._finished_message(self._summary)
                             if self.prefix == "/netease-fans" and self._summary else "状态已更新。")
         self.run_button.setEnabled(not state.get("running", False))
+        if isinstance(xingchi_login, dict) and not self._xingchi_login_request:
+            self._apply_xingchi_login(xingchi_login)
+        elif self.prefix == "/ai-checkin":
+            self._update_xingchi_controls()
+            if self._xingchi_login_message:
+                self.status.setText(self._xingchi_login_message)
 
     def _render_overview(self):
         data = overview_data(self.prefix, self.state, self._summary)
@@ -260,12 +294,22 @@ class TaskPage(QWidget):
             return
         revision = self._revision
         body = {"music": config} if self.prefix == "/qq" else config
+        if self.prefix == "/ai-checkin":
+            body = deepcopy(config)
+            for key in ("xingchi_token", "xingchi_refresh_token"):
+                # Background check-ins can rotate the saved fallback credentials.
+                if str(config.get(key) or "").strip() == str(self.settings.config.get(key) or "").strip():
+                    body.pop(key, None)
         succeeded = [False]
         self.status.setText("正在保存…")
         self.save_button.setEnabled(False)
         def saved(result):
             succeeded[0] = True
             self.state["music" if self.prefix == "/qq" else "config"] = deepcopy(config)
+            if self.prefix == "/ai-checkin":
+                for key in ("xingchi_token", "xingchi_refresh_token"):
+                    if key in config:
+                        self.settings.config[key] = config[key]
             if self._revision == revision:
                 self._dirty = False
                 if self.selection: self.selection.mark_saved()
@@ -278,6 +322,9 @@ class TaskPage(QWidget):
         self.api.post(self.prefix + "/api/save", saved, body=body, done=finished)
 
     def run(self, dry=False):
+        if self.prefix == "/ai-checkin" and self._login_pending:
+            self.status.setText("星驰正在登录，请完成或取消登录后再执行签到。")
+            return
         if self.prefix == "/heybox" and not self.state.get("app_logged_in"):
             self.tabs.setCurrentIndex(1)
             self.heybox_login_form.phone.setFocus()
@@ -338,6 +385,183 @@ class TaskPage(QWidget):
         self.status.setText(str(data.get("note") or data.get("msg") or "操作已处理。"))
         self.poll()
 
+    def _update_xingchi_controls(self):
+        if self.prefix != "/ai-checkin":
+            return
+        running = bool(self.state.get("running"))
+        can_start = self.config_loaded and not running and not self._login_pending and not self._xingchi_login_request
+        self.run_button.setEnabled(can_start)
+        self.xingchi_login_button.setEnabled(can_start)
+        self.xingchi_browser_button.setEnabled(can_start)
+        self.xingchi_import_button.setEnabled(can_start)
+        if self._xingchi_import_dialog:
+            self._xingchi_import_dialog.submit_button.setEnabled(can_start)
+        self.xingchi_cancel_button.setEnabled(self._login_pending and not self._xingchi_login_request)
+        for account_id, control in self._xingchi_account_controls:
+            control.setEnabled(can_start and account_id not in self._xingchi_account_requests)
+
+    def _set_xingchi_accounts(self, accounts):
+        self._xingchi_accounts = [{"id": str(account["id"]), "name": str(account.get("name") or "星驰账号"),
+                                   "enabled": bool(account.get("enabled")),
+                                   **{key: str(account[key]) for key in ("status", "message", "at") if account.get(key)}}
+                                  for account in accounts if isinstance(account, dict) and account.get("id")]
+        self.state["xingchi_accounts"] = deepcopy(self._xingchi_accounts)
+        self._render_xingchi_accounts()
+
+    def _render_xingchi_accounts(self):
+        self._xingchi_account_controls = []
+        while self.xingchi_accounts_layout.count():
+            item = self.xingchi_accounts_layout.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        if not self._xingchi_accounts:
+            self.xingchi_accounts_layout.addWidget(label("尚未添加星驰账号，登录一次即可自动保存；可重复添加多个账号。", muted=True))
+        for account in self._xingchi_accounts:
+            account_id = account["id"]
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            enabled = QCheckBox("启用")
+            enabled.setObjectName("xingchi_account_enabled_" + account_id)
+            enabled.setChecked(account["enabled"])
+            enabled.toggled.connect(lambda checked, key=account_id: self.xingchi_account_enabled(key, checked))
+            row_layout.addWidget(enabled)
+            row_layout.addWidget(label(account["name"]), 1)
+            status = {"success": "已签到", "already": "今日已签", "failed": "执行失败", "skipped": "已跳过"}.get(account.get("status"), "")
+            details = " · ".join(text for text in (status, account.get("at"), account.get("message")) if text)
+            if details:
+                row_layout.addWidget(label(details, muted=True), 2)
+            delete = self.add_button(row_layout, "删除", lambda key=account_id: self.xingchi_account_delete(key))
+            delete.setObjectName("xingchi_account_delete_" + account_id)
+            self._xingchi_account_controls.extend(((account_id, enabled), (account_id, delete)))
+            self.xingchi_accounts_layout.addWidget(row)
+        self._update_xingchi_controls()
+
+    def _change_xingchi_account(self, account_id, *, enabled=None):
+        if self._login_pending or self.state.get("running") or account_id in self._xingchi_account_requests:
+            return
+        self._xingchi_account_requests.add(account_id)
+        self._update_xingchi_controls()
+        succeeded = [False]
+        def changed(data):
+            succeeded[0] = True
+            self._set_xingchi_accounts(data.get("xingchi_accounts") or [])
+            self._render_overview()
+            self.status.setText("星驰账号已删除。" if enabled is None else "星驰账号启用状态已保存。")
+        def finished():
+            self._xingchi_account_requests.discard(account_id)
+            if not succeeded[0]:
+                self._render_xingchi_accounts()
+                self.status.setText("星驰账号更新失败，请重试。")
+            self._update_xingchi_controls()
+        path = self.prefix + "/api/xingchi-accounts/" + quote(account_id, safe="")
+        if enabled is None:
+            self.api.call("DELETE", path, changed, done=finished)
+        else:
+            self.api.post(path, changed, body={"enabled": bool(enabled)}, done=finished)
+
+    def xingchi_account_enabled(self, account_id, enabled):
+        self._change_xingchi_account(account_id, enabled=enabled)
+
+    def xingchi_account_delete(self, account_id):
+        self._change_xingchi_account(account_id)
+
+    def _can_start_xingchi_login(self):
+        return (self.prefix == "/ai-checkin" and self.config_loaded and not self.state.get("running")
+                and not self._login_pending and not self._xingchi_login_request)
+
+    def xingchi_open_browser(self):
+        if not self._can_start_xingchi_login():
+            return
+        if QDesktopServices.openUrl(QUrl("https://api.xingchiapi.com/login?redirect=/dashboard")):
+            self.status.setText("已在常用浏览器打开星驰官网。完成登录后，点击“导入登录账号”。")
+        else:
+            self.status.setText("常用浏览器未能打开，请手动访问 https://api.xingchiapi.com/login。")
+
+    def xingchi_import(self):
+        if not self._can_start_xingchi_login():
+            return
+        if self._xingchi_import_dialog and self._xingchi_import_dialog.isVisible():
+            self._xingchi_import_dialog.raise_()
+            self._xingchi_import_dialog.activateWindow()
+            return
+        from .xingchi_import import XingchiImportDialog
+        dialog = XingchiImportDialog(self)
+        dialog.submitted.connect(self.xingchi_import_credentials)
+        self._xingchi_import_dialog = dialog
+        self._dialogs.append(dialog)
+        dialog.show()
+
+    def xingchi_import_credentials(self, auth_token, refresh_token=""):
+        if not self._can_start_xingchi_login() or not auth_token.strip():
+            return
+        self._start_xingchi_login(
+            "xingchi-import", {"auth_token": auth_token.strip(), "refresh_token": refresh_token.strip()},
+            stage="verifying", message="正在验证并导入星驰登录账号…", failure="星驰登录态导入未启动，请重试。")
+
+    def _apply_xingchi_login(self, data, *, refresh_success=False):
+        stage = str(data.get("stage") or "idle")
+        was_pending = self._login_pending
+        self._xingchi_login_stage = stage
+        self._xingchi_login_message = str(data.get("msg") or "")
+        self._login_pending = stage in ("launching", "waiting", "verifying")
+        self.state["xingchi_login"] = deepcopy(data)
+        self._update_xingchi_controls()
+        if self._xingchi_login_message and stage != "idle":
+            self.status.setText(self._xingchi_login_message)
+        if refresh_success and stage == "success" and was_pending:
+            self.refresh(merge_login=True)
+
+    def xingchi_login(self):
+        if not self._can_start_xingchi_login():
+            return
+        self._start_xingchi_login("xingchi-login", {}, stage="launching",
+                                  message="正在打开星驰官方登录页面…", failure="星驰登录未启动，请重试。")
+
+    def _start_xingchi_login(self, endpoint, body, *, stage, message, failure):
+        self._xingchi_login_epoch += 1
+        epoch = self._xingchi_login_epoch
+        self._xingchi_login_request = True
+        self._apply_xingchi_login({"stage": stage, "msg": message})
+        succeeded = [False]
+        def started(data):
+            if epoch != self._xingchi_login_epoch:
+                return
+            succeeded[0] = True
+            self._apply_xingchi_login(data, refresh_success=True)
+        def finished():
+            if epoch != self._xingchi_login_epoch:
+                return
+            self._xingchi_login_request = False
+            if not succeeded[0]:
+                self._apply_xingchi_login({"stage": "error", "msg": failure})
+            self._update_xingchi_controls()
+        self.api.post(self.prefix + "/api/" + endpoint, started, body=body, done=finished)
+
+    def xingchi_cancel_login(self):
+        if self.prefix != "/ai-checkin" or not self._login_pending or self._xingchi_login_request:
+            return
+        self._xingchi_login_epoch += 1
+        epoch = self._xingchi_login_epoch
+        self._xingchi_login_request = True
+        self._update_xingchi_controls()
+        self.status.setText("正在取消星驰登录…")
+        succeeded = [False]
+        def cancelled(data):
+            if epoch != self._xingchi_login_epoch:
+                return
+            succeeded[0] = True
+            self._apply_xingchi_login(data, refresh_success=True)
+        def finished():
+            if epoch != self._xingchi_login_epoch:
+                return
+            self._xingchi_login_request = False
+            if not succeeded[0]:
+                self.status.setText("取消请求未完成，请重试；星驰登录仍在等待。")
+            self._update_xingchi_controls()
+        self.api.post(self.prefix + "/api/xingchi-login/cancel", cancelled, body={}, done=finished)
+
     def kugou_login(self):
         platform = self.settings.value().get("platform", "standard") if self.config_loaded else "standard"
         dialog = KugouLoginDialog(self.api, platform, self)
@@ -353,10 +577,24 @@ class TaskPage(QWidget):
                      params={"since": self.seq}, quiet=True,
                      done=lambda: setattr(self, "busy", False))
         if self._login_pending:
-            path = "/signin/api/weibo-qr-status" if self.prefix == "/signin" else self.prefix + "/api/login-status"
-            self.api.get(path, self._login_loaded, quiet=True)
+            if self.prefix == "/ai-checkin":
+                if self._xingchi_status_request or self._xingchi_login_request:
+                    return
+                self._xingchi_status_request = True
+                epoch = self._xingchi_login_epoch
+                def loaded(data):
+                    if epoch == self._xingchi_login_epoch:
+                        self._login_loaded(data)
+                self.api.get(self.prefix + "/api/xingchi-login/status", loaded, quiet=True,
+                             done=lambda: setattr(self, "_xingchi_status_request", False))
+            else:
+                path = "/signin/api/weibo-qr-status" if self.prefix == "/signin" else self.prefix + "/api/login-status"
+                self.api.get(path, self._login_loaded, quiet=True)
 
     def _login_loaded(self, data):
+        if self.prefix == "/ai-checkin":
+            self._apply_xingchi_login(data, refresh_success=True)
+            return
         stage = data.get("stage")
         if data.get("msg"): self.status.setText(str(data["msg"]))
         if stage in ("success", "error", "expired"):
@@ -391,11 +629,12 @@ class TaskPage(QWidget):
                 self.seq = max(self.seq, int(line.get("id") or line.get("seq") or 0))
         self.seq = 0 if restarted else max(self.seq, new_seq)
         running = bool(data.get("running", False))
+        self.state["running"] = running
         self.run_button.setEnabled(not running and self.config_loaded)
         if running:
             self._was_running = True
             self.status.setText("任务运行中…")
-        elif data.get("done") and not (self.heybox_login_form and self.heybox_login_form.in_progress):
+        elif data.get("done") and not self._login_pending and not (self.heybox_login_form and self.heybox_login_form.in_progress):
             summary = data.get("summary") or {}
             self.status.setText(self._finished_message(summary))
         if data.get("summary"):
@@ -405,3 +644,4 @@ class TaskPage(QWidget):
         if not running and self._was_running:
             self._was_running = False
             self.refresh()
+        self._update_xingchi_controls()

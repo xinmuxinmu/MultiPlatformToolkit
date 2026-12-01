@@ -161,6 +161,7 @@ class QishuiQrLoginTests(unittest.TestCase):
         return list((self.home / "qishui_sessions").glob("*.json"))
 
     def test_start_uses_real_http_shape_and_renders_png(self):
+        self.assertEqual(qr._NEXT, "https://api.qishui.com")
         result = self.start()
         self.assertTrue(result["ok"])
         self.assertEqual(result["stage"], "waiting")
@@ -182,6 +183,78 @@ class QishuiQrLoginTests(unittest.TestCase):
         self.assertEqual(second["poll_after_ms"], 2000)
         self.assert_safe(first)
         self.assert_safe(second)
+
+    def test_transient_http_error_keeps_challenge_and_later_confirmation_can_succeed(self):
+        attempt = self.start()
+        self.issue_session = True
+        self.poll_data = {"status": "confirmed", "private_body": TOKEN + COOKIE}
+        self.poll_status = 503
+        with patch.object(qr, "_POLL_SECONDS", 0):
+            temporary = qr.poll({"login_id": attempt["login_id"]})
+            self.assertEqual(temporary["stage"], "waiting")
+            self.assertFalse(temporary["phone_confirmed"])
+            self.assertFalse(temporary["session_saved"])
+            self.assertEqual(temporary["failure_step"], "")
+            self.assertEqual(qr._ATTEMPTS[attempt["login_id"]].transient_poll_failures, 1)
+            self.assert_safe(temporary)
+
+            # The transient response body claimed confirmation, but is ignored;
+            # only a fresh HTTP 200 business-success response can advance state.
+            self.poll_status = 200
+            self.poll_data = {"status": "confirmed", "error_code": 0}
+            confirmed = qr.poll({"login_id": attempt["login_id"]})
+        self.assertEqual(confirmed["stage"], "success")
+        self.assertTrue(confirmed["phone_confirmed"])
+        self.assertTrue(confirmed["session_saved"])
+        self.assertEqual([r.url.path for r in self.requests],
+            [qr._CREATE, qr._POLL, qr._POLL, "/passport/account/info/v2/"])
+        self.assert_safe(confirmed)
+
+    def test_transient_network_and_http_errors_have_a_strict_failure_budget(self):
+        attempt = self.start()
+        self.issue_session = True
+        self.poll_data = {"status": "confirmed", "private_body": TOKEN + COOKIE}
+
+        with patch.object(qr, "_POLL_SECONDS", 0):
+            self.poll_status = 503
+            first = qr.poll({"login_id": attempt["login_id"]})
+            self.assertEqual(first["stage"], "waiting")
+
+            self.on_poll = lambda request: (_ for _ in ()).throw(
+                httpx.ReadTimeout("private transport detail " + TOKEN + COOKIE, request=request))
+            second = qr.poll({"login_id": attempt["login_id"]})
+            self.assertEqual(second["stage"], "waiting")
+            self.assertFalse(second["phone_confirmed"])
+            self.assertFalse(second["session_saved"])
+            self.assert_safe(second)
+
+            self.on_poll = None
+            self.poll_status = 429
+            third = qr.poll({"login_id": attempt["login_id"]})
+
+        self.assertEqual(third["stage"], "error")
+        self.assertEqual(third["reason"], "request_failed")
+        self.assertEqual(third["failure_step"], "poll")
+        self.assertTrue(third["phone_confirmed"] is False)
+        self.assertFalse(third["session_saved"])
+        self.assertEqual(qr._ATTEMPTS[attempt["login_id"]].transient_poll_failures,
+                         qr._MAX_TRANSIENT_POLL_FAILURES)
+        self.assertEqual(self.saved_files(), [])
+        self.assert_safe(third)
+
+    def test_non_transient_http_status_fails_closed_immediately(self):
+        attempt = self.start()
+        self.poll_status = 401
+        self.poll_data = {"status": "confirmed", "private_body": TOKEN + COOKIE}
+        with patch.object(qr, "_POLL_SECONDS", 0):
+            result = qr.poll({"login_id": attempt["login_id"]})
+        self.assertEqual(result["stage"], "error")
+        self.assertEqual(result["failure_step"], "poll")
+        self.assertFalse(result["phone_confirmed"])
+        self.assertFalse(result["session_saved"])
+        self.assertEqual(qr._ATTEMPTS[attempt["login_id"]].transient_poll_failures, 0)
+        self.assertEqual(self.saved_files(), [])
+        self.assert_safe(result)
 
     def test_server_frontier_value_is_preserved(self):
         self.create_data["is_frontier"] = True
@@ -341,42 +414,82 @@ class QishuiQrLoginTests(unittest.TestCase):
         self.assertFalse(core.load_config()["qishui_execution_enabled"])
         self.assert_safe(result)
 
-    def test_optional_redirect_is_followed_in_same_pc_cookie_jar(self):
+    def test_confirmed_verifies_account_without_requesting_poll_redirect(self):
+        for destination, responses in (
+                ("https://api.qishui.com/callback-one", {
+                    "/callback-one": (302, {"location": "/callback-two"}),
+                    "/callback-two": (200, {})}),
+                ("https://api.qishui.com/failing-callback", {
+                    "/failing-callback": (500, {})}),
+                ("https://evil.example/untrusted-callback", {}),
+                ("not-a-redirect-url", {})):
+            with self.subTest(destination=destination):
+                attempt = self.start()
+                self.issue_session = True
+                self.poll_data = {"status": "confirmed", "redirect_url": destination}
+                self.redirect_responses = responses
+                before = len(self.requests)
+                with patch.object(qr, "_redirects", side_effect=AssertionError("PC success must not redirect")):
+                    result = qr.poll({"login_id": attempt["login_id"]})
+                self.assertEqual(result["stage"], "success")
+                self.assertTrue(result["session_saved"])
+                self.assertFalse(result["connection"]["tasks_available"])
+                self.assertEqual([r.url.path for r in self.requests[before:]],
+                    [qr._POLL, "/passport/account/info/v2/"])
+                self.assert_safe(result)
+
+    def test_poll_redirect_cannot_substitute_for_failed_account_verification(self):
         attempt = self.start()
+        original = core.load_config()
         self.issue_session = True
-        self.poll_data = {"status": "confirmed", "redirect_url": "https://api.qishui.com/callback-one"}
-        self.redirect_responses = {"/callback-one": (302, {"location": "/callback-two"}),
-                                   "/callback-two": (200, {})}
-        result = qr.poll({"login_id": attempt["login_id"]})
-        self.assertEqual(result["stage"], "success")
-        self.assertEqual([r.url.path for r in self.requests], [qr._CREATE, qr._POLL,
-            "/callback-one", "/callback-two", "/passport/account/info/v2/"])
+        self.poll_data = {"status": "confirmed", "redirect_url": "https://api.qishui.com/callback"}
+        self.redirect_responses = {"/callback": (200, {})}
+        self.account = {"message": "error", "data": {"error_code": 13}}
+        with patch.object(qr, "_redirects", side_effect=AssertionError("PC success must not redirect")):
+            result = qr.poll({"login_id": attempt["login_id"]})
+        self.assertEqual(result["stage"], "error")
+        self.assertEqual(result["failure_step"], "verify")
+        self.assertTrue(result["phone_confirmed"])
+        self.assertFalse(result["session_saved"])
+        self.assertEqual(self.saved_files(), [])
+        self.assertEqual(core.load_config(), original)
+        self.assertEqual([r.url.path for r in self.requests],
+            [qr._CREATE, qr._POLL, "/passport/account/info/v2/"])
         self.assert_safe(result)
 
-    def test_redirect_rejects_untrusted_domains_and_credentials(self):
+    def test_redirect_helper_follows_allowed_redirects_in_same_pc_cookie_jar(self):
+        attempt = self.start()
+        self.redirect_responses = {"/callback-one": (302, {"location": "/callback-two"}),
+                                   "/callback-two": (200, {})}
+        state = qr._ATTEMPTS[attempt["login_id"]]
+        state.client.cookies.set("sessionid", COOKIE, domain=".qishui.com", path="/")
+        qr._redirects(state, "https://api.qishui.com/callback-one")
+        self.assertEqual([r.url.path for r in self.requests],
+            [qr._CREATE, "/callback-one", "/callback-two"])
+        self.assertTrue(all("sessionid=" + COOKIE in r.headers.get("cookie", "")
+                            for r in self.requests[1:]))
+        self.assertEqual(self.saved_files(), [])
+
+    def test_redirect_helper_rejects_untrusted_domains_and_credentials(self):
         for destination in ("https://evil.example/callback", "http://api.qishui.com/callback",
                 "https://api.qishui.com@evil.example/callback",
                 "https://api.qishui.com:444/callback", "https://webcast.amemv.com/callback",
                 "https://api.qishui.com/callback#fragment", "https://api.qishui.com/callback\n"):
             with self.subTest(destination=destination):
                 attempt = self.start()
-                self.poll_data = {"status": "confirmed", "redirect_url": destination}
-                self.issue_session = True
-                result = qr.poll({"login_id": attempt["login_id"]})
-                self.assertEqual(result["stage"], "error")
-                self.assertEqual(result["reason"], "invalid_redirect")
-                self.assertTrue(result["phone_confirmed"])
-                self.assertEqual(result["failure_step"], "callback")
+                before = len(self.requests)
+                with self.assertRaises(qr._Failure) as caught:
+                    qr._redirects(qr._ATTEMPTS[attempt["login_id"]], destination)
+                self.assertEqual(caught.exception.reason, "invalid_redirect")
+                self.assertEqual(len(self.requests), before)
                 self.assertEqual(self.saved_files(), [])
-                self.assert_safe(result)
 
-    def test_redirect_loop_is_bounded(self):
+    def test_redirect_helper_loop_is_bounded(self):
         attempt = self.start()
-        self.issue_session = True
-        self.poll_data = {"status": "confirmed", "redirect_url": "https://api.qishui.com/loop"}
         self.redirect_responses = {"/loop": (302, {"location": "/loop"})}
-        result = qr.poll({"login_id": attempt["login_id"]})
-        self.assertEqual(result.get("reason"), "invalid_redirect")
+        with self.assertRaises(qr._Failure) as caught:
+            qr._redirects(qr._ATTEMPTS[attempt["login_id"]], "https://api.qishui.com/loop")
+        self.assertEqual(caught.exception.reason, "invalid_redirect")
         self.assertEqual(sum(r.url.path == "/loop" for r in self.requests), 5)
         self.assertEqual(self.saved_files(), [])
 

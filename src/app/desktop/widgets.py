@@ -43,6 +43,8 @@ LABELS = {
     "trae": "Trae CN", "qoder": "Qoder 国际版", "qoder_cn": "Qoder 国内版",
     "workbuddy": "WorkBuddy", "doubao": "豆包", "minimax": "MiniMax Code",
     "dumate": "百度搭子", "lobster": "LobsterAI", "schedule": "每日自动签到",
+    "xingchi": "星驰API公益站", "xingchi_token": "星驰网页登录 Token（auth_token）",
+    "xingchi_refresh_token": "星驰刷新 Token（可选）",
     "enabled": "启用", "time": "执行时间（HH:MM）", "keepalive": "自动续期临期登录态",
     "qoder_token": "Qoder 国际版 PAT/Token", "qoder_cn_token": "Qoder 国内版 PAT/Token",
     "qoder_cn_cookie": "Qoder 国内版 Cookie", "headless": "后台浏览器无头模式",
