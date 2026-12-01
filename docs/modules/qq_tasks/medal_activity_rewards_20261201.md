@@ -100,7 +100,7 @@ MedalHallRedPackSrv.GrabRedPack {MedalID, RedPackID, RetryCnt}
 | `watch_ads_lottery`（看视频赠抽奖球，4 次） | **0，进度 +1** | **可直接报到 4/4**，报到后抽奖球 +4 |
 | `page_browsed`（无链接，如小红书关注） | **0，进度 +1** | 可直接完成 |
 | `watch_ads_new`（大额乐迷值） | 20555 | 需广告平台回执 |
-| `watch_ads_spbox_singer`（福利任务） | 20555 | 需广告平台回执 |
+| `watch_ads_spbox_singer`（福利任务） | 20555 | **SuperBoxOnly=true，超级会员专享**，不是广告问题 |
 | `watch_ads_blind_box_singer`（欧气盲盒） | 20555 | 需广告平台回执 |
 | `listen_song`（完整收听） | 10014 | 见第 6 节 |
 | `mp_reward_light`（看视频推广） | 10014 | 需推广光照流水 |
@@ -139,7 +139,8 @@ MedalHallRedPackSrv.GrabRedPack {MedalID, RedPackID, RetryCnt}
 
 | 任务 | 结论 |
 | --- | --- |
-| `watch_ads_new` / `watch_ads_spbox_singer` / `watch_ads_blind_box_singer` | `20555`，需广告平台回执 |
+| `watch_ads_new` / `watch_ads_blind_box_singer` | `20555`，广告完成上报走 `gdt.qq.com`（优量汇）平台闭环 |
+| `watch_ads_spbox_singer` 福利任务 | `SuperBoxOnly=true`，超级会员专享，非会员必然 20555 |
 | 免费领礼物 `watch_ad_pick_one_reward`（0/4，每日 0/13/21 点补库存） | 4 个子任务全是激励视频/下载浏览，同上 |
 | 限时惊喜任务 `extra_download_active_user/new_user` | 需下载并激活对应 App，无网页凭证 |
 | 欧气盲盒阶梯（`GetLadderTaskInfo From=3`） | 条件类型就是 `watch_ads_blind_box_singer`，同上 |

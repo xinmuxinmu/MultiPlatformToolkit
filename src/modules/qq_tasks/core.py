@@ -736,6 +736,10 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
     if (PAID_TYPE_RE.search(typ) or PAID_TITLE_RE.search(title)
             or _payment_destination(_task_url(task))):
         return "paid", "付费、购买或兑换类任务不自动执行"
+    if _enabled(task.get("SuperBoxOnly")):
+        # 例如 watch_ads_spbox_singer（福利任务得乐迷值）SuperBoxOnly=true，
+        # 上报一直返回 20555，实际是超级会员专享而非广告未完成。
+        return "paid", "超级会员专享任务，普通账号无法完成"
     if _number(task.get("Status")) in (3, 4):
         return "unavailable", "服务端已隐藏或结束此任务"
     if _number(task.get("BtnState")) == 1 and not _task_done(task):

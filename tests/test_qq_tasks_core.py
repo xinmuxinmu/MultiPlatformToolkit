@@ -180,6 +180,12 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(out["auto"], 0)
         self.assertEqual(len(out["failed"]), 1)
 
+    def test_super_box_only_task_is_paid_not_manual(self):
+        task_row = task("watch_ads_spbox_singer", SuperBoxOnly=True)
+        capability, reason = core._task_capability(task_row)
+        self.assertEqual(capability, "paid")
+        self.assertIn("超级会员", reason)
+
     def test_extra_task_from_get_task_info_is_reported(self):
         extra = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=2)
         client = Mock()
