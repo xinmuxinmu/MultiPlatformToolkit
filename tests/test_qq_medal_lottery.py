@@ -88,6 +88,13 @@ class LotteryTests(unittest.TestCase):
             lot.play_free_lottery(client, "1")
         self.assertEqual(len(client.drawn), 1)
 
+    def test_super_bonus_from_progress_is_reported_not_error(self):
+        client = FakeClient([(1, 0), (0, 0), (0, 1)])
+        result = lot.play_free_lottery(client, "1")
+        self.assertEqual(result["normal_played"], 1)
+        self.assertEqual(result["bonus_super"], 1)
+        self.assertIn("另赠超会球", result["msg"])
+
     def test_draw_rejected_is_not_retried(self):
         client = FakeClient([(2, 0)], draw_codes=[100210])
         with self.assertRaises(lot.LotteryError):

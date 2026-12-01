@@ -83,6 +83,7 @@ def _draw_pool(client, medal_id: str, pool: str, label: str, play_id: str,
                     prizes.append("获得奖品")
         state = lottery_status(client, medal_id)
         left = state[pool]
+        # 当前奖池必须严格按次递减；赠送发生在另一个池（普通抽奖送超会球）。
         if left != count - played:
             raise LotteryError(f"{label}抽奖后剩余数量与预期不一致，已停止")
         if left == 0:
@@ -118,17 +119,22 @@ def play_free_lottery(client, medal_id: str, *, max_draws: int = MAX_DRAWS) -> d
         else:
             normal_played += got
     after = lottery_status(client, mid)
-    if (after["normal"] != before["normal"] - normal_played
-            or after["super"] != before["super"] - super_played):
+    # 抽满进度时服务端会赠送超会奖池球，所以「剩余变多」是正常的赠送；
+    # 只有「剩余比预期还少」才说明多抽了，必须停止。
+    expected_normal = before["normal"] - normal_played
+    expected_super = before["super"] - super_played
+    if after["normal"] != expected_normal or after["super"] < expected_super:
         raise LotteryError("抽奖后服务端剩余抽奖球与本次结果不一致")
+    bonus_super = after["super"] - expected_super
     parts = []
     if normal_played:
         parts.append(f"幸运奖池 {normal_played} 个")
     if super_played:
         parts.append(f"超会奖池 {super_played} 个")
     tail = f"，抽中 {'、'.join(prizes[:4])}" if prizes else ""
+    bonus = f"，服务端另赠超会球 {bonus_super} 个" if bonus_super else ""
     return {"ok": True, "played": played, "normal_played": normal_played,
-            "super_played": super_played, "before": before, "after": after,
-            "prizes": prizes,
+            "super_played": super_played, "bonus_super": bonus_super,
+            "before": before, "after": after, "prizes": prizes,
             "msg": f"使用 {' + '.join(parts)} 抽奖球，剩余幸运 {after['normal']} / "
-                   f"超会 {after['super']}{tail}"}
+                   f"超会 {after['super']}{bonus}{tail}"}
