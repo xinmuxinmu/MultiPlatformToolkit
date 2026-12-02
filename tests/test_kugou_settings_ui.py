@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -11,13 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox
 
-from app.desktop.task_components import TaskPicker
+from app.desktop.task_components import KugouLoginDialog, TaskPicker
 from app.desktop.task_page import TaskPage
 
 
 def state(*, automatic=True):
     return {
-        "config": {"platform": "standard", "auto_all_nonpaid": automatic,
+        "config": {"platform": "standard", "concept_sign_enable": False,
+                   "auto_all_nonpaid": automatic,
                    "medal_task_ids": ["share"], "listen_enable": True},
         "cached": {"medal": {"tasks": [
             {"task_id": "share", "name": "分享动态", "finish": 0, "need": 1},
@@ -42,6 +44,14 @@ class FakeApi:
 
     def post(self, path, callback, *, body=None, done=None, **_):
         self.calls.append(("POST", path, deepcopy(body)))
+        if path == "/kugou/api/concept-sign":
+            callback({"ok": True, "already": False,
+                      "state": {"signed": False, "today": {"award_coins": 6},
+                                 "award_coins": 6},
+                      "result": {"data": {"awards": {"coins": 6}}}})
+            if done:
+                done()
+            return
         if path != "/kugou/api/save":
             raise AssertionError("Unexpected request: " + path)
         self.value["config"] = deepcopy(body)
@@ -133,6 +143,47 @@ class KugouSettingsUiTests(unittest.TestCase):
         self.assertEqual(api.calls[-1][2]["medal_task_ids"], ["share"])
         self.assertFalse(page._dirty)
         self.assertFalse(page.task_picker._dirty)
+
+    def test_concept_sign_switch_is_visible_and_saved(self):
+        page, api = self.page()
+        toggle = page.settings.findChild(QCheckBox, "config_concept_sign_enable")
+        self.assertIsNotNone(toggle)
+        self.assertEqual(toggle.text(), "启用概念版每日签到")
+        self.assertFalse(toggle.isChecked())
+
+        toggle.setChecked(True)
+        self.assertTrue(page._dirty)
+        self.assertTrue(page.current_config()["concept_sign_enable"])
+        page.save()
+        self.assertEqual(api.calls[-1][0:2], ("POST", "/kugou/api/save"))
+        self.assertTrue(api.calls[-1][2]["concept_sign_enable"])
+
+    def test_manual_concept_sign_updates_overview(self):
+        page, api = self.page()
+        self.assertIsNotNone(page.concept_sign_button)
+        self.assertTrue(page.concept_sign_button.isEnabled())
+        page.concept_sign_button.click()
+
+        self.assertIn(("POST", "/kugou/api/concept-sign", {}), api.calls)
+        self.assertTrue(page.state["cached"]["concept_sign"]["signed"])
+        self.assertIn("成功", page.status.text())
+        self.assertTrue(page.concept_sign_button.isEnabled())
+
+    def test_concept_login_is_available_on_overview_and_uses_lite_qr(self):
+        page, _api = self.page()
+        button = page.concept_login_button
+        self.assertIsNotNone(button)
+        self.assertEqual(button.text(), "概念版扫码登录")
+        self.assertTrue(button.isEnabled())
+
+        with patch.object(KugouLoginDialog, "start") as start:
+            button.click()
+
+        start.assert_called_once_with()
+        dialog = page._dialogs[-1]
+        self.assertEqual(dialog.platform, "lite")
+        self.assertEqual(dialog.windowTitle(), "酷狗概念版扫码登录")
+        self.assertIn("酷狗概念版 App", dialog.message.text())
 
     def test_manual_task_selection_survives_client_and_mode_changes(self):
         page, api = self.page(automatic=False)

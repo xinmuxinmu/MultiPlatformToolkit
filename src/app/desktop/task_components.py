@@ -23,6 +23,7 @@ NAMES = {"workbuddy_ai": "WorkBuddy AI", "qwen": "千问办公", "zhipu": "智�
 FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
                 "medal_selected_ids": "勋章选择", "bili_chat_account": "复用的 B站账号",
                 "comment_texts": "评论文案", "repost_texts": "转发文案",
+                "concept_sign_enable": "启用概念版每日签到",
                 "auto_all_nonpaid": "自动识别全部免费任务"}
 RESERVED = {"medal_selected_ids", "medal_task_types", "mission_ids", "medal_task_ids", "auto_all_free"}
 PRIMARY = {
@@ -390,6 +391,9 @@ class TaskSettingsEditor(QWidget):
                                            "不购买次数，不进入超会付费卡池。", muted=True))
             common.content.addWidget(label("定时按北京时间运行，应用需保持打开；错过当日时间会补跑一次，"
                                            "当天已触发后不会重复执行。", muted=True))
+        if self.prefix == "/kugou":
+            common.content.addWidget(label("开启后，点击“执行任务”时会包含概念版签到；也可用页面顶部的“概念版签到”按钮单独执行。"
+                                           "请使用酷狗概念版扫码登录态。", muted=True))
         if self.readers:
             self.layout.addWidget(common)
         else:
@@ -580,12 +584,14 @@ class KugouLoginDialog(QDialog):
         super().__init__(parent)
         self.api, self.platform, self.key = api, platform, ""
         self._closed, self._polling = False, False
-        self.setWindowTitle("酷狗 App 扫码登录")
+        is_lite = self.platform == "lite"
+        self.setWindowTitle("酷狗概念版扫码登录" if is_lite else "酷狗 App 扫码登录")
         self.setMinimumWidth(330)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
-        self.message = label("用手机酷狗 App 扫码，确认后会自动保存登录态。")
+        self.message = label("用酷狗概念版 App 扫码，确认后会自动保存登录态。" if is_lite else
+                             "用手机酷狗 App 扫码，确认后会自动保存登录态。")
         layout.addWidget(self.message)
         self.picture = QLabel()
         self.picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -631,7 +637,8 @@ class KugouLoginDialog(QDialog):
                 self.key = ""
                 self.message.setText("二维码图片无效，请换一张。")
                 return
-            self.message.setText("用手机酷狗 App 扫码，再在手机上确认。")
+            self.message.setText("用酷狗概念版 App 扫码，再在手机上确认。" if self.platform == "lite" else
+                                 "用手机酷狗 App 扫码，再在手机上确认。")
             if self.key: self.timer.start()
         self.api.post("/kugou/api/qr-start", loaded, params={"platform": self.platform}, body={}, done=done)
 

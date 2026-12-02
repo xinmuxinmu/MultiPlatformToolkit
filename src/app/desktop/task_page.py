@@ -27,6 +27,9 @@ class TaskPage(QWidget):
         self.seq, self._revision = 0, 0
         self.state, self._summary = {}, {}
         self._dirty = self._was_running = False
+        self._concept_sign_pending = False
+        self.concept_login_button = None
+        self.concept_sign_button = None
         self._login_pending = False
         self._xingchi_login_stage = "idle"
         self._xingchi_login_message = ""
@@ -49,6 +52,14 @@ class TaskPage(QWidget):
         self.refresh_button = self.add_button(toolbar, "刷新", self.refresh_platform)
         self.save_button = self.add_button(toolbar, "保存", self.save)
         self.run_button = self.add_button(toolbar, "执行任务", self.run)
+        if prefix == "/kugou":
+            self.concept_login_button = self.add_button(
+                toolbar, "概念版扫码登录", lambda: self.kugou_login("lite"))
+            self.concept_login_button.setToolTip("获取酷狗概念版登录态，供概念版每日签到使用。")
+            self.concept_login_button.setEnabled(False)
+            self.concept_sign_button = self.add_button(toolbar, "概念版签到", self.concept_sign)
+            self.concept_sign_button.setToolTip("立即单独执行概念版每日签到；无需启用自动任务选项。")
+            self.concept_sign_button.setEnabled(False)
         self.run_button.setProperty("variant", "primary")
         self.run_button.setEnabled(False)
         layout.addLayout(toolbar)
@@ -261,6 +272,7 @@ class TaskPage(QWidget):
                             self._finished_message(self._summary)
                             if self.prefix == "/netease-fans" and self._summary else "状态已更新。")
         self.run_button.setEnabled(not state.get("running", False))
+        self._update_concept_sign_controls()
         if isinstance(xingchi_login, dict) and not self._xingchi_login_request:
             self._apply_xingchi_login(xingchi_login)
         elif self.prefix == "/ai-checkin":
@@ -322,6 +334,9 @@ class TaskPage(QWidget):
         self.api.post(self.prefix + "/api/save", saved, body=body, done=finished)
 
     def run(self, dry=False):
+        if self._concept_sign_pending:
+            self.status.setText("概念版签到正在执行，请稍候。")
+            return
         if self.prefix == "/ai-checkin" and self._login_pending:
             self.status.setText("星驰正在登录，请完成或取消登录后再执行签到。")
             return
@@ -358,10 +373,66 @@ class TaskPage(QWidget):
         self.seq = 0
         self.log.clear()
         self._was_running = True
+        self.state["running"] = True
         self._summary = {}
         self.status.setText("任务已启动，执行过程显示在右侧日志。")
         self.tabs.setCurrentIndex(0)
+        self._update_concept_sign_controls()
         self.poll()
+
+    def concept_sign(self):
+        if self.prefix != "/kugou" or self._concept_sign_pending:
+            return
+        if not self.config_loaded:
+            self.status.setText("请先等待设置读取完成。")
+            return
+        if self.state.get("running"):
+            self.status.setText("任务正在运行，请等它结束后再签到。")
+            return
+        self._concept_sign_pending = True
+        self._update_concept_sign_controls()
+        self.status.setText("正在执行概念版每日签到…")
+        succeeded = [False]
+
+        def signed(data):
+            succeeded[0] = True
+            self.result.show_data(data)
+            cached = self.state.get("cached")
+            if not isinstance(cached, dict):
+                cached = {}
+                self.state["cached"] = cached
+            previous = cached.get("concept_sign") or {}
+            sign_state = data.get("state") or {}
+            result = data.get("result") or {}
+            awards = (result.get("data") or {}).get("awards") or {}
+            award_coins = awards.get("coins", sign_state.get("award_coins", previous.get("award_coins")))
+            cached["concept_sign"] = {
+                **previous, "signed": True, "today": sign_state.get("today") or previous.get("today") or {},
+                "award_coins": award_coins,
+            }
+            self._render_overview()
+            self.status.setText("今天已经签到过了。" if data.get("already") else "概念版每日签到成功。")
+
+        def finished():
+            self._concept_sign_pending = False
+            self._update_concept_sign_controls()
+            if not succeeded[0]:
+                self.status.setText("概念版签到未完成，请查看错误提示后重试。")
+
+        self.api.post(self.prefix + "/api/concept-sign", signed, body={}, done=finished)
+
+    def _update_concept_sign_controls(self):
+        if self.concept_sign_button is None:
+            return
+        running = bool(self.state.get("running"))
+        self.concept_login_button.setEnabled(
+            self.config_loaded and not running and not self._concept_sign_pending)
+        self.concept_sign_button.setEnabled(
+            self.config_loaded and not running and not self._concept_sign_pending)
+        if self._concept_sign_pending:
+            self.run_button.setEnabled(False)
+        elif not running:
+            self.run_button.setEnabled(self.config_loaded)
 
     def action(self, name, reload=False):
         self.status.setText("正在处理…")
@@ -562,8 +633,9 @@ class TaskPage(QWidget):
             self._update_xingchi_controls()
         self.api.post(self.prefix + "/api/xingchi-login/cancel", cancelled, body={}, done=finished)
 
-    def kugou_login(self):
-        platform = self.settings.value().get("platform", "standard") if self.config_loaded else "standard"
+    def kugou_login(self, platform=None):
+        platform = platform or (self.settings.value().get("platform", "standard")
+                                if self.config_loaded else "standard")
         dialog = KugouLoginDialog(self.api, platform, self)
         dialog.saved.connect(lambda: self.refresh(merge_login=True))
         self._dialogs.append(dialog)
@@ -631,6 +703,7 @@ class TaskPage(QWidget):
         running = bool(data.get("running", False))
         self.state["running"] = running
         self.run_button.setEnabled(not running and self.config_loaded)
+        self._update_concept_sign_controls()
         if running:
             self._was_running = True
             self.status.setText("任务运行中…")
