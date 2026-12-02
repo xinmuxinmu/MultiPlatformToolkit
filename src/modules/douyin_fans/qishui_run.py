@@ -170,7 +170,7 @@ def _uncertain_listening(root, tracks, today):
             raise _Blocked("有尚未确认结果的原听歌请求，请先更新原结果；未用新请求补播。")
 
 
-def _report_listening(config, content, observe, session):
+def _report_listening(config, content, observe, session, *, stop=None, on_update=None):
     """Advance 11003 over plain HTTP when no playable media is available."""
     artist = config.get("qishui_artist_id")
     anchor = config.get("qishui_anchor_uid")
@@ -192,16 +192,18 @@ def _report_listening(config, content, observe, session):
         if mode == "audio":
             # Real playback of the song's own public audio, then report it.
             played = qishui_public_audio.play_and_report(
-                config, session, tracks, counter, _TASKS["listening"][1])
+                config, session, tracks, counter, _TASKS["listening"][1],
+                stop=stop, on_update=on_update)
         else:
             played = qishui_listening_report.report_listening(
-                config, session, tracks=tracks, counter=counter, target=_TASKS["listening"][1])
+                config, session, tracks=tracks, counter=counter, target=_TASKS["listening"][1],
+                stop=stop, on_update=on_update)
     except Exception:
         return False
     return played.get("ok") is True
 
 
-def _client_listening(config, content, track_id, observe, session):
+def _client_listening(config, content, track_id, observe, session, *, stop=None, on_update=None):
     """Fall back to the client's own player when authorized media is stale.
 
     Capture-derived media is bound to the token it was recorded with, so a new
@@ -221,7 +223,7 @@ def _client_listening(config, content, track_id, observe, session):
     try:
         played = qishui_client_player.play_until(
             config.get("qishui_client_serial", ""), artist.strip(), track_id,
-            counter, _TASKS["listening"][1])
+            counter, _TASKS["listening"][1], stop=stop, on_update=on_update)
     except Exception:
         return False
     return played.get("ok") is True
@@ -392,9 +394,23 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                             on_update=listening_update, execution_allowed=permitted)
                         record["active_listening_request_id"] = ""
                         if (child.get("listening_job") or {}).get("status") == "listening_blocked":
-                            advanced = _report_listening(config, content, observe, session)
-                            if not advanced:
-                                advanced = _client_listening(config, content, track, observe, session)
+                            # Bounded child jobs can be blocked before playback.
+                            # Their long-running fallbacks must still honour a
+                            # queued stop and publish progress, or the run looks
+                            # stuck forever at the listening stage.
+                            stop_requested = lambda: not permitted()
+
+                            def fallback_update(value):
+                                accept(value)
+                                save()
+
+                            advanced = _report_listening(config, content, observe, session,
+                                stop=stop_requested, on_update=fallback_update)
+                            if not advanced and not stop_requested():
+                                advanced = _client_listening(config, content, track, observe, session,
+                                    stop=stop_requested, on_update=fallback_update)
+                            if stop_requested():
+                                raise _Stopped("已请求停止，听歌兜底已安全中断；未确认的时长不补报。")
                             if advanced:
                                 child = {"listed": qishui_share_jobs._tasks(config, session)}
                     accept(child)

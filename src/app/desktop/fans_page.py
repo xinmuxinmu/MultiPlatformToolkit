@@ -339,6 +339,7 @@ class FansPage(QWidget):
         self._comment_request_id = ""
         self._comment_recheck_id = ""
         self._comment_config_scope = None
+        self._comment_catalog_key = None
         self._share_request_id = ""
         self._share_recheck_id = ""
         self._share_catalog_key = None
@@ -763,8 +764,8 @@ class FansPage(QWidget):
         self.qishui_run_start.setToolTip(problem or "先核对今日剩余任务，优先所选歌曲，再轮换同歌手有效歌曲；按预设评论、分享动作并静音听歌，无需选择转发接收人。")
         job = self._qishui.get("run_job") or {}
         active = (self._run_start_pending or
-                  (self._running and (bool(self._run_active_request_id) or
-                   job.get("status") in {"run_queued", "run_preflight", "run_pending", "run_running"})) or
+                  (self._running and bool(self._run_active_request_id)) or
+                  job.get("status") in {"run_queued", "run_preflight", "run_pending", "run_running"} or
                   bool(self._listening_active_id))
         can_stop = active or self._run_start_unconfirmed
         self.qishui_run_stop.setVisible(qishui and can_stop)
@@ -975,19 +976,26 @@ class FansPage(QWidget):
         return ("较早的" if mismatch else "本次") + label + "记录（任务日期：" + day + "）"
 
     def _load_comment_state(self):
-        selected = self.qishui_comment_track.currentData()
-        self.qishui_comment_track.blockSignals(True)
-        self.qishui_comment_track.clear()
-        self.qishui_comment_track.addItem(_AUTO_QISHUI_TRACK, "")
         tracks = [] if self._comment_catalog_problem() else self._qishui.get("tracks") or []
-        for track in tracks:
-            identifier = str(track.get("id") or "")
-            if re.fullmatch(r"[1-9][0-9]{0,31}", identifier):
-                self.qishui_comment_track.addItem(str(track.get("name") or "未命名歌曲"), identifier)
-        self._select_default_qishui_track(self.qishui_comment_track, selected)
-        self.qishui_comment_track.blockSignals(False)
-        if self.qishui_comment_track.currentData() != selected:
-            self._comment_request_id = ""
+        catalog_key = (self._qishui.get("tracks_observed_at"),
+                       tuple((str(row.get("id") or ""), str(row.get("name") or ""))
+                             for row in tracks))
+        if catalog_key != self._comment_catalog_key:
+            # Rebuilding the combo on every state poll makes an open dropdown
+            # jump and loses the user's in-progress selection.
+            self._comment_catalog_key = catalog_key
+            selected = self.qishui_comment_track.currentData()
+            self.qishui_comment_track.blockSignals(True)
+            self.qishui_comment_track.clear()
+            self.qishui_comment_track.addItem(_AUTO_QISHUI_TRACK, "")
+            for track in tracks:
+                identifier = str(track.get("id") or "")
+                if re.fullmatch(r"[1-9][0-9]{0,31}", identifier):
+                    self.qishui_comment_track.addItem(str(track.get("name") or "未命名歌曲"), identifier)
+            self._select_default_qishui_track(self.qishui_comment_track, selected)
+            self.qishui_comment_track.blockSignals(False)
+            if self.qishui_comment_track.currentData() != selected:
+                self._comment_request_id = ""
         job = self._qishui.get("comment_job") or {}
         request_id = job.get("request_id")
         if (not self._comment_recheck_id and isinstance(request_id, str)
@@ -1107,21 +1115,21 @@ class FansPage(QWidget):
         tracks = [] if self._comment_catalog_problem() else self._qishui.get("tracks") or []
         catalog_key = (self._qishui.get("tracks_observed_at"),
                        tuple((str(row.get("id") or ""), str(row.get("name") or "")) for row in tracks))
-        selected = self.qishui_share_track.currentData() if catalog_key == self._share_catalog_key else ""
         if catalog_key != self._share_catalog_key:
             self._share_request_id = ""
-        self._share_catalog_key = catalog_key
-        self.qishui_share_track.blockSignals(True)
-        self.qishui_share_track.clear()
-        self.qishui_share_track.addItem(_AUTO_QISHUI_TRACK, "")
-        for row in tracks:
-            identifier = str(row.get("id") or "")
-            if re.fullmatch(r"[1-9][0-9]{0,31}", identifier) and self.qishui_share_track.findData(identifier) == -1:
-                self.qishui_share_track.addItem(str(row.get("name") or "未命名歌曲"), identifier)
-        self._select_default_qishui_track(self.qishui_share_track, selected)
-        self.qishui_share_track.blockSignals(False)
-        if self.qishui_share_track.currentData() != selected:
-            self._share_request_id = ""
+            self._share_catalog_key = catalog_key
+            selected = ""  # catalogue changed: keep the original default choice
+            self.qishui_share_track.blockSignals(True)
+            self.qishui_share_track.clear()
+            self.qishui_share_track.addItem(_AUTO_QISHUI_TRACK, "")
+            for row in tracks:
+                identifier = str(row.get("id") or "")
+                if re.fullmatch(r"[1-9][0-9]{0,31}", identifier) and self.qishui_share_track.findData(identifier) == -1:
+                    self.qishui_share_track.addItem(str(row.get("name") or "未命名歌曲"), identifier)
+            self._select_default_qishui_track(self.qishui_share_track, selected)
+            self.qishui_share_track.blockSignals(False)
+            if self.qishui_share_track.currentData() != selected:
+                self._share_request_id = ""
         # Legacy conversation sends are a separate protocol and cannot restore
         # an action intent or recipient into this action-only task panel.
         job = self._qishui.get("share_action_job") or {}
@@ -1262,19 +1270,19 @@ class FansPage(QWidget):
         tracks = [] if self._comment_catalog_problem() else self._qishui.get("tracks") or []
         catalog_key = (self._qishui.get("tracks_observed_at"),
                        tuple((str(row.get("id") or ""), str(row.get("name") or "")) for row in tracks))
-        selected = self.qishui_listening_track.currentData() if catalog_key == self._listening_catalog_key else ""
         if catalog_key != self._listening_catalog_key:
             self._listening_request_id = ""
-        self._listening_catalog_key = catalog_key
-        self.qishui_listening_track.blockSignals(True)
-        self.qishui_listening_track.clear()
-        self.qishui_listening_track.addItem(_AUTO_QISHUI_TRACK, "")
-        for row in tracks:
-            identifier = str(row.get("id") or "")
-            if re.fullmatch(r"[1-9][0-9]{0,31}", identifier) and self.qishui_listening_track.findData(identifier) == -1:
-                self.qishui_listening_track.addItem(str(row.get("name") or "未命名歌曲"), identifier)
-        self._select_default_qishui_track(self.qishui_listening_track, selected)
-        self.qishui_listening_track.blockSignals(False)
+            self._listening_catalog_key = catalog_key
+            selected = ""  # catalogue changed: keep the original default choice
+            self.qishui_listening_track.blockSignals(True)
+            self.qishui_listening_track.clear()
+            self.qishui_listening_track.addItem(_AUTO_QISHUI_TRACK, "")
+            for row in tracks:
+                identifier = str(row.get("id") or "")
+                if re.fullmatch(r"[1-9][0-9]{0,31}", identifier) and self.qishui_listening_track.findData(identifier) == -1:
+                    self.qishui_listening_track.addItem(str(row.get("name") or "未命名歌曲"), identifier)
+            self._select_default_qishui_track(self.qishui_listening_track, selected)
+            self.qishui_listening_track.blockSignals(False)
         job = self._qishui.get("listening_job") or {}
         request_id = job.get("request_id")
         valid_id = isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{16,80}", request_id)
@@ -1415,6 +1423,7 @@ class FansPage(QWidget):
             self._comment_recheck_id = ""
             self._share_request_id = ""
             self._share_recheck_id = ""
+            self._comment_catalog_key = None
             self._share_catalog_key = None
             self._listening_request_id = ""
             self._listening_recheck_id = ""

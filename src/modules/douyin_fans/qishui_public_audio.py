@@ -101,7 +101,7 @@ def decode_pcm(data):
 
 
 def play_and_report(config, session, tracks, counter, target, *, on_update=None,
-                    max_seconds=2400):
+                    max_seconds=2400, stop=None):
     """Play real audio and report each measured pass until the task is done."""
     from . import core
     from . import qishui_listening_report as report
@@ -115,11 +115,15 @@ def play_and_report(config, session, tracks, counter, target, *, on_update=None,
     played = 0.0
     index = 0
     while time.monotonic() - started_at < max_seconds:
+        if callable(stop) and stop() is True:
+            return {"ok": False, "stopped": True, "completed": None, "total": None,
+                    "played_seconds": round(played, 1), "tracks": index,
+                    "message": "已请求停止，真实播放已中断；未确认的时长不补报。"}
         seen = counter()
         if seen is None:
             raise AudioError("counter_unavailable")
         if seen[0] >= min(target, seen[1]):
-            return {"ok": True, "completed": seen[0], "total": seen[1],
+            return {"ok": True, "stopped": False, "completed": seen[0], "total": seen[1],
                     "played_seconds": round(played, 1), "tracks": index}
         track = tracks[index % len(tracks)]
         try:

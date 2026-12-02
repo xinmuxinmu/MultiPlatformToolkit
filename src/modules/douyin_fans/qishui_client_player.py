@@ -160,29 +160,76 @@ def keep_playing(serial, artist, track_id, *, attempts=3):
     return matched, description
 
 
-def play_until(serial, artist, track_id, counter, target, *, deadline_seconds=2400):
+def play_until(serial, artist, track_id, counter, target, *, deadline_seconds=2400,
+               stop=None, on_update=None):
     """Keep the client playing until the official counter reaches the target.
 
     ``counter`` returns ``(completed, total)`` from the official task service or
-    ``None`` when a read fails; the loop never invents progress.
+    ``None`` when a read fails; the loop never invents progress. ``stop`` is
+    polled during every wait so a queued stop ends the loop promptly, and
+    ``on_update`` publishes each observed counter without changing the media.
     """
+    def stopped():
+        return callable(stop) and stop() is True
+
+    def wait(seconds):
+        # Interruptible wait: a stop request must not be hidden inside sleep(90).
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if stopped():
+                return True
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        return stopped()
+
+    def publish(completed, total, elapsed, *, ok=False, message="", was_stopped=False):
+        if on_update is None:
+            return
+        try:
+            on_update({"completed": completed, "total": total,
+                       "elapsed_seconds": round(elapsed, 1), "ok": ok,
+                       "stopped": was_stopped, "message": message})
+        except Exception:
+            pass
+
     ensure_device(serial)
     silence(serial)
+    if stopped():
+        publish(None, None, 0, message="已请求停止，未启动客户端播放。", was_stopped=True)
+        return {"ok": False, "stopped": True, "completed": None, "total": None,
+                "elapsed_seconds": 0, "message": "已请求停止，未启动客户端播放。"}
     started = time.monotonic()
     last = None
     while time.monotonic() - started < deadline_seconds:
+        if stopped():
+            message = "已请求停止，客户端播放已安全中断；未确认的时长不补报。"
+            publish(last[0] if last else None, last[1] if last else None,
+                    time.monotonic() - started, message=message, was_stopped=True)
+            return {"ok": False, "stopped": True, "completed": last[0] if last else None,
+                    "total": last[1] if last else None,
+                    "elapsed_seconds": round(time.monotonic() - started, 1),
+                    "message": message}
         matched, _ = keep_playing(serial, artist, track_id)
         if not matched:
-            time.sleep(20)
+            if wait(20):
+                break
             continue
         seen = counter()
         if seen is not None:
             last = seen
+            publish(seen[0], seen[1], time.monotonic() - started)
             if seen[0] >= min(target, seen[1]):
-                return {"ok": True, "completed": seen[0], "total": seen[1],
-                        "elapsed_seconds": round(time.monotonic() - started, 1)}
-        time.sleep(90)
-    return {"ok": False, "completed": last[0] if last else None,
+                elapsed = time.monotonic() - started
+                publish(seen[0], seen[1], elapsed, ok=True,
+                        message="官方听歌计数已达到目标。")
+                return {"ok": True, "stopped": False, "completed": seen[0],
+                        "total": seen[1], "elapsed_seconds": round(elapsed, 1)}
+        if wait(90):
+            break
+    message = ("已请求停止，客户端播放已安全中断；未确认的时长不补报。" if stopped() else
+               "客户端播放未在限定时间内达到官方目标。")
+    elapsed = time.monotonic() - started
+    publish(last[0] if last else None, last[1] if last else None, elapsed,
+            message=message, was_stopped=stopped())
+    return {"ok": False, "stopped": stopped(), "completed": last[0] if last else None,
             "total": last[1] if last else None,
-            "elapsed_seconds": round(time.monotonic() - started, 1),
-            "message": "客户端播放未在限定时间内达到官方目标。"}
+            "elapsed_seconds": round(elapsed, 1), "message": message}

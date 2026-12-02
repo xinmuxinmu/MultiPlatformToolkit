@@ -694,6 +694,29 @@ def stop_qishui_listening(payload):
 def stop_qishui_run():
     """Stop future steps and active audio without waiting for the worker."""
     result = set_qishui_execution_enabled(False)
+    # A restart loses the in-memory worker while its run journal may still read
+    # "running". Close that stale record so the UI stops offering an endless
+    # stop button; a live worker will write its own final state shortly after.
+    try:
+        current = _effective_config(load_config())
+        path = _snapshot_path(current)
+        snapshot = _read_json(path, {})
+        qishui = snapshot.get("qishui") if isinstance(snapshot, dict) else None
+        job = qishui.get("run_job") if isinstance(qishui, dict) else None
+        if (isinstance(job, dict) and job.get("status")
+                in {"run_queued", "run_preflight", "run_pending", "run_running"}):
+            closed = {**job, "status": "run_stopped", "active_listening_request_id": "",
+                      "message": "已请求停止；上次执行结果未确认，未确认的时长不补报。",
+                      "updated_at": datetime.now(_SHANGHAI).isoformat(timespec="seconds")}
+            qishui["run_job"] = closed
+            last = snapshot.get("last_result")
+            if isinstance(last, dict) and isinstance(last.get("run_job"), dict):
+                snapshot["last_result"] = {**last, "run_job": closed, "status": "run_stopped",
+                                           "verified": False, "message": closed["message"]}
+            _write_json(path, snapshot)
+            result = {**result, "run_job": closed}
+    except Exception:
+        pass
     return {**result, "message": "已请求停止；不再启动后续任务，正在播放的听歌也已请求停止。"
             if result.get("stop_confirmed") else
             "已关闭执行开关，后续任务已阻止；当前播放停止结果尚未确认。"}

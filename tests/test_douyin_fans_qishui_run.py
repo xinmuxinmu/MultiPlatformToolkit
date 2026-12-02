@@ -368,6 +368,58 @@ class QishuiRunTests(unittest.TestCase):
         self.assertEqual(out["run_job"]["status"], "run_stopped")
         self.auth.assert_not_called()
 
+    def test_listening_fallback_publishes_progress_and_stops_before_next_path(self):
+        self.complete_other_tasks(11003)
+        allowed = [True]
+
+        def blocked(config, payload, **kwargs):
+            self.assertTrue(kwargs["execution_allowed"]())
+            return {"listening_job": {"request_id": payload["request_id"],
+                                      "status": "listening_blocked"},
+                    "listed": self.listed()}
+
+        self.listen.side_effect = blocked
+        seen = {}
+
+        def report(config, content, observe, session, *, stop=None, on_update=None):
+            self.counts[11003] = 300
+            observe(self.listed())
+            seen["stop"] = stop
+            on_update({"segments": 1, "reported_seconds": 5, "completed": 300})
+            self.assertFalse(stop())
+            allowed[0] = False
+            return False
+
+        with patch.object(run, "_report_listening", side_effect=report), \
+                patch.object(run, "_client_listening",
+                             side_effect=AssertionError("stop must prevent the next fallback")) as client:
+            out = self.execute(allowed=lambda: allowed[0])
+        self.assertEqual(out["run_job"]["status"], "run_stopped")
+        self.assertIn("停止", out["run_job"]["message"])
+        self.assertTrue(callable(seen["stop"]))
+        self.assertTrue(seen["stop"]())
+        client.assert_not_called()
+        self.assertTrue(any(item["run_job"].get("listening_seconds") == 300
+                            for item in self.updates if item["run_job"].get("stage") == "listening"))
+
+
+class ListeningStopSmokeTests(unittest.TestCase):
+    def test_client_playback_does_not_start_after_stop(self):
+        from modules.douyin_fans import qishui_client_player as player
+
+        def stop():
+            return True
+
+        with patch.object(player, "ensure_device") as ensure, \
+                patch.object(player, "silence") as silence, \
+                patch.object(player, "keep_playing", side_effect=AssertionError("no playback")):
+            result = player.play_until("offline-serial", "artist", "1",
+                                       lambda: (0, 1200), 1200, stop=stop)
+        self.assertTrue(result["stopped"])
+        self.assertFalse(result["ok"])
+        ensure.assert_called_once()
+        silence.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

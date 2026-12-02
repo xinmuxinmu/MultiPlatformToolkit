@@ -176,6 +176,27 @@ class QishuiRunCoreTests(unittest.TestCase):
         self.assertTrue(self.worker.jobs.empty())
         stop.assert_called_once()
 
+    def test_stop_closes_stale_running_journal_after_restart(self):
+        config = core._effective_config(core.load_config())
+        stale = {"request_id": PAYLOAD["request_id"], "status": "run_running",
+                 "stage": "listening", "active_listening_request_id": "run-old-listening",
+                 "message": "已核对今日任务，正在依次执行尚未完成的免费任务。",
+                 "observed_date": datetime.now(core._SHANGHAI).date().isoformat()}
+        core._save_qishui_outcome(config, {
+            "result": {"status": "run_running", "verified": False,
+                       "message": stale["message"], "run_job": stale},
+            "run_job": stale, "content": {}, "listed": {}, "attempts": []})
+        self.assertEqual(core.state()["qishui"]["run_job"]["status"], "run_running")
+        with patch("modules.douyin_fans.qishui_listening_jobs.stop_for_config",
+                   return_value={"stopped": 0}):
+            result = core.stop_qishui_run()
+        self.assertEqual(result["run_job"]["status"], "run_stopped")
+        current = core.state()
+        for found in (current["qishui"]["run_job"], current["last_result"]["run_job"]):
+            self.assertEqual(found["status"], "run_stopped")
+            self.assertEqual(found["active_listening_request_id"], "")
+        self.assertTrue(self.worker.jobs.empty())
+
     def test_run_progress_and_child_jobs_are_saved_to_the_current_snapshot(self):
         from modules.douyin_fans import qishui_run
         pinned = core._effective_config(core.load_config())
