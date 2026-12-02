@@ -34,6 +34,9 @@ class GatewayWebStaticTests(unittest.TestCase):
         self.assertIn("&lt;API_KEY&gt;", source)
         self.assertIn("完整模型 ID", source)
         self.assertRegex(source, r'id="credentialAuthorization" type="password"')
+        self.assertIn("apiForm('credentials/'", source)
+        self.assertNotIn("file.text()", source)
+        self.assertNotIn("readCredentialConfig", source)
         self.assertRegex(source, r'id="apiKey" type="password" readonly autocomplete="off"')
         self.assertNotIn("api('key','POST'", source)
 
@@ -81,12 +84,13 @@ const stateFixture={base_url:fixture.base_url,providers:[
   {id:'kimi',name:'Kimi',capabilities:{chat:true,local_import:true,login:true}},
   {id:'manual-provider',name:'Manual provider',capabilities:{chat:true,credential_import:true}}],
   accounts:[{id:'account-a',provider:'trae',label:'<img src=x onerror=boom>',enabled:true}]};
-const requests=[],clipboard=[],blobs=[];let mode='ok',pending=null,credentialFailure=false,loginHint;
+const requests=[],clipboard=[],blobs=[],forms=[];let mode='ok',pending=null,credentialFailure=false,credentialFailureCode='',loginHint;
 let keyMode='ok',keyValue='explicitly-requested-test-key',keyPending=[];
 const keyResponse=value=>({ok:true,json:async()=>({api_key:value})});
 const context=vm.createContext({document:{getElementById:get,createElement:tag=>new Element(tag),body:new Element('body')},
   navigator:{clipboard:{writeText:async text=>clipboard.push(text)}},
   Blob:class{constructor(parts,options){this.parts=parts;this.options=options;blobs.push(this);}},
+  FormData:class{constructor(){this.fields=[];forms.push(this);}append(...values){this.fields.push(values);}get(name){return this.fields.find(row=>row[0]===name)?.[1]??null;}},
   URL:{createObjectURL:()=> 'blob:offline-test',revokeObjectURL(){}},
   setTimeout(){return 1;},clearTimeout(){},
   fetch:async(url,options)=>{requests.push({url,options});
@@ -98,7 +102,7 @@ const context=vm.createContext({document:{getElementById:get,createElement:tag=>
       if(keyMode==='pending')return await new Promise(resolve=>keyPending.push(resolve));
       if(keyMode==='error')return {ok:false,json:async()=>({error:{message:'server echoed secret-key-in-error'}})};
       return keyResponse(keyMode==='invalid'?'':keyValue);}
-    if(url.includes('/credentials/'))return {ok:!credentialFailure,json:async()=>credentialFailure?{error:{message:'server echoed Basic private-input-secret'}}:{account:{id:'imported-test'}}};
+    if(url.includes('/credentials/'))return {ok:!credentialFailure,json:async()=>credentialFailure?{error:{code:credentialFailureCode,message:'server echoed Basic private-input-secret'}}:{account:{id:'imported-test'}}};
     if(url.includes('/login/')&&options.method==='POST')return {ok:true,json:async()=>({id:'qr-test',auth_url:'https://yun.139.com/w/#/qrcLogin?sID=test',qr_data:'data:image/png;base64,offline-test',login_hint:loginHint})};
     if(url.includes('/login/')&&options.method==='DELETE')return {ok:true,json:async()=>({ok:true})};
     if(url.includes('/accounts/'))return {ok:true,json:async()=>({ok:true})};
@@ -202,18 +206,21 @@ assert.equal(get('credentialUserId').value,'');assert.equal(get('credentialFile'
 assert.equal(keyRequests().length,1);
 ''')
 
-    def test_credential_config_only_submits_selected_fields_and_cancel_clears_secrets(self):
+    def test_credential_config_uploads_file_without_browser_parsing_and_cancel_clears_secrets(self):
         self.run_js(r'''
 get('platform').value='manual-provider';get('platform').onchange();get('credentials').onclick();
-get('credentialFile').files=[{size:200,text:async()=>JSON.stringify({authorization:'Basic config-secret',account:'a',realToken:'t',userId:'u',baseUrl:'https://untrusted.invalid',apiKey:'unrelated-secret',extra:{ignore:true}})}];
-await get('credentialFile').onchange();assert.equal(get('credentialAuthorization').value,'Basic config-secret');
+const file={name:'config.json',size:200,source:'config file with private fields'};
+get('credentialFile').files=[file];await get('credentialFile').onchange();
+assert.equal(get('credentialAuthorization').value,'');assert.match(get('credentialStatus').textContent,/config.json/);
+get('credentialAuthorization').value='Basic manual-secret';get('credentialUserId').value='manual-user';
 await get('credentialSubmit').onclick();
-const body=JSON.parse(requests.find(r=>r.url.includes('/credentials/')).options.body);
-assert.deepEqual(body,{authorization:'Basic config-secret',account:'a',realToken:'t',user_id:'u'});
-assert(!JSON.stringify(body).includes('unrelated-secret'));assert.equal(run('Object.keys(credentialConfig).length'),0);
+const request=requests.find(r=>r.url.endsWith('/credentials/manual-provider/config'));
+assert.equal(request.options.method,'POST');assert.equal(request.options.headers,undefined);
+assert.equal(request.options.body.get('config'),file);
+assert.deepEqual(request.options.body.fields,[['config',file,'config.json'],['authorization','Basic manual-secret'],['user_id','manual-user']]);
 get('credentials').onclick();get('credentialAuthorization').value='Basic cancel-secret';get('credentialUserId').value='cancel-user';
 get('credentialCancel').onclick();assert.equal(get('credentialAuthorization').value,'');assert.equal(get('credentialUserId').value,'');
-assert.equal(get('credentialFile').value,'');assert.equal(run('Object.keys(credentialConfig).length'),0);
+assert.equal(get('credentialFile').value,'');
 get('credentials').onclick();assert.equal(get('credentialAuthorization').value,'');get('credentialCancel').onclick();
 ''')
 
@@ -221,30 +228,36 @@ get('credentials').onclick();assert.equal(get('credentialAuthorization').value,'
         self.run_js(r'''
 get('platform').value='manual-provider';get('platform').onchange();get('credentials').onclick();
 await get('credentialSubmit').onclick();assert(!requests.some(r=>r.url.includes('/credentials/')));
-get('credentialFile').files=[{size:20,text:async()=>'{"authorization":"Basic broken-secret'}];
-await get('credentialFile').onchange();assert.match(get('credentialStatus').textContent,/配置文件无效/);
-assert(!get('credentialStatus').textContent.includes('broken-secret'));
-get('credentialAuthorization').value='Basic private-input-secret';credentialFailure=true;
-await get('credentialSubmit').onclick();assert.match(get('credentialStatus').textContent,/凭据导入失败/);
+const file={name:'config.json',size:20,source:'{"authorization":"Basic private-input-secret"'};
+get('credentialFile').files=[file];
+await get('credentialFile').onchange();assert.match(get('credentialStatus').textContent,/config.json/);
+assert(!get('credentialStatus').textContent.includes('private-input-secret'));credentialFailure=true;credentialFailureCode='invalid_credential_config';
+await get('credentialSubmit').onclick();assert.match(get('credentialStatus').textContent,/配置文件无效/);
 assert(!get('credentialStatus').textContent.includes('private-input-secret'));
 assert.equal(get('credentialAuthorization').value,'');assert.equal(get('credentialSubmit').disabled,false);
+assert.equal(requests.at(-1).options.body.get('config'),file);
+const oversized={name:'large-config.json',size:1024*1024+1};credentialFailureCode='credential_config_too_large';
+get('credentialFile').files=[oversized];await get('credentialFile').onchange();
+await get('credentialSubmit').onclick();assert.match(get('credentialStatus').textContent,/不能超过 1 MiB/);
+assert(!get('credentialStatus').textContent.includes('private-input-secret'));
 assert.equal(get('credentialDialog').open,true);assert.equal(keyRequests().length,1);
 get('credentialDialog').oncancel({preventDefault(){}});assert.equal(get('credentialDialog').open,false);
 ''')
 
-    def test_bom_config_loads_and_cleared_inputs_do_not_reuse_config_values(self):
+    def test_bom_config_is_forwarded_without_browser_parsing_or_stale_fields(self):
         self.run_js(r'''
 get('platform').value='manual-provider';get('platform').onchange();get('credentials').onclick();
-get('credentialFile').files=[{size:200,text:async()=>String.fromCharCode(0xFEFF)+JSON.stringify({authorization:'Basic old-authorization',account:'fallback-account',realToken:'fallback-token',userId:'old-user'})}];
-await get('credentialFile').onchange();assert.equal(get('credentialAuthorization').value,'Basic old-authorization');
-assert.equal(get('credentialUserId').value,'old-user');
-get('credentialAuthorization').value='';get('credentialUserId').value='';await get('credentialSubmit').onclick();
-assert.deepEqual(JSON.parse(requests.find(r=>r.url.includes('/credentials/')).options.body),{account:'fallback-account',realToken:'fallback-token'});
+const bomFile={name:'config.json',size:200,source:'\\uFEFF{"authorization":"Basic old-authorization","account":"fallback-account","realToken":"fallback-token","userId":"old-user"}'};
+get('credentialFile').files=[bomFile];await get('credentialFile').onchange();
+assert.equal(get('credentialAuthorization').value,'');assert.equal(get('credentialUserId').value,'');
+await get('credentialSubmit').onclick();
+assert.equal(requests.find(r=>r.url.endsWith('/credentials/manual-provider/config')).options.body.get('config'),bomFile);
 get('credentials').onclick();
-get('credentialFile').files=[{size:70,text:async()=>JSON.stringify({authorization:'Basic old-only-authorization',userId:'old-user'})}];
-await get('credentialFile').onchange();get('credentialAuthorization').value='';get('credentialUserId').value='';
+const secondFile={name:'config.json',size:70,source:'{"authorization":"Basic old-only-authorization","userId":"old-user"}'};
+get('credentialFile').files=[secondFile];await get('credentialFile').onchange();
 const count=requests.filter(r=>r.url.includes('/credentials/')).length;await get('credentialSubmit').onclick();
-assert.equal(requests.filter(r=>r.url.includes('/credentials/')).length,count);assert.match(get('credentialStatus').textContent,/请粘贴完整 Basic/);
+assert.equal(requests.filter(r=>r.url.includes('/credentials/')).length,count+1);
+assert.equal(requests.filter(r=>r.url.endsWith('/credentials/manual-provider/config')).at(-1).options.body.get('config'),secondFile);
 get('credentialCancel').onclick();
 ''')
 

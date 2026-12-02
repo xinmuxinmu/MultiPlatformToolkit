@@ -8,7 +8,7 @@ from urllib.parse import quote
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QHBoxLayout, QMessageBox, QPlainTextEdit, QPushButton,
+    QCheckBox, QComboBox, QHBoxLayout, QMessageBox, QPlainTextEdit, QPushButton,
     QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -30,6 +30,10 @@ class TaskPage(QWidget):
         self._concept_sign_pending = False
         self.concept_login_button = None
         self.concept_sign_button = None
+        self.bili_account_selector = None
+        self._bili_accounts = []
+        self._bili_managed_accounts = []
+        self._bili_managed_active_id = ""
         self._login_pending = False
         self._xingchi_login_stage = "idle"
         self._xingchi_login_message = ""
@@ -54,7 +58,7 @@ class TaskPage(QWidget):
         self.run_button = self.add_button(toolbar, "执行任务", self.run)
         if prefix == "/kugou":
             self.concept_login_button = self.add_button(
-                toolbar, "概念版扫码登录", lambda: self.kugou_login("lite"))
+                toolbar, "概念版扫码登录", lambda: self.kugou_login("concept_sign"))
             self.concept_login_button.setToolTip("获取酷狗概念版登录态，供概念版每日签到使用。")
             self.concept_login_button.setEnabled(False)
             self.concept_sign_button = self.add_button(toolbar, "概念版签到", self.concept_sign)
@@ -112,6 +116,21 @@ class TaskPage(QWidget):
         settings_layout.setSpacing(12)
         self.account_settings = Card("账号与登录")
         self.account_settings.content.addWidget(label(self._login_hint(), muted=True))
+        if prefix == "/bili-vip":
+            account_row = QHBoxLayout()
+            account_row.addWidget(label("用于大会员任务的 B站账号", muted=True))
+            self.bili_account_selector = QComboBox()
+            self.bili_account_selector.setObjectName("biliVipAccountSelector")
+            self.bili_account_selector.setMinimumWidth(260)
+            self.bili_account_selector.setToolTip(
+                "选择大会员任务使用的 B站登录账号；账号可在 B站聊天记录页添加。")
+            self.bili_account_selector.currentIndexChanged.connect(self._mark_dirty)
+            account_row.addWidget(self.bili_account_selector, 1)
+            self.account_settings.content.addLayout(account_row)
+            self.bili_account_source_hint = label(
+                "“使用当前账号”会跟随 B站聊天页的当前登录账号；指定账号后则固定使用该账号。",
+                muted=True)
+            self.account_settings.content.addWidget(self.bili_account_source_hint)
         self.heybox_login_form = None
         if prefix == "/heybox":
             from .heybox_login import HeyboxLoginWidget
@@ -195,7 +214,7 @@ class TaskPage(QWidget):
 
     def _login_hint(self):
         if self.prefix == "/ai-checkin": return "推荐点击“常用浏览器登录”，完成官网验证后用“导入登录账号”添加账号；也可尝试“独立窗口登录”自动读取登录态。每次添加一个账号，一键签到处理所有启用账号。未添加账号时可使用下方手动 Token；添加后以账号列表为准。其他桌面平台读取本机登录态。"
-        if self.prefix == "/bili-vip": return "默认复用 B站聊天账号。请先在 B站聊天页登录，或切换为手动 Cookie。"
+        if self.prefix == "/bili-vip": return "大会员任务可复用 B站聊天页中的登录账号，也可在设置中使用手动 Cookie。多个 B站账号可在 B站聊天记录页登录添加。"
         if self.prefix == "/kugou": return "App 扫码用于听歌与广告任务；勋章需另存网页登录态。两种登录态分别保留。"
         if self.prefix == "/signin": return "选择本次要签到的平台。微博和吾爱支持浏览器登录，贴吧可在下方手动填写 Cookie。"
         if self.prefix == "/heybox": return "直接输入手机号接收短信并登录。仅遇到人机验证时打开验证页，通过后自动继续。"
@@ -205,6 +224,9 @@ class TaskPage(QWidget):
         self._dirty = True
         self._revision += 1
         self.status.setText("有未保存的设置。")
+        if self.bili_account_selector is not None and self.config_loaded:
+            self._update_bili_account_source_controls()
+            self._render_overview()
         if self.task_picker:
             try:
                 current = self.settings.value()
@@ -256,6 +278,15 @@ class TaskPage(QWidget):
             self.settings.set_config(config)
         elif merge_login and self.prefix != "/ai-checkin":
             self.settings.merge_login(config)
+        if self.bili_account_selector is not None:
+            self._set_bili_account_options(
+                state.get("accounts") or [],
+                str(config.get("bili_chat_account") or ""),
+                preserve=self._dirty)
+            managed = state.get("managed_accounts") or {}
+            self._bili_managed_accounts = [dict(item) for item in managed.get("accounts", [])
+                                           if isinstance(item, dict) and item.get("id")]
+            self._bili_managed_active_id = str(managed.get("active_id") or "")
         self.config_loaded = True
         if self.prefix == "/ai-checkin":
             self._set_xingchi_accounts(state.get("xingchi_accounts") or [])
@@ -282,6 +313,42 @@ class TaskPage(QWidget):
 
     def _render_overview(self):
         data = overview_data(self.prefix, self.state, self._summary)
+        if self.prefix == "/bili-vip":
+            config = (self.settings.value() if self.config_loaded
+                      else self.state.get("config") or {})
+            source = config.get("cookie_source") or "bili_chat"
+            if source == "manual":
+                data["login"] = "正在使用手动填写的 Cookie"
+            elif source == "account_center":
+                account = next((item for item in self._bili_managed_accounts
+                                if str(item.get("id") or "") == self._bili_managed_active_id), None)
+                if account:
+                    account_name = account.get("name") or "B站账号"
+                    data["account"] = account_name
+                    data["login"] = "大会员任务使用账号管理中的当前账号：" + str(account_name)
+                else:
+                    data["login"] = "账号管理中还没有可用于大会员任务的 B站账号。"
+            else:
+                selected = (self.bili_account_selector.currentData()
+                            if self.bili_account_selector is not None else
+                            config.get("bili_chat_account") or "")
+                active_id = next((str(item.get("id") or "") for item in self._bili_accounts
+                                  if item.get("active")), "")
+                target_id = str(selected or active_id)
+                account = next((item for item in self._bili_accounts
+                                if str(item.get("id") or "") == target_id), None)
+                if account:
+                    account_name = (account.get("nickname") or account.get("name")
+                                    or "B站账号")
+                    data["account"] = account_name
+                    data["login"] = ("大会员任务使用：" + str(account_name)
+                                        + ("（选择尚未保存）" if self._dirty else ""))
+                elif self._bili_accounts:
+                    data["login"] = "所选 B站账号暂不可用，请重新选择。"
+                else:
+                    data["login"] = "请先到 B站聊天记录页登录 B站账号。"
+        if self.prefix == "/bili-vip":
+            self._update_bili_account_source_controls()
         self.account_name.setText(str(data["account"]))
         self.account_login.setText(str(data["login"]))
         self.account_detail.setText(str(data["detail"]))
@@ -290,10 +357,55 @@ class TaskPage(QWidget):
         self.overview_notice.setText(str(data["notice"]))
         self.missions.show_tasks(data["tasks"])
 
+    def _set_bili_account_options(self, accounts, selected_id="", *, preserve=False):
+        selector = self.bili_account_selector
+        if selector is None:
+            return
+        self._bili_accounts = [dict(item) for item in accounts if isinstance(item, dict)
+                               and item.get("id")]
+        current_id = (selector.currentData() if preserve and selector.count() else selected_id)
+        active = next((item for item in self._bili_accounts if item.get("active")), None)
+        active_name = ((active.get("nickname") or active.get("name") or "B站账号")
+                       if active else "未找到已登录账号")
+        blocked = selector.blockSignals(True)
+        selector.clear()
+        selector.addItem(f"使用当前账号：{active_name}", "")
+        for account in self._bili_accounts:
+            account_id = str(account.get("id") or "")
+            name = str(account.get("nickname") or account.get("name") or "B站账号")
+            if account.get("uid"):
+                name += f"（UID {account['uid']}）"
+            if account.get("active"):
+                name += " · 当前"
+            selector.addItem(name, account_id)
+        selected_id = str(current_id or "")
+        index = selector.findData(selected_id)
+        if index < 0 and selected_id:
+            selector.addItem("所选账号不可用（请重新选择）", selected_id)
+            index = selector.count() - 1
+        selector.setCurrentIndex(index if index >= 0 else 0)
+        selector.blockSignals(blocked)
+
+    def _update_bili_account_source_controls(self):
+        if self.bili_account_selector is None:
+            return
+        config = self.settings.value() if self.config_loaded else (self.state.get("config") or {})
+        source = config.get("cookie_source") or "bili_chat"
+        chat_selected = source == "bili_chat"
+        self.bili_account_selector.setEnabled(chat_selected)
+        self.bili_account_source_hint.setText(
+            "选择 B站聊天页中的登录账号；“使用当前账号”会跟随聊天页当前账号。"
+            if chat_selected else
+            "当前使用账号管理中的 B站账号；要改用聊天页登录态，请在上方切换登录态来源。"
+            if source == "account_center" else
+            "当前使用手动填写的 Cookie；B站聊天账号选择会保留，切回对应来源时可继续使用。")
+
     def current_config(self):
         if not self.config_loaded:
             raise ValueError("设置仍在读取，请稍候。")
         config = self.settings.value()
+        if self.bili_account_selector is not None and config.get("cookie_source", "bili_chat") == "bili_chat":
+            config["bili_chat_account"] = str(self.bili_account_selector.currentData() or "")
         if self.selection: config = self.selection.update_config(config)
         if self.task_picker: config = self.task_picker.update_config(config)
         return config
@@ -637,7 +749,13 @@ class TaskPage(QWidget):
         platform = platform or (self.settings.value().get("platform", "standard")
                                 if self.config_loaded else "standard")
         dialog = KugouLoginDialog(self.api, platform, self)
-        dialog.saved.connect(lambda: self.refresh(merge_login=True))
+        def login_saved():
+            if platform in {"concept_sign", "concept"}:
+                self.status.setText("概念版签到接口验证通过，专用登录态已保存，可以重试签到。")
+            else:
+                self.refresh(merge_login=True)
+        dialog.saved.connect(login_saved)
+        dialog.unverified.connect(lambda message: self.status.setText(message))
         self._dialogs.append(dialog)
         dialog.show()
         dialog.start()

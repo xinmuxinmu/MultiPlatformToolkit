@@ -82,9 +82,10 @@ class BiliError(Exception):
 # ---------------------------------------------------------------- 配置
 
 DEFAULT_CONFIG = {
-    # bili_chat：复用 B 站聊天模块的登录态；manual：用下面手填的 Cookie
+    # Legacy values remain readable; new credentials live in account_center.
     "cookie_source": "bili_chat",
     "cookie": "",
+    "bili_chat_account": "",
     "sign_enable": True,
     "express_enable": True,   # 大会员等级加速包（看视频 1 分钟换 10 经验）
     "bonus_enable": True,     # 福利任务 / 体验任务，一次性
@@ -108,9 +109,66 @@ def load_config() -> dict:
                     cfg[k] = saved[k]
     except Exception:
         pass
+    from modules.account_center import cookies as cookie_accounts
+    legacy_cookie = cfg.get("cookie") or ""
+    legacy_name = "B站大会员账号"
+    legacy_identity = ""
+    if not legacy_cookie and cfg.get("cookie_source") == "bili_chat":
+        try:
+            selected = str(cfg.get("bili_chat_account") or "")
+            legacy_cookie = cookie_from_bili_chat(selected)
+            chat_account = next((item for item in bili_chat_accounts()
+                                 if item.get("id") == selected), None)
+            if chat_account is None and not selected:
+                chat_account = next((item for item in bili_chat_accounts()
+                                     if item.get("active")), None)
+            if chat_account:
+                legacy_name = chat_account.get("nickname") or chat_account.get("name") or legacy_name
+                legacy_identity = "bili-chat:" + str(chat_account.get("id") or "")
+        except BiliError:
+            pass
+    cookie_accounts.migrate_legacy(
+        "bili_vip", {"cookie": legacy_cookie}, name=legacy_name,
+        identity=legacy_identity)
+    account_id = cookie_accounts.active_account_id("bili_vip")
+    if account_id:
+        credentials = cookie_accounts.get_credentials("bili_vip", account_id)
+        if credentials.get("cookie"):
+            cfg["cookie"] = credentials["cookie"]
+            cfg["cookie_source"] = "account_center"
     return cfg
 
 def save_config(cfg: dict):
+    source = str(cfg.get("cookie_source") or "bili_chat")
+    cookie = str(cfg.get("cookie") or "").strip()
+    from modules.account_center import cookies as cookie_accounts
+    if source == "manual" and cookie:
+        account_id = cookie_accounts.active_account_id("bili_vip")
+        if account_id:
+            cookie_accounts.set_credentials("bili_vip", {"cookie": cookie},
+                                            source="manual")
+        else:
+            cookie_accounts.save_login_account(
+                "bili_vip", {"cookie": cookie}, name="B站大会员账号",
+                source="manual")
+    elif source == "bili_chat":
+        account_id = str(cfg.get("bili_chat_account") or "")
+        try:
+            cookie = cookie_from_bili_chat(account_id)
+        except BiliError:
+            cookie = ""
+        if cookie:
+            account = next((item for item in bili_chat_accounts()
+                            if item.get("id") == account_id), None)
+            if account is None and not account_id:
+                account = next((item for item in bili_chat_accounts()
+                                if item.get("active")), None)
+            identity = "bili-chat:" + str((account or {}).get("id") or "")
+            cookie_accounts.save_login_account(
+                "bili_vip", {"cookie": cookie},
+                name=((account or {}).get("nickname") or (account or {}).get("name")
+                      or "B站大会员账号"),
+                identity=identity, source="bili_chat")
     with _cfg_lock:
         CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
 
@@ -459,7 +517,7 @@ class VipBigPoint:
 
     def _client(self) -> Client:
         source = (self.cfg.get("cookie_source") or "bili_chat").strip()
-        if source == "manual":
+        if source in {"manual", "account_center"}:
             cookie = self.cfg.get("cookie") or ""
             if not parse_cookie(cookie).get("SESSDATA"):
                 raise BiliError("设置里填的 Cookie 里没有 SESSDATA")

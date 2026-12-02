@@ -50,12 +50,27 @@ class DesktopStartupTests(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.application.processEvents()
 
+    def page_index(self, name):
+        return next(i for i, spec in enumerate(self.window.specs) if spec[0] == name)
+
     def test_startup_creates_only_the_initial_page(self):
         self.assertEqual(self.window.pages.count(), len(self.window.specs))
         self.assertEqual(set(self.window._loaded_pages), {0})
-        self.assertEqual(self.window.api.calls, ["/qq/api/state"])
+        self.assertEqual(self.window.api.calls, ["/ai-gateway/api/state", "/ai-gateway/api/key"])
+        self.assertTrue(self.window.side.account_button.isEnabled())
         for index in range(1, self.window.pages.count()):
             self.assertIs(type(self.window.pages.widget(index)), QWidget)
+
+    def test_navigation_groups_and_music_platform_entry_follow_user_tasks(self):
+        names = [(name, group) for name, group, _, _ in self.window.specs]
+        self.assertEqual(names[0], ("AI 账号与反代", "AI 接入"))
+        self.assertEqual(names[1], ("火花续期", "AI 接入"))
+        daily = [name for name, group in names if group == "每日任务"]
+        self.assertEqual(daily[:3], ["一键签到", "音乐平台签到", "B站大会员"])
+        self.assertEqual(next(group for name, group in names if name == "StarSky"), "每日任务")
+        self.assertIn(("高德地图", "每日任务"), names)
+        self.assertEqual(self.window.settings_index,
+                         next(i for i, spec in enumerate(self.window.specs) if spec[0] == "全局设置"))
 
     def test_every_sidebar_page_opens_at_its_original_index(self):
         for index, (name, group, icon, factory) in enumerate(self.window.specs):
@@ -68,19 +83,20 @@ class DesktopStartupTests(unittest.TestCase):
                 self.assertIn(name, self.window.top.breadcrumb.text())
 
     def test_returning_to_a_page_preserves_unsaved_controls(self):
-        self.window.select_page(1)
+        signin_index = self.page_index("一键签到")
+        self.window.select_page(signin_index)
         page = self.window.pages.currentWidget()
         page.target_checks["weibo"].setChecked(False)
         self.window.select_page(0)
-        self.window.select_page(1)
+        self.window.select_page(signin_index)
         self.assertIs(self.window.pages.currentWidget(), page)
         self.assertFalse(page.target_checks["weibo"].isChecked())
 
     def test_theme_change_before_and_after_opening_settings(self):
         self.window.apply_theme("light")
-        self.assertNotIn(15, self.window._loaded_pages)
+        self.assertNotIn(self.window.settings_index, self.window._loaded_pages)
         self.settings["theme"] = "light"
-        self.window.select_page(15)
+        self.window.select_page(self.window.settings_index)
         settings_page = self.window.pages.currentWidget()
         self.assertEqual(settings_page.theme.currentData(), "light")
         self.window.apply_theme("dark")
@@ -112,16 +128,23 @@ class DesktopStartupTests(unittest.TestCase):
         checked = [index for index, button in window.side.buttons if button.isChecked()]
         visible = [button.text() for _, button in window.side.buttons if not button.isHidden()]
         self.assertEqual(checked, [2])
-        self.assertEqual(visible, ["网易云乐迷团"])
+        self.assertEqual(visible, ["音乐平台签到"])
 
     def test_poll_only_reaches_the_current_page(self):
-        initial = self.window.pages.currentWidget()
         self.window.select_page(1)
+        initial = self.window.pages.currentWidget()
+        self.window.select_page(2)
         current = self.window.pages.currentWidget()
         with patch.object(initial, "poll") as initial_poll, patch.object(current, "poll") as current_poll:
             self.window.poll()
         initial_poll.assert_not_called()
         current_poll.assert_called_once_with()
+
+    def test_account_manager_is_reachable_from_the_sidebar(self):
+        with patch("app.desktop.account_manager_dialog.AccountManagerDialog") as dialog_type:
+            self.window.side.account_button.click()
+        dialog_type.assert_called_once_with(self.window.api, self.window)
+        dialog_type.return_value.exec.assert_called_once_with()
 
     def pending_window(self):
         service = SimpleNamespace(ready=threading.Event(), error="", start=Mock())
@@ -141,13 +164,14 @@ class DesktopStartupTests(unittest.TestCase):
         self.assertTrue(window.isVisible())
         self.assertEqual(heartbeat, [True])
         self.assertFalse(window.pages.currentWidget().isEnabled())
+        self.assertFalse(window.side.account_button.isEnabled())
         self.assertEqual(window.api.calls, [])
         for index in range(len(window.specs)):
             with self.subTest(page=index):
                 window.select_page(index)
                 window.poll()
                 self.assertEqual(window.api.calls, [])
-                self.assertEqual(window.pages.currentWidget().isEnabled(), index == 15)
+                self.assertEqual(window.pages.currentWidget().isEnabled(), index == window.settings_index)
         ready.assert_not_called()
         failed.assert_not_called()
 
@@ -172,7 +196,8 @@ class DesktopStartupTests(unittest.TestCase):
 
     def test_ready_activates_only_current_page_and_notifies_once(self):
         window, service, ready, failed, closed = self.pending_window()
-        window.select_page(1)
+        signin_index = next(i for i, spec in enumerate(window.specs) if spec[0] == "一键签到")
+        window.select_page(signin_index)
         service.ready.set()
         window.service_status()
         window.service_status()
@@ -185,16 +210,17 @@ class DesktopStartupTests(unittest.TestCase):
 
     def test_settings_and_theme_work_before_service_is_ready(self):
         window, service, ready, failed, closed = self.pending_window()
-        window.select_page(15)
+        window.select_page(window.settings_index)
         self.assertTrue(window.pages.currentWidget().isEnabled())
         window.apply_theme("light")
         self.assertEqual(window.pages.currentWidget().theme.currentData(), "light")
         self.assertEqual(window.api.calls, [])
         service.ready.set()
         window.service_status()
+        self.assertTrue(window.side.account_button.isEnabled())
         self.assertEqual(window.api.calls, [])
         window.select_page(0)
-        self.assertEqual(window.api.calls, ["/qq/api/state"])
+        self.assertEqual(window.api.calls, ["/ai-gateway/api/state", "/ai-gateway/api/key"])
 
     def test_startup_failure_is_visible_and_does_not_activate_business_pages(self):
         window, service, ready, failed, closed = self.pending_window()

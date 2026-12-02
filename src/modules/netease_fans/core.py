@@ -168,6 +168,16 @@ def load_config() -> dict:
                 cfg.update({k: v for k, v in saved.items() if k in cfg})
     except Exception:
         pass
+    from modules.account_center import cookies as cookie_accounts
+    cookie_accounts.migrate_legacy(
+        "netease_fans", {"cookie": cfg.get("cookie", ""),
+                         "device_id": cfg.get("device_id", "")})
+    account_id = cookie_accounts.active_account_id("netease_fans")
+    if account_id:
+        credentials = cookie_accounts.get_credentials("netease_fans", account_id)
+        cfg["cookie"] = credentials.get("cookie", "")
+        if credentials.get("device_id"):
+            cfg["device_id"] = credentials["device_id"]
     if not cfg.get("device_id"):
         cfg["device_id"] = uuid.uuid4().hex[:16].upper()
         save_config(cfg)
@@ -175,6 +185,13 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict):
+    from modules.account_center import cookies as cookie_accounts
+    account_id = cookie_accounts.active_account_id("netease_fans")
+    if cfg.get("cookie") or account_id:
+        cookie_accounts.set_credentials(
+            "netease_fans", {"cookie": cfg.get("cookie", ""),
+                              "device_id": cfg.get("device_id", "")},
+            source="settings")
     with _cfg_lock:
         HOME.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(
@@ -1257,10 +1274,13 @@ def norm_cookie(text: str) -> str:
 # ---------------------------------------------------------------- 快捷登录
 
 def _save_login_cookie(cookie: str, who: str):
-    """快捷登录拿到 Cookie 后由通用登录器回调，写进本模块配置。"""
-    cfg = load_config()
-    cfg["cookie"] = cookie
-    save_config(cfg)
+    """Store a newly verified login as its own selectable account."""
+    from modules.account_center import cookies as cookie_accounts
+    identity = str(who or "").strip()
+    cookie_accounts.save_login_account(
+        "netease_fans", {"cookie": norm_cookie(cookie)},
+        name=(f"网易云音乐 {identity}" if identity else "网易云音乐账号"),
+        identity=identity, source="login")
 
 
 def _bind_login():

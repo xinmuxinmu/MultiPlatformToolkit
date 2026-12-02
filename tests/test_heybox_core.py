@@ -60,6 +60,8 @@ class HeyboxAuthTests(unittest.TestCase):
             core.captcha_query({"ticket": "trerror_123", "randstr": "x"})
 
     def test_success_only_saves_after_task_snapshot_and_preserves_web_cookie(self):
+        from modules.account_center import cookies as cookie_accounts
+
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config_path = root / "config.json"
@@ -68,13 +70,82 @@ class HeyboxAuthTests(unittest.TestCase):
             session.update({"device_id": "device-1", "x_xhh_tokenid": "token-1", "heybox_id": "-1"})
             core._APP_LOGIN.update(stage="code", phone="+8613800138000",
                                    session=session, expires_at=core.time.time() + 60)
-            with patch.object(core, "CONFIG_PATH", config_path), patch.object(core, "AppClient", _FakeAppClient):
+            with patch.object(core, "CONFIG_PATH", config_path), \
+                    patch.object(cookie_accounts, "STORE_PATH", root / "accounts.json"), \
+                    patch.object(core, "AppClient", _FakeAppClient):
                 result = core.app_login_verify("13800138000", "123456")
                 saved = json.loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual(result["stage"], "success")
             self.assertEqual(saved["cookie"], "pkey=web-old")
             self.assertEqual(saved["app_session"]["pkey"], "new-pkey")
             self.assertEqual(saved["app_session"]["heybox_id"], "12345")
+
+    def test_saving_settings_with_blank_secret_fields_keeps_account_credentials(self):
+        from modules.account_center import cookies as cookie_accounts
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path = root / "accounts.json"
+            config_path = root / "heybox-config.json"
+            home = root / "heybox"
+            with patch.object(cookie_accounts, "STORE_PATH", store_path):
+                account = cookie_accounts.create_account(
+                    "heybox", "我的账号",
+                    {"cookie": "pkey=web-secret", "heybox_id": "12345",
+                     "app_pkey": "app-secret",
+                     "app_x_xhh_tokenid": "device-secret"})
+                cfg = {**core.DEFAULT_CONFIG, "cookie": "", "heybox_id": "12345",
+                       "app_session": dict(core.DEFAULT_CONFIG["app_session"]),
+                       "sign_enable": False}
+                with patch.object(core, "CONFIG_PATH", config_path), \
+                        patch.object(core, "HOME", home):
+                    core.save_config(cfg)
+                saved = cookie_accounts.get_credentials("heybox", account["id"])
+
+        self.assertEqual(saved["cookie"], "pkey=web-secret")
+        self.assertEqual(saved["app_pkey"], "app-secret")
+        self.assertEqual(saved["app_x_xhh_tokenid"], "device-secret")
+
+    def test_active_account_supplies_its_own_app_identity_and_session(self):
+        from modules.account_center import cookies as cookie_accounts
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path = root / "accounts.json"
+            config_path = root / "heybox-config.json"
+            config_path.write_text(json.dumps({
+                "cookie": "pkey=legacy-web", "heybox_id": "11111",
+                "app_session": {"pkey": "legacy-app",
+                                "x_xhh_tokenid": "legacy-token",
+                                "heybox_id": "11111"},
+            }), encoding="utf-8")
+            with patch.object(cookie_accounts, "STORE_PATH", store_path):
+                first = cookie_accounts.create_account(
+                    "heybox", "第一个账号",
+                    {"heybox_id": "11111", "app_pkey": "first-app",
+                     "app_x_xhh_tokenid": "first-token",
+                     "app_heybox_id": "11111",
+                     "app_device_id": "first-device"})
+                second = cookie_accounts.create_account(
+                    "heybox", "第二个账号",
+                    {"heybox_id": "22222", "app_pkey": "second-app",
+                     "app_x_xhh_tokenid": "second-token",
+                     "app_heybox_id": "22222",
+                     "app_device_id": "second-device"})
+                cookie_accounts.activate_account("heybox", second["id"])
+                with patch.object(core, "CONFIG_PATH", config_path):
+                    cfg = core.load_config()
+                client = core.HeyboxDaily(cfg, lambda *_: None)._client()
+
+        self.assertTrue(core.app_login_ready(cfg))
+        self.assertEqual(cfg["heybox_id"], "22222")
+        self.assertEqual(cfg["app_session"]["heybox_id"], "22222")
+        self.assertEqual(client.heybox_id, "22222")
+        self.assertEqual(client.app_session["pkey"], "second-app")
+        self.assertEqual(client.app_session["x_xhh_tokenid"], "second-token")
+        self.assertEqual(client.device_id, "second-device")
+        self.assertNotEqual(client.app_session["pkey"], "legacy-app")
+        self.assertNotEqual(client.app_session["pkey"], "first-app")
 
     def test_task_account_mismatch_does_not_save_new_credentials(self):
         with tempfile.TemporaryDirectory() as temp:

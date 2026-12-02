@@ -110,7 +110,13 @@ def _save(path: Path, cfg: dict):
         tmp.replace(path)
 
 def load_music() -> dict:
-    return _load(MUSIC_CONFIG, DEFAULT_MUSIC)
+    data = _load(MUSIC_CONFIG, DEFAULT_MUSIC)
+    from modules.account_center import cookies as cookie_accounts
+    cookie_accounts.migrate_legacy("qq_music", {"cookie": data.get("cookie", "")})
+    account_id = cookie_accounts.active_account_id("qq_music")
+    if account_id:
+        data["cookie"] = cookie_accounts.get_credentials("qq_music", account_id).get("cookie", "")
+    return data
 
 def save_music(cfg: dict):
     data = {k: cfg.get(k, v) for k, v in DEFAULT_MUSIC.items()}
@@ -134,6 +140,9 @@ def save_music(cfg: dict):
     from modules.qq_tasks import scheduler
     scheduler.validate_config(data)
     _save(MUSIC_CONFIG, data)
+    from modules.account_center import cookies as cookie_accounts
+    if data["cookie"] or cookie_accounts.active_account_id("qq_music"):
+        cookie_accounts.set_credentials("qq_music", {"cookie": data["cookie"]}, source="settings")
 
 def load_state() -> dict:
     try:
@@ -1556,9 +1565,12 @@ def _verify_music(cookie: str) -> tuple[bool, str]:
     return True, str(ck.get("uin") or ck.get("wxuin") or "")
 
 def _save_music_login(cookie: str, who: str):
-    cfg = load_music()
-    cfg["cookie"] = cookie
-    save_music(cfg)
+    from modules.account_center import cookies as cookie_accounts
+    identity = str(who or "").strip()
+    cookie_accounts.save_login_account(
+        "qq_music", {"cookie": norm_cookie(cookie)},
+        name=(f"QQ 音乐 {identity}" if identity else "QQ 音乐账号"),
+        identity=identity, source="login")
 
 def _bind_login():
     from app import quick_login

@@ -10,10 +10,10 @@ from urllib.parse import quote
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QFileDialog, QFrame, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .widgets import JsonTree
@@ -59,6 +59,76 @@ def attachments(message):
         if message.get(key):
             result.append(message[key])
     return list(dict.fromkeys(str(value) for value in result if value))
+
+
+def _marker_value(value):
+    """Return a boolean only for explicit, unambiguous direction markers."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        value = value.strip().casefold()
+        if value in {"1", "true", "yes", "self", "me", "mine", "outgoing"}:
+            return True
+        if value in {"0", "false", "no", "incoming", "received"}:
+            return False
+    return None
+
+
+def _message_side(message):
+    """Use only explicit direction data; keep platform-specific sender IDs neutral."""
+    direction = str(message.get("direction") or message.get("side") or "").strip().casefold()
+    if direction in {"out", "outgoing", "self", "me", "sent"}:
+        return "outgoing"
+    if direction in {"in", "incoming", "received"}:
+        return "incoming"
+
+    for key in ("is_self", "isSelf", "self", "mine", "outgoing"):
+        if key not in message:
+            continue
+        marker = _marker_value(message[key])
+        if marker is True:
+            return "outgoing"
+        # False is not enough to identify an incoming message across every
+        # platform; some extractors initialize this field before resolving it.
+        if marker is False:
+            return "neutral"
+
+    sender_id = str(message.get("from") or message.get("sender") or "").strip().casefold()
+    sender_name = str(message.get("fromName") or message.get("sender_display_name") or
+                       message.get("sender_name") or "").strip().casefold()
+    if sender_id in {"me", "self", "mine"} or sender_name in {"我", "me (you)"}:
+        return "outgoing"
+    return "neutral"
+
+
+def _message_sender(message):
+    sender = (message.get("fromName") or message.get("sender_display_name") or
+              message.get("sender_name") or message.get("from") or
+              message.get("sender_uid") or message.get("sender") or "系统")
+    sender = str(sender)
+    if sender.casefold() in {"me", "self", "mine"}:
+        sender = "我"
+    if message.get("conv_name"):
+        sender = f"{message['conv_name']} · {sender}"
+    return sender
+
+
+def _attachment_button_text(value):
+    name = str(value).replace("\\", "/").rsplit("/", 1)[-1]
+    suffix = Path(name).suffix.casefold()
+    if suffix in {".mp3", ".m4a", ".aac", ".amr", ".wav", ".ogg", ".flac"}:
+        kind = "音频"
+    elif suffix in {".mp4", ".mov", ".webm", ".mkv", ".avi"}:
+        kind = "视频"
+    elif suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}:
+        kind = "图片"
+    else:
+        kind = "附件"
+    if len(name) > 28:
+        name = name[:12] + "…" + name[-12:]
+    return f"打开{kind} · {name or '附件'}"
 
 
 def confirmed(parent, title, text):
@@ -138,6 +208,7 @@ class MessagePane(QWidget):
         super().__init__(parent)
         self.rows = []
         self.root = None
+        self._selected_index = -1
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
@@ -152,67 +223,125 @@ class MessagePane(QWidget):
         self.position = QLabel("0 条")
         row.addWidget(self.position)
         layout.addLayout(row)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["时间", "发送者", "消息内容", "附件"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.setWordWrap(False)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(0, 155)
-        self.table.setColumnWidth(1, 110)
-        self.table.setColumnWidth(3, 70)
-        self.table.itemSelectionChanged.connect(self.show_detail)
-        self.table.cellDoubleClicked.connect(lambda row, column: self.open_attachment() if column == 3 else self.show_detail())
-        layout.addWidget(self.table, 1)
-        self.detail = QPlainTextEdit()
-        self.detail.setReadOnly(True)
-        self.detail.setPlaceholderText("选择一条消息查看完整正文；双击附件列打开本机媒体。")
-        self.detail.setMaximumHeight(130)
-        layout.addWidget(self.detail)
-        self.open_button = QPushButton("打开选中消息的附件")
-        self.open_button.clicked.connect(self.open_attachment)
-        self.open_button.setEnabled(False)
-        layout.addWidget(self.open_button)
+        self.chat_scroll = QScrollArea()
+        self.chat_scroll.setWidgetResizable(True)
+        self.chat_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.chat_scroll.setObjectName("chatMessageScroll")
+        self.chat_content = QWidget()
+        self.chat_content.setObjectName("chatMessageContent")
+        self.message_layout = QVBoxLayout(self.chat_content)
+        self.message_layout.setContentsMargins(12, 12, 12, 12)
+        self.message_layout.setSpacing(4)
+        self.chat_scroll.setWidget(self.chat_content)
+        layout.addWidget(self.chat_scroll, 1)
+        self.setStyleSheet(
+            'QFrame[messageBubble="incoming"] { background: palette(alternate-base); '
+            'border: 1px solid palette(shadow); border-radius: 10px; }'
+            'QFrame[messageBubble="outgoing"] { background: palette(midlight); '
+            'border: 1px solid palette(shadow); border-radius: 10px; }'
+            'QFrame[messageBubble="neutral"] { background: palette(base); '
+            'border: 1px solid palette(shadow); border-radius: 10px; }'
+        )
 
     def show_rows(self, rows, *, label="", older=False, newer=False, root=None):
-        self.rows, self.root = rows, Path(root) if root else None
-        self.table.setRowCount(len(rows))
-        for index, item in enumerate(rows):
-            sender = item.get("fromName") or item.get("sender_name") or item.get("from") or item.get("sender_uid") or "系统"
-            if item.get("conv_name"):
-                sender = f"{item['conv_name']} · {sender}"
-            values = [time_of(item), str(sender), text_of(item).replace("\n", " ⏎ ")[:1000],
-                      str(len(attachments(item))) if attachments(item) else "—"]
-            for column, value in enumerate(values):
-                self.table.setItem(index, column, QTableWidgetItem(value))
-        self.position.setText(label or f"{len(rows)} 条")
+        self.rows, self.root = list(rows or []), Path(root) if root else None
+        self._selected_index = -1
+        while self.message_layout.count():
+            child = self.message_layout.takeAt(0)
+            widget = child.widget()
+            if widget:
+                widget.deleteLater()
+        self.position.setText(label or f"{len(self.rows)} 条")
         self.previous.setEnabled(older)
         self.next.setEnabled(newer)
-        self.detail.clear()
-        self.open_button.setEnabled(False)
+        if not self.rows:
+            empty = QLabel("此页没有消息")
+            empty.setProperty("role", "muted")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.message_layout.addWidget(empty, 1)
+            return
+        for index, item in enumerate(self.rows):
+            if not isinstance(item, dict):
+                item = {"text": str(item)}
+                self.rows[index] = item
+            self.message_layout.addWidget(self._message_row(index, item))
+        self.message_layout.addStretch(1)
+
+    def _message_row(self, index, item):
+        side = _message_side(item)
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(2, 4, 2, 4)
+        row_layout.setSpacing(0)
+
+        bubble = QFrame()
+        bubble.setProperty("messageBubble", side)
+        bubble.setMaximumWidth(680)
+        bubble.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        bubble_layout = QVBoxLayout(bubble)
+        bubble_layout.setContentsMargins(12, 8, 12, 8)
+        bubble_layout.setSpacing(5)
+
+        sender = QLabel(_message_sender(item))
+        sender.setProperty("role", "caption")
+        stamp = time_of(item)
+        sender.setText(f"{sender.text()}  ·  {stamp}" if stamp != "—" else sender.text())
+        sender.setTextFormat(Qt.TextFormat.PlainText)
+        bubble_layout.addWidget(sender)
+
+        paths = attachments(item)
+        body_text = text_of(item)
+        if not body_text.strip():
+            body_text = "[媒体消息]" if paths else "[无文字内容]"
+        body = QLabel(body_text)
+        body.setTextFormat(Qt.TextFormat.PlainText)
+        body.setWordWrap(True)
+        body.setMinimumWidth(0)
+        body.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bubble_layout.addWidget(body)
+
+        if paths:
+            attachment_row = QHBoxLayout()
+            attachment_row.setContentsMargins(0, 2, 0, 0)
+            attachment_row.setSpacing(5)
+            title = (_attachment_button_text(paths[0]) if len(paths) == 1
+                     else f"打开附件 · {len(paths)} 个")
+            open_button = QPushButton(title)
+            open_button.setProperty("variant", "ghost")
+            open_button.setToolTip("\n".join(paths))
+            open_button.clicked.connect(
+                lambda checked=False, row_index=index: self.open_attachment(row_index))
+            attachment_row.addWidget(open_button)
+            attachment_row.addStretch(1)
+            bubble_layout.addLayout(attachment_row)
+
+        if side == "outgoing":
+            row_layout.addStretch(1)
+            row_layout.addWidget(bubble)
+        elif side == "incoming":
+            row_layout.addWidget(bubble)
+            row_layout.addStretch(1)
+        else:
+            row_layout.addStretch(1)
+            row_layout.addWidget(bubble)
+            row_layout.addStretch(1)
+        return row
 
     def selected_message(self):
-        row = self.table.currentRow()
-        return self.rows[row] if 0 <= row < len(self.rows) else None
+        return self.rows[self._selected_index] if 0 <= self._selected_index < len(self.rows) else None
 
-    def show_detail(self):
-        item = self.selected_message()
-        if not item:
-            return
-        paths = attachments(item)
-        self.detail.setPlainText(text_of(item) + ("\n\n本机附件：\n" + "\n".join(paths) if paths else ""))
-        self.open_button.setEnabled(bool(paths))
-
-    def open_attachment(self):
-        item = self.selected_message()
+    def open_attachment(self, row_index=None, attachment_index=None):
+        if row_index is not None and 0 <= row_index < len(self.rows):
+            self._selected_index = row_index
+        item = self.rows[row_index] if row_index is not None and 0 <= row_index < len(self.rows) else self.selected_message()
         paths = attachments(item or {})
         if not paths or not self.root:
             return
         value = paths[0]
-        if len(paths) > 1:
+        if attachment_index is not None and 0 <= attachment_index < len(paths):
+            value = paths[attachment_index]
+        elif len(paths) > 1:
             value, ok = QInputDialog.getItem(self, "选择附件", "附件", paths, 0, False)
             if not ok:
                 return

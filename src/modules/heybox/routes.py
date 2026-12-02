@@ -24,8 +24,20 @@ def state():
     # App pkey / device token are used by the task runner but never sent to the UI.
     safe_cfg = dict(cfg)
     safe_cfg.pop("app_session", None)
+    # Web credentials belong in the local account manager. The form may still
+    # accept a newly pasted Cookie for backwards compatibility, but saved
+    # secrets are never echoed into the page or desktop task state.
+    safe_cfg["cookie"] = ""
+    from modules.account_center import cookies as cookie_accounts
+    managed = cookie_accounts.list_accounts("heybox")
+    active = next((row for row in managed["accounts"]
+                   if row.get("id") == managed.get("active_id")), None)
     return {
         "config": safe_cfg,
+        "managed_accounts": managed,
+        "active_account": (
+            {key: active.get(key) for key in ("id", "name", "credential_fields")}
+            if active else None),
         "app_logged_in": core.app_login_ready(cfg),
         "app_login": core.app_login_status(),
         "cached": core.load_state(),
@@ -41,6 +53,10 @@ def save(body: dict = Body(...)):
     cfg = core.load_config()
     for key, val in (body or {}).items():
         if key in core.DEFAULT_CONFIG and key != "app_session":
+            # A blank secret field means “leave the saved login alone”. This
+            # also lets the UI avoid reading the account manager's Cookie back.
+            if key == "cookie" and not str(val or "").strip():
+                continue
             cfg[key] = val
     core.save_config(cfg)
     return {"ok": True, "config_path": str(core.CONFIG_PATH)}

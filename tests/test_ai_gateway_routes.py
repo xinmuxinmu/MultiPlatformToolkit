@@ -96,6 +96,58 @@ class GatewayRouteTests(unittest.TestCase):
         self.assertEqual(response.json()["imported"], 1)
         self.assertEqual(response.json()["results"][0]["provider"], "fake")
 
+    def test_credential_config_upload_is_parsed_on_server_and_only_imports_allowed_fields(self):
+        captured = {}
+
+        def import_credential(provider_id, options):
+            captured.update(provider=provider_id, options=options)
+            return {"accounts": [{"id": "imported"}], "count": 1}
+
+        config = ("\ufeff" + json.dumps({
+            "authorization": "Basic file-secret", "account": "account-a",
+            "realToken": "token-a", "userId": "user-from-file",
+            "baseUrl": "https://untrusted.invalid", "apiKey": "unrelated-secret",
+            "other": {"private": True},
+        })).encode("utf-8")
+        with patch.object(self.gateway, "import_credential", side_effect=import_credential):
+            response = self.client.post(
+                "/ai-gateway/api/credentials/fake/config",
+                files={"config": ("config.json", config, "application/json")},
+                data={"authorization": "Basic manual-secret", "user_id": "manual-user"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(captured, {"provider": "fake", "options": {
+            "authorization": "Basic manual-secret", "account": "account-a",
+            "realToken": "token-a", "user_id": "manual-user",
+        }})
+        self.assertNotIn("unrelated-secret", response.text)
+
+    def test_credential_config_upload_rejects_invalid_and_oversized_files_before_import(self):
+        with patch.object(self.gateway, "import_credential") as importer:
+            invalid = self.client.post(
+                "/ai-gateway/api/credentials/fake/config",
+                files={"config": ("config.json", b"not json", "application/json")},
+            )
+            invalid_fields = self.client.post(
+                "/ai-gateway/api/credentials/fake/config",
+                files={"config": ("config.json", json.dumps({"authorization": 123}).encode(),
+                                   "application/json")},
+            )
+            oversized = self.client.post(
+                "/ai-gateway/api/credentials/fake/config",
+                files={"config": ("config.json", b"x" * (1024 * 1024 + 1), "application/json")},
+            )
+
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["error"]["code"], "invalid_credential_config")
+        self.assertEqual(invalid_fields.status_code, 400)
+        self.assertEqual(invalid_fields.json()["error"]["code"], "invalid_credential_config")
+        self.assertEqual(oversized.status_code, 413)
+        self.assertEqual(oversized.json()["error"]["code"], "credential_config_too_large")
+        importer.assert_not_called()
+
     def test_connection_returns_public_info_and_only_queries_catalog_and_state_once(self):
         catalog = [{"id": "fake/text", "encrypted_model_params": "private-signed-model-data"}]
         with patch.object(self.gateway, "models", return_value=catalog) as models, \

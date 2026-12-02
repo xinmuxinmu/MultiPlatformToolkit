@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import copy
 import json
-from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
@@ -14,6 +13,8 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QL
 
 from .task_components import Card, label
 from .ai_gateway_usage import GatewayUsagePanel
+from modules.ai_gateway.credential_config import (MAX_CREDENTIAL_CONFIG_BYTES,
+                                                  parse_credential_config)
 
 
 class LoginDialog(QDialog):
@@ -108,15 +109,15 @@ class CredentialImportDialog(QDialog):
         self.setWindowTitle(provider["name"] + " · 导入反代凭据")
         self.setMinimumWidth(460)
         box = QVBoxLayout(self)
-        box.addWidget(label("中国移动云盘可粘贴完整 Basic 授权字符串，或选择 mc-loud-proxy 的 config.json。", muted=True))
+        box.addWidget(label("中国移动云盘可粘贴完整 Basic 授权字符串，或选择 mc-loud-proxy 的 config.json。文件中只会导入账号凭据，服务地址和反代 API Key 等设置不会导入；如同时填写授权或用户 ID，将优先使用手动填写的内容。", muted=True))
         form = QFormLayout()
         self.authorization = QLineEdit()
         self.authorization.setEchoMode(QLineEdit.EchoMode.Password)
         self.authorization.setPlaceholderText("Basic …")
-        form.addRow("授权凭据", self.authorization)
+        form.addRow("授权凭据（填写时覆盖文件值）", self.authorization)
         self.user_id = QLineEdit()
         self.user_id.setPlaceholderText("可留空，导入时自动查询")
-        form.addRow("用户 ID", self.user_id)
+        form.addRow("用户 ID（留空自动查询；填写时覆盖文件值）", self.user_id)
         box.addLayout(form)
         self.file = QPushButton("选择 config.json")
         self.file.clicked.connect(self.load_config)
@@ -139,19 +140,9 @@ class CredentialImportDialog(QDialog):
         if not path:
             return
         try:
-            source = Path(path)
-            if source.stat().st_size > 1024 * 1024:
-                raise ValueError("oversize config")
-            config = json.loads(source.read_text(encoding="utf-8-sig"))
-            if not isinstance(config, dict):
-                raise ValueError("invalid config")
-            selected = {key: config[key] for key in ("authorization", "account", "realToken")
-                        if key in config}
-            if "userId" in config:
-                selected["user_id"] = config["userId"]
-            if not selected or any(not isinstance(value, str) for value in selected.values()):
-                raise ValueError("invalid credential fields")
-        except (OSError, ValueError, UnicodeError):
+            with open(path, "rb") as source:
+                selected = parse_credential_config(source.read(MAX_CREDENTIAL_CONFIG_BYTES + 1))
+        except (OSError, ValueError):
             self.clear_credential()
             self.status.setText("配置文件无效，请选择包含授权凭据的 config.json。")
             return

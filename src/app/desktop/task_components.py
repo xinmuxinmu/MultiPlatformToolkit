@@ -22,6 +22,7 @@ NAMES = {"workbuddy_ai": "WorkBuddy AI", "qwen": "千问办公", "zhipu": "智�
          "dumate": "百度搭子", "lobster": "LobsterAI", "xingchi": "星驰API公益站"}
 FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
                 "medal_selected_ids": "勋章选择", "bili_chat_account": "复用的 B站账号",
+                "cookie_source": "登录账号来源",
                 "comment_texts": "评论文案", "repost_texts": "转发文案",
                 "concept_sign_enable": "启用概念版每日签到",
                 "auto_all_nonpaid": "自动识别全部免费任务"}
@@ -300,7 +301,9 @@ class TaskSettingsEditor(QWidget):
             elif key in ("platform", "cookie_source", "pojie_mode"):
                 widget = QComboBox()
                 choices = {"platform": [("酷狗音乐", "standard"), ("酷狗概念版", "lite")],
-                           "cookie_source": [("复用 B站聊天账号", "bili_chat"), ("手动填写 Cookie", "manual")],
+                           "cookie_source": [("账号管理中的当前 B站账号", "account_center"),
+                                              ("复用 B站聊天账号", "bili_chat"),
+                                              ("手动填写 Cookie", "manual")],
                            "pojie_mode": [("浏览器签到", "browser"), ("接口签到", "http")]}
                 for name, data in choices[key]: widget.addItem(name, data)
                 index = widget.findData(value)
@@ -361,7 +364,7 @@ class TaskSettingsEditor(QWidget):
                 if key in RESERVED:
                     continue
                 title = FIELD_LABELS.get(key) or NAMES.get(key)
-                if secret(key) and isinstance(value, str):
+                if secret(key) and key != "cookie_source" and isinstance(value, str):
                     prefix = (NAMES.get(path[0], "") + " · ") if path else ""
                     control(account_form, key, value, here, prefix + (title or "登录凭据"))
                 elif isinstance(value, dict):
@@ -579,12 +582,13 @@ class MissionView(QTreeWidget):
 
 class KugouLoginDialog(QDialog):
     saved = Signal()
+    unverified = Signal(str)
 
     def __init__(self, api, platform="standard", parent=None):
         super().__init__(parent)
         self.api, self.platform, self.key = api, platform, ""
         self._closed, self._polling = False, False
-        is_lite = self.platform == "lite"
+        is_lite = self.platform in {"lite", "concept_sign", "concept"}
         self.setWindowTitle("酷狗概念版扫码登录" if is_lite else "酷狗 App 扫码登录")
         self.setMinimumWidth(330)
         layout = QVBoxLayout(self)
@@ -637,7 +641,7 @@ class KugouLoginDialog(QDialog):
                 self.key = ""
                 self.message.setText("二维码图片无效，请换一张。")
                 return
-            self.message.setText("用酷狗概念版 App 扫码，再在手机上确认。" if self.platform == "lite" else
+            self.message.setText("用酷狗概念版 App 扫码，再在手机上确认。" if self.platform in {"lite", "concept_sign", "concept"} else
                                  "用手机酷狗 App 扫码，再在手机上确认。")
             if self.key: self.timer.start()
         self.api.post("/kugou/api/qr-start", loaded, params={"platform": self.platform}, body={}, done=done)
@@ -650,12 +654,24 @@ class KugouLoginDialog(QDialog):
             if self._closed or requested_key != self.key: return
             self.message.setText(str(data.get("msg") or "等待扫码…"))
             stage = data.get("stage")
-            if stage in ("expired", "error", "success"): self.timer.stop()
+            if stage in ("expired", "error", "success", "stored_unverified"): self.timer.stop()
             if stage == "success":
-                self.saved.emit()
                 self.key = ""
+                self.accept()
+                self.saved.emit()
+            elif stage == "stored_unverified":
+                self.key = ""
+                self.accept()
+                self.unverified.emit(str(data.get("msg") or
+                                         "扫码已确认并保存登录态，但签到接口验证失败。"))
+
+        def failed(message):
+            if self._closed or requested_key != self.key: return
+            self.timer.stop()
+            detail = str(message or "本机服务暂时无法查询扫码状态")
+            self.message.setText(f"扫码状态查询失败：{detail}")
         self.api.get("/kugou/api/qr-poll", loaded, params={"key": self.key, "platform": self.platform},
-                     quiet=True, done=lambda: setattr(self, "_polling", False))
+                     quiet=True, error=failed, done=lambda: setattr(self, "_polling", False))
 
     def closeEvent(self, event):
         self._closed = True

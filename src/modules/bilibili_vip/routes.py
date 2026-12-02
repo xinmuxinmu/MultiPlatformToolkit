@@ -20,10 +20,18 @@ def page():
 
 @router.get("/api/state")
 def state():
+    from modules.account_center import cookies as cookie_accounts
+    cfg = core.load_config()
+    managed = cookie_accounts.list_accounts("bili_vip")
+    # The account manager and task runner never need the secret echoed into the UI.
+    cfg["cookie"] = ""
+    if managed.get("active_id"):
+        cfg["cookie_source"] = "account_center"
     return {
-        "config": core.load_config(),
+        "config": cfg,
         "cached": core.load_state(),
         "accounts": core.bili_chat_accounts(),
+        "managed_accounts": managed,
         "running": core.TASK.running,
         "done": core.TASK.done,
         "version": core.VERSION,

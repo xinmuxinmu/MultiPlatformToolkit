@@ -192,6 +192,16 @@ DEFAULT_CONFIG = {
 _cfg_lock = threading.Lock()
 
 
+def _account_credentials(cfg: dict) -> dict:
+    credentials = {"cookie": cfg.get("cookie", ""),
+                   "heybox_id": cfg.get("heybox_id", ""),
+                   "device_id": cfg.get("device_id", "")}
+    session = cfg.get("app_session") or {}
+    for key, value in session.items():
+        credentials["app_" + key] = value
+    return credentials
+
+
 def load_config() -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     try:
@@ -206,6 +216,18 @@ def load_config() -> dict:
                     cfg["app_session"] = session
     except Exception:
         pass
+    from modules.account_center import cookies as cookie_accounts
+    cookie_accounts.migrate_legacy("heybox", _account_credentials(cfg))
+    account_id = cookie_accounts.active_account_id("heybox")
+    if account_id:
+        credentials = cookie_accounts.get_credentials("heybox", account_id)
+        cfg["cookie"] = credentials.get("cookie", "")
+        cfg["heybox_id"] = credentials.get("heybox_id", "")
+        cfg["device_id"] = credentials.get("device_id", "")
+        session = dict(DEFAULT_CONFIG["app_session"])
+        for key in session:
+            session[key] = credentials.get("app_" + key, session[key])
+        cfg["app_session"] = session
     if not cfg.get("device_id"):
         cfg["device_id"] = "%016x" % random.getrandbits(64)
         save_config(cfg)
@@ -213,6 +235,17 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict):
+    from modules.account_center import cookies as cookie_accounts
+    # Settings pages never read saved secrets back. Persist only credential
+    # values that are present in this update so an empty field cannot erase a
+    # valid Cookie or App session when the user saves unrelated task options.
+    credentials = {key: value for key, value in _account_credentials(cfg).items()
+                   if value is not None and str(value).strip()}
+    account_id = cookie_accounts.active_account_id("heybox")
+    if account_id or any(credentials.get(key) for key in
+                         ("cookie", "heybox_id", "app_pkey",
+                          "app_x_xhh_tokenid")):
+        cookie_accounts.set_credentials("heybox", credentials, source="settings")
     with _cfg_lock:
         HOME.mkdir(parents=True, exist_ok=True)
         temp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
@@ -1005,9 +1038,24 @@ def app_login_verify(phone: str, code: str, captcha: dict | None = None) -> dict
         candidate = dict(session)
         candidate.update({"heybox_id": hid, "pkey": pkey})
         snapshot = validate_app_login_tasks(AppClient(candidate).tasks(), hid)
+        from modules.account_center import cookies as cookie_accounts
+        # App 登录只补齐 App 凭据，网页 Cookie 与设备标识要跟着账号一起带过去，
+        # 否则新账号激活后 load_config 会把原网页登录态读成空值。
+        previous = load_config()
+        login_credentials = {"heybox_id": hid}
+        if previous.get("cookie"):
+            login_credentials["cookie"] = previous["cookie"]
+        if previous.get("device_id"):
+            login_credentials["device_id"] = previous["device_id"]
+        login_credentials.update({"app_" + key: value
+                                  for key, value in candidate.items()})
+        cookie_accounts.save_login_account(
+            "heybox", login_credentials, name=f"小黑盒 {hid}",
+            identity=f"heybox:{hid}", source="app_login")
         cfg = load_config()
         cfg["app_session"] = candidate
         cfg["heybox_id"] = hid
+        cfg["cookie"] = login_credentials.get("cookie", "") or cfg.get("cookie", "")
         save_config(cfg)
         with _APP_LOGIN_LOCK:
             _APP_LOGIN.update(stage="success", msg="App 登录成功，任务数据已验证",
@@ -1050,13 +1098,18 @@ def _verify_heybox(cookie: str) -> tuple[bool, str]:
 
 
 def _save_login_cookie(cookie: str, who: str):
-    cfg = load_config()
-    cfg["cookie"] = cookie
     ck = parse_cookie(cookie)
     hid = ck.get("x_heybox_id") or ck.get("heybox_id") or ck.get("user_heybox_id")
-    if hid and str(hid).isdigit():
-        cfg["heybox_id"] = str(hid)
-    save_config(cfg)
+    hid = str(hid or "").strip()
+    from modules.account_center import cookies as cookie_accounts
+    credentials = {"cookie": cookie}
+    if hid.isdigit():
+        credentials["heybox_id"] = hid
+    cookie_accounts.save_login_account(
+        "heybox", credentials,
+        name=(f"小黑盒 {hid}" if hid.isdigit() else (who or "小黑盒账号")),
+        identity=(f"heybox:{hid}" if hid.isdigit() else ""),
+        source="web_login")
 
 
 def _bind_login():

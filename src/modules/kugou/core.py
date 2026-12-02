@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import secrets
 import threading
 import time
 import urllib.error
@@ -47,6 +48,8 @@ SALT_WEB = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
 
 APPID_STD, CLIENTVER_STD = 1005, 20489
 APPID_LITE, CLIENTVER_LITE = 3116, 11440
+# The early concept-version check-in API is bound to a separate app identity.
+APPID_CONCEPT_SIGN, CLIENTVER_CONCEPT_SIGN = 3114, 11594
 SRCAPPID = 2919
 
 # 乐迷勋章（守护值）接口。和乐迷团 /youth/v1/ut/* 是两个系统：
@@ -92,6 +95,9 @@ DEFAULT_CONFIG = {
     "web_cookie": "",             # 网页登录态，勋章 H5 用这一份
     "userid": "",
     "token": "",
+    "concept_sign_userid": "",
+    "concept_sign_token": "",
+    "concept_sign_thash": "",
     "mid": "",
     "dfid": "-",
     "platform": "standard",       # standard | lite
@@ -148,6 +154,10 @@ def rsa_raw_hex(text: str, pem: str = "") -> str:
 
 _cfg_lock = threading.Lock()
 
+def _valid_concept_thash(value: str) -> bool:
+    value = str(value or "").strip().upper()
+    return len(value) == 16 and all(char in "0123456789ABCDEF" for char in value)
+
 def load_config() -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     try:
@@ -157,12 +167,45 @@ def load_config() -> dict:
                 cfg.update({k: v for k, v in saved.items() if k in cfg})
     except Exception:
         pass
+    from modules.account_center import cookies as cookie_accounts
+    credential_fields = (
+        "cookie", "web_cookie", "userid", "token", "mid", "dfid",
+        "concept_sign_userid", "concept_sign_token", "concept_sign_thash", "platform",
+    )
+    cookie_accounts.migrate_legacy(
+        "kugou", {key: cfg.get(key, "") for key in credential_fields})
+    account_id = cookie_accounts.active_account_id("kugou")
+    if account_id:
+        credentials = cookie_accounts.get_credentials("kugou", account_id)
+        for key in credential_fields:
+            if key in credentials:
+                cfg[key] = credentials[key]
+            elif key != "platform":
+                cfg[key] = ""
+    changed = False
     if not cfg.get("mid"):
         cfg["mid"] = calc_mid(str(uuid.uuid4()))
+        changed = True
+    # Older builds randomized kg-thash for every request. Keep a single valid
+    # fingerprint for credentials already on disk so they can be retried safely.
+    if (cfg.get("concept_sign_token")
+            and not _valid_concept_thash(cfg.get("concept_sign_thash"))):
+        cfg["concept_sign_thash"] = secrets.token_hex(8).upper()
+        changed = True
+    if changed:
         save_config(cfg)
     return cfg
 
 def save_config(cfg: dict):
+    from modules.account_center import cookies as cookie_accounts
+    credential_fields = (
+        "cookie", "web_cookie", "userid", "token", "mid", "dfid",
+        "concept_sign_userid", "concept_sign_token", "concept_sign_thash", "platform",
+    )
+    account_id = cookie_accounts.active_account_id("kugou")
+    credentials = {key: cfg.get(key, "") for key in credential_fields}
+    if any(credentials.values()) or account_id:
+        cookie_accounts.set_credentials("kugou", credentials, source="settings")
     with _cfg_lock:
         HOME.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
@@ -415,19 +458,25 @@ class ConceptSignClient:
     def __init__(self, cfg: dict, log=None):
         cfg = cfg or {}
         self.log = log or (lambda *_: None)
-        self.userid = str(cfg.get("userid") or "").strip()
-        self.raw_token = str(cfg.get("token") or "").strip()
-        self.token = concept_token(self.raw_token)
+        self.userid = str(cfg.get("concept_sign_userid") or "").strip()
+        self.raw_token = str(cfg.get("concept_sign_token") or "").strip()
+        # The QR endpoint returns the app token accepted by the early task APIs.
+        # H5/RSA wrapping is used by the separate /youth/v1/ut team endpoints.
+        self.token = self.raw_token
+        self.thash = str(cfg.get("concept_sign_thash") or "").strip().upper()
+        if not _valid_concept_thash(self.thash):
+            self.thash = secrets.token_hex(8).upper()
         self.mid = str(cfg.get("mid") or "").strip()
         self.dfid = str(cfg.get("dfid") or "-").strip() or "-"
         if not self.raw_token:
-            raise KugouError("概念版签到需要扫码登录得到的 token")
+            raise KugouError("请先点击“概念版扫码登录”，获取签到专用登录态")
         if not self.userid.isdigit():
-            raise KugouError("概念版签到读不到 userid，请先完成扫码登录")
+            raise KugouError("概念版签到专用登录态缺少 userid，请重新扫码登录")
         if not self.mid:
             self.mid = calc_mid(str(uuid.uuid4()))
 
-    def _params(self, *, source: str | None = None, **extra) -> dict:
+    def _params(self, *, source: str | None = None,
+                signature_data: str = "", **extra) -> dict:
         now_ms = int(time.time() * 1000)
         params = {
             "appid": self.APPID,
@@ -443,7 +492,7 @@ class ConceptSignClient:
             "token": self.token,
         }
         params.update(extra)
-        params["signature"] = sign_web(params)
+        params["signature"] = sign_web(params, signature_data)
         return params
 
     def _request(self, path: str, *, params: dict, method: str = "GET",
@@ -451,14 +500,21 @@ class ConceptSignClient:
         payload = None
         if body is not None:
             payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+        # Authenticate with the QR-issued token in the query and kg-fake user
+        # header. Do not copy it into a Cookie. kg-rf/kg-thash are request
+        # fingerprints, rather than the unrelated fixed values used elsewhere.
         headers = {
+            "Accept": "*/*",
+            "Accept-Language": "zh-Hans-CN;q=1, en-CN;q=0.9",
             "User-Agent": "IPhone-11594-WebACKGetData",
+            "UNI-UserAgent": "iOS18.2.1-Phone11594-1009-0-3gnet",
             "Host": "gateway.kugou.com",
-            "dfid": self.dfid,
-            "mid": self.mid,
-            "clienttime": str(params.get("clienttime", "")),
-            "Cookie": f"token={self.raw_token}; userid={self.userid}; kg_mid={self.mid}",
-            **KG_HEADERS,
+            "Connection": "keep-alive",
+            "kg-fake": self.userid,
+            "kg-rc": "1",
+            "kg-rec": "1",
+            "kg-rf": secrets.token_hex(4),
+            "kg-thash": self.thash.lower(),
         }
         if payload is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
@@ -487,9 +543,11 @@ class ConceptSignClient:
     def sign_state(self) -> dict:
         result = self._request(self.STATE_PATH, params=self._params())
         if _int(result.get("status")) != 1:
+            errcode = _int(result.get("errcode")) or None
+            detail = result.get("error") or result.get("error_msg") or "未知错误"
+            code_note = f" (errcode={errcode})" if errcode is not None else ""
             raise KugouError(
-                f"读取概念版签到状态失败：{result.get('error') or '未知错误'}",
-                _int(result.get("errcode")) or None)
+                f"读取概念版签到状态失败：{detail}{code_note}", errcode)
         data = result.get("data") or {}
         items = data.get("list") or []
         today = next((x for x in items if _int(x.get("today")) == 1), None)
@@ -515,11 +573,19 @@ class ConceptSignClient:
     def signon(self, code: str, source: str | None = None) -> dict:
         if not str(code or "").strip():
             raise KugouError("签到缺少当天 code")
-        params = self._params(source=source)
+        body = {
+            "code": str(code),
+            "source": self.SOURCE if source is None else str(source),
+        }
+        # Other Kugou POST APIs in this client sign the exact compact JSON
+        # payload after the sorted query parameters. Keep the bytes identical
+        # between signature generation and the transmitted request body.
+        signature_data = json.dumps(
+            body, separators=(",", ":"), ensure_ascii=False)
+        params = self._params(source=source, signature_data=signature_data)
         result = self._request(
             self.SIGN_PATH, params=params, method="POST",
-            body={"code": str(code),
-                  "source": self.SOURCE if source is None else str(source)})
+            body=body)
         return result
 
 # ---------------------------------------------------------------- 乐迷勋章（守护值）
@@ -587,8 +653,8 @@ class MedalClient:
             raise KugouError(f"勋章接口返回的不是 JSON：{_decode(raw)[:150]}")
         code = _int(payload.get("errcode"))
         if code == 20017:
-            raise KugouError("勋章接口说 token 校验失败（20017）。"
-                             "多半是 token 过期了，重新扫码登录一次", code)
+            raise KugouError("勋章接口认证失败（20017）：登录 token 可能与标准版接口不匹配或已失效。"
+                             "请将接口版本设为标准版后，用“App 扫码登录”重新登录。", code)
         if code in LOGIN_CODES:
             raise KugouError("登录态失效了，重新快捷登录一次", code)
         return payload
@@ -821,8 +887,10 @@ class KugouDaily:
         result = client.signon(code)
         if _int(result.get("status")) != 1:
             errcode = _int(result.get("errcode")) or None
+            detail = result.get("error") or "未知错误"
+            code_note = f" (errcode={errcode})" if errcode is not None else ""
             raise KugouError(
-                f"概念版签到失败：{result.get('error') or '未知错误'}", errcode)
+                f"概念版签到失败：{detail}{code_note}", errcode)
         awards = (result.get("data") or {}).get("awards") or {}
         self.log("success",
                  f"概念版每日签到成功：+{awards.get('coins', today.get('award_coins', '?'))} 概念币")
@@ -1249,6 +1317,8 @@ LOGIN_HOST = "https://login-user.kugou.com"
 QR_TEXT = f"https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={APPID_STD}&"
 
 def _platform_ids(platform: str) -> tuple[int, int]:
+    if str(platform or "").lower() in {"concept_sign", "concept"}:
+        return APPID_CONCEPT_SIGN, CLIENTVER_CONCEPT_SIGN
     if str(platform or "").lower() == "lite":
         return APPID_LITE, CLIENTVER_LITE
     return APPID_STD, CLIENTVER_STD
@@ -1299,10 +1369,42 @@ def qr_poll(key: str, platform: str = "standard") -> dict:
         userid = str(body.get("userid") or "")
         if not token or not userid:
             return {"stage": "error", "msg": "扫码通过了但没拿到 token，再扫一次试试"}
+        if str(platform).lower() in {"concept_sign", "concept"}:
+            # Store each completed login under its own selectable identity.
+            credentials = {
+                "concept_sign_token": token,
+                "concept_sign_userid": userid,
+                "concept_sign_thash": cfg.get("concept_sign_thash") or secrets.token_hex(8).upper(),
+                "platform": "concept_sign",
+            }
+            from modules.account_center import cookies as cookie_accounts
+            cookie_accounts.save_login_account(
+                "kugou", credentials, name=f"酷狗账号 {userid}",
+                identity=f"kugou:{userid}", source="qr_login")
+            cfg = load_config()
+            cfg.update(credentials)
+            save_config(cfg)
+            try:
+                ConceptSignClient(cfg).sign_state()
+            except KugouError as exc:
+                return {"stage": "stored_unverified",
+                        "msg": f"扫码已确认，专用登录态已保存；但签到接口验证失败：{exc}"}
+            return {"stage": "success",
+                    "msg": "概念版签到接口验证通过，专用登录态已保存",
+                    "userid": userid}
+        login_platform = "lite" if str(platform).lower() == "lite" else "standard"
         cfg["token"] = token
         cfg["userid"] = userid
-        cfg["platform"] = "lite" if str(platform).lower() == "lite" else "standard"
+        cfg["platform"] = login_platform
         cfg["cookie"] = f"token={token}; userid={userid}; kg_mid={cfg['mid']}"
+        from modules.account_center import cookies as cookie_accounts
+        cookie_accounts.save_login_account(
+            "kugou", {"cookie": cfg["cookie"], "token": token,
+                         "userid": userid, "mid": cfg["mid"],
+                         "dfid": cfg.get("dfid", "-"),
+                         "platform": login_platform},
+            name=f"酷狗账号 {userid}", identity=f"kugou:{userid}",
+            source="qr_login")
         save_config(cfg)
         return {"stage": "success", "msg": "登录成功，token 已保存", "userid": userid}
     if state == 2:
@@ -1336,23 +1438,21 @@ def _verify_kugou(cookie: str) -> tuple[bool, str]:
     return True, nickname or fields["userid"]
 
 def _save_login_cookie(cookie: str, who: str):
-    """网页登录的 Cookie 单独存 web_cookie。
-
-    别覆盖扫码拿到的 App token：听歌 / 广告领 VIP 走 App 接口，
-    网页 token 上去会直接 20006；反过来勋章 H5 只认网页这套。
-    """
+    """Save a web login as its own selectable account record."""
     cfg = load_config()
-    field = kugoo_fields(cookie)
-    cfg["web_cookie"] = cookie
-    if not cfg.get("token") and field["token"]:
-        cfg["token"] = field["token"]
-    if not str(cfg.get("userid") or "").isdigit() and field["userid"].isdigit():
-        cfg["userid"] = field["userid"]
-    if not cfg.get("mid") and field["mid"]:
-        cfg["mid"] = field["mid"]
-    if not cfg.get("dfid") and field["dfid"]:
-        cfg["dfid"] = field["dfid"]
-    save_config(cfg)
+    field = kugou_fields(cookie)
+    userid = str(field["userid"] or who or "").strip()
+    credentials = {"web_cookie": cookie,
+                   "platform": cfg.get("platform", "standard")}
+    for key in ("userid", "token", "mid", "dfid"):
+        if field.get(key):
+            credentials[key] = field[key]
+    from modules.account_center import cookies as cookie_accounts
+    cookie_accounts.save_login_account(
+        "kugou", credentials,
+        name=(f"酷狗账号 {userid}" if userid else "酷狗账号"),
+        identity=(f"kugou:{userid}" if userid else ""),
+        source="web_login")
 
 def _bind_login():
     from app import quick_login

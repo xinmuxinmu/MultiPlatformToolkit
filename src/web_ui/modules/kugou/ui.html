@@ -125,7 +125,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
                style="border:0;background:transparent;color:#94a3b8;padding-left:0">
         <label class="switch"><input type="checkbox" id="concept_sign_enable"><span></span></label>
       </div>
-      <div class="note">概念版签到使用单独接口；建议扫码登录时选择「概念版」。若风控检查需要客户端验证，软件会停止提交。</div>
+      <div class="note">概念版签到使用早期概念版专用登录态；请在扫码登录窗口选择「概念版签到（早期接口）」。若风控检查需要客户端验证，软件会停止提交。</div>
       <div class="field">
         <label>听歌领 VIP</label>
         <input type="text" class="grow" value="上报一次听歌，换当天 VIP 时长" disabled
@@ -237,6 +237,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       <select class="grow" id="qrPlatform">
         <option value="standard">标准版（普通酷狗，勋章也走这个）</option>
         <option value="lite">概念版</option>
+        <option value="concept_sign">概念版签到（早期接口）</option>
       </select>
     </div>
     <div style="text-align:center;margin:14px 0">
@@ -758,7 +759,8 @@ async function openQr(){
       $('qrShot').setAttribute('src', d.img);
       $('qrShot').style.display = '';
     }
-    $('qrMsg').textContent = '用手机酷狗 App 扫码';
+    $('qrMsg').textContent = qrPlatform === 'concept_sign'
+      ? '用酷狗概念版 App 扫码' : '用手机酷狗 App 扫码';
   }catch(e){
     $('qrMsg').textContent = e.message || '拿不到二维码，程序可能已经退出了';
     return;
@@ -776,9 +778,15 @@ async function openQr(){
     if (d.stage === 'success'){
       qrStop();
       await syncFromServer();
-      toast('登录成功，token 已保存', 'ok');
+      toast(qrPlatform === 'concept_sign' ? '概念版签到登录成功，专用登录态已保存'
+        : '登录成功，token 已保存', 'ok');
       closeQr();
       refresh();
+    } else if (d.stage === 'stored_unverified'){
+      qrStop();
+      qrKey = '';
+      closeQr();
+      toast(d.msg || '扫码已确认并保存登录态，但签到接口验证失败。', 'err');
     } else if (d.stage === 'expired' || d.stage === 'error'){
       qrStop();
     }

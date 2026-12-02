@@ -169,7 +169,7 @@ class KugouSettingsUiTests(unittest.TestCase):
         self.assertIn("成功", page.status.text())
         self.assertTrue(page.concept_sign_button.isEnabled())
 
-    def test_concept_login_is_available_on_overview_and_uses_lite_qr(self):
+    def test_concept_login_is_available_on_overview_and_uses_dedicated_qr(self):
         page, _api = self.page()
         button = page.concept_login_button
         self.assertIsNotNone(button)
@@ -181,9 +181,73 @@ class KugouSettingsUiTests(unittest.TestCase):
 
         start.assert_called_once_with()
         dialog = page._dialogs[-1]
-        self.assertEqual(dialog.platform, "lite")
+        self.assertEqual(dialog.platform, "concept_sign")
         self.assertEqual(dialog.windowTitle(), "酷狗概念版扫码登录")
         self.assertIn("酷狗概念版 App", dialog.message.text())
+
+    def test_verified_concept_login_closes_dialog_and_notifies_page(self):
+        page, api = self.page()
+        with patch.object(KugouLoginDialog, "start"):
+            page.kugou_login("concept_sign")
+        dialog = page._dialogs[-1]
+        dialog.key = "test-qr-key"
+        dialog.show()
+
+        def poll_success(_path, callback, **kwargs):
+            callback({
+                "stage": "success",
+                "msg": "概念版签到接口验证通过，专用登录态已保存",
+            })
+            if kwargs.get("done"):
+                kwargs["done"]()
+
+        api.get = poll_success
+        dialog.poll()
+
+        self.assertFalse(dialog.isVisible())
+        self.assertIn("接口验证通过", page.status.text())
+
+    def test_confirmed_unverified_concept_login_closes_dialog_and_reports_failure(self):
+        page, api = self.page()
+        with patch.object(KugouLoginDialog, "start"):
+            page.kugou_login("concept_sign")
+        dialog = page._dialogs[-1]
+        dialog.key = "test-qr-key"
+        dialog.show()
+
+        def poll_unverified(_path, callback, **kwargs):
+            callback({
+                "stage": "stored_unverified",
+                "msg": "扫码已确认并保存登录态，但签到接口验证失败 (errcode=11002)",
+            })
+            if kwargs.get("done"):
+                kwargs["done"]()
+
+        api.get = poll_unverified
+        dialog.poll()
+
+        self.assertFalse(dialog.isVisible())
+        self.assertIn("errcode=11002", page.status.text())
+        self.assertNotIn("验证通过", page.status.text())
+
+    def test_qr_poll_transport_error_is_shown_and_stops_polling(self):
+        page, api = self.page()
+        with patch.object(KugouLoginDialog, "start"):
+            page.kugou_login("concept_sign")
+        dialog = page._dialogs[-1]
+        dialog.key = "test-qr-key"
+        dialog.show()
+
+        def poll_error(_path, _callback, **kwargs):
+            kwargs["error"]("本机服务返回 HTTP 400")
+            kwargs["done"]()
+
+        api.get = poll_error
+        dialog.poll()
+
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(dialog.timer.isActive())
+        self.assertIn("本机服务返回 HTTP 400", dialog.message.text())
 
     def test_manual_task_selection_survives_client_and_mode_changes(self):
         page, api = self.page(automatic=False)

@@ -2092,6 +2092,16 @@ SIGNERS = {
     "tieba": (TiebaSenior, "百度贴吧"),
 }
 
+# Keep the task settings in the existing per-platform config while using the
+# shared account directory as the source for login credentials. The second
+# Weibo cookie belongs to a separate daily-task login and must travel with the
+# same Weibo account record.
+ACCOUNT_PLATFORMS = {
+    "weibo": ("signin_weibo", ("cookie", "mtask_cookie"), "微博账号"),
+    "pojie": ("signin_pojie", ("cookie",), "吾爱破解账号"),
+    "tieba": ("signin_tieba", ("cookie",), "百度贴吧账号"),
+}
+
 _cfg_lock = threading.Lock()
 
 def load_config() -> dict:
@@ -2104,11 +2114,32 @@ def load_config() -> dict:
                     cfg[k].update(saved[k])
     except Exception:
         pass
+
+    # Import the previous single-cookie config once, then read whichever
+    # account the user selected in the shared account manager. Keep all other
+    # task options in this legacy config so existing settings still work.
+    from modules.account_center import cookies as cookie_accounts
+    for signer, (platform, fields, account_name) in ACCOUNT_PLATFORMS.items():
+        legacy = {field: cfg[signer].get(field, "") for field in fields}
+        cookie_accounts.migrate_legacy(platform, legacy, name=account_name)
+        account_id = cookie_accounts.active_account_id(platform)
+        if account_id:
+            credentials = cookie_accounts.get_credentials(platform, account_id)
+            for field in fields:
+                cfg[signer][field] = credentials.get(field, "")
     return cfg
 
 def save_config(cfg: dict):
     with _cfg_lock:
         CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+
+    # Continue writing the old config for downgrade compatibility, and mirror
+    # edited credentials into the currently active account.
+    from modules.account_center import cookies as cookie_accounts
+    for signer, (platform, fields, _account_name) in ACCOUNT_PLATFORMS.items():
+        values = {field: (cfg.get(signer) or {}).get(field, "") for field in fields}
+        if any(values.values()) or cookie_accounts.active_account_id(platform):
+            cookie_accounts.set_credentials(platform, values, source="settings")
 
 class Task:
     """一次签到任务的运行状态 + 日志缓冲，前端轮询取增量。"""
@@ -2331,10 +2362,19 @@ class WeiboQrLogin:
             return False
         if status != 200 or not isinstance(data.get("data"), dict):
             return False
-        cfg = load_config()
-        cfg["weibo"]["cookie"] = cookie
         # 顺手校正「你的 UID」：填错的话，铁粉打卡和点赞时排除自己的帖子都会失效
         my_uid, my_name = current_weibo_user(cookie)
+        from modules.account_center import cookies as cookie_accounts
+        cookie_accounts.save_login_account(
+            "signin_weibo", {"cookie": cookie},
+            name=(f"{my_name}（UID {my_uid}）" if my_uid and my_name else
+                  f"微博 UID {my_uid}" if my_uid else my_name or "微博账号"),
+            identity=f"weibo:{my_uid}" if my_uid else "",
+            source="login")
+        cfg = load_config()
+        credentials = cookie_accounts.get_credentials("signin_weibo")
+        cfg["weibo"]["cookie"] = credentials.get("cookie", cookie)
+        cfg["weibo"]["mtask_cookie"] = credentials.get("mtask_cookie", "")
         if my_uid:
             cfg["weibo"]["fans_fans_uid"] = my_uid
         save_config(cfg)

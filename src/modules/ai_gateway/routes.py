@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hmac
+from email import policy
+from email.parser import BytesParser
 from itertools import chain
 import json
 from pathlib import Path
@@ -16,6 +18,9 @@ from .base import GatewayError
 from .compat import anthropic_events, anthropic_to_openai, collect_completion, completion_to_anthropic
 from .connection import build_connection_info
 from .core import GATEWAY
+from .credential_config import MAX_CREDENTIAL_CONFIG_BYTES, parse_credential_config
+
+MAX_CREDENTIAL_UPLOAD_BYTES = MAX_CREDENTIAL_CONFIG_BYTES + 64 * 1024
 
 
 def public_error(exc):
@@ -149,6 +154,77 @@ def import_all_local():
 
 @router.post("/api/credentials/{provider_id}")
 def import_credential(provider_id: str, body: dict = Body(...)):
+    result = _operation(lambda: GATEWAY.import_credential(provider_id, body))
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+async def _credential_form(request: Request) -> tuple[bytes, dict[str, str]]:
+    content_type = request.headers.get("content-type", "")
+    if not content_type.lower().startswith("multipart/form-data;"):
+        raise GatewayError("请选择有效的 config.json 文件", 400, "invalid_credential_config")
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_CREDENTIAL_UPLOAD_BYTES:
+                raise GatewayError("配置文件不能超过 1 MiB", 413, "credential_config_too_large")
+        except ValueError:
+            raise GatewayError("上传请求格式无效", 400, "invalid_credential_config") from None
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_CREDENTIAL_UPLOAD_BYTES:
+            raise GatewayError("配置文件不能超过 1 MiB", 413, "credential_config_too_large")
+
+    try:
+        mime = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: " + content_type.encode("ascii") +
+            b"\r\nMIME-Version: 1.0\r\n\r\n" + bytes(body))
+        if (not mime.is_multipart() or mime.get_content_type() != "multipart/form-data"
+                or mime.defects):
+            raise ValueError()
+        files = []
+        fields: dict[str, str] = {}
+        for part in mime.iter_parts():
+            if part.defects:
+                raise ValueError()
+            name = part.get_param("name", header="content-disposition")
+            if name == "config" and part.get_filename() is not None:
+                data = part.get_payload(decode=True)
+                if data is None:
+                    raise ValueError()
+                files.append(data)
+            elif name in ("authorization", "user_id") and part.get_filename() is None:
+                if name in fields:
+                    raise ValueError()
+                value = part.get_payload(decode=True)
+                if value is None:
+                    raise ValueError()
+                fields[name] = value.decode(part.get_content_charset() or "utf-8")
+            else:
+                raise ValueError()
+        if len(files) != 1:
+            raise ValueError()
+    except (LookupError, UnicodeError, ValueError):
+        raise GatewayError("上传请求格式无效，请重新选择 config.json", 400,
+                           "invalid_credential_config") from None
+    if len(files[0]) > MAX_CREDENTIAL_CONFIG_BYTES:
+        raise GatewayError("配置文件不能超过 1 MiB", 413, "credential_config_too_large")
+    return files[0], fields
+
+
+@router.post("/api/credentials/{provider_id}/config")
+async def import_credential_config(provider_id: str, request: Request):
+    raw_config, overrides = await _credential_form(request)
+    try:
+        body = parse_credential_config(raw_config)
+    except ValueError:
+        raise GatewayError("配置文件无效，请选择包含授权凭据的 config.json", 400,
+                           "invalid_credential_config") from None
+    for field in ("authorization", "user_id"):
+        value = overrides.get(field, "").strip()
+        if value:
+            body[field] = value
     result = _operation(lambda: GATEWAY.import_credential(provider_id, body))
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 

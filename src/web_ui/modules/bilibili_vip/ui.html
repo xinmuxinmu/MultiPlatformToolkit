@@ -89,9 +89,11 @@ html{--task-accent:var(--mp-accent);--task-accent-fg:var(--mp-on-accent)}
         <span class="s">不用重复扫码</span>
       </div>
       <div class="src-row">
+        <label class="radio-pill" data-src="account_center"><input type="radio" name="src" value="account_center">使用账号管理中的当前账号</label>
         <label class="radio-pill on" data-src="bili_chat"><input type="radio" name="src" value="bili_chat" checked>复用 B站聊天记录账号</label>
         <label class="radio-pill" data-src="manual"><input type="radio" name="src" value="manual">手填 Cookie</label>
       </div>
+      <div id="accountCenterRow" class="note hide" style="margin-top:14px">请在“账号与 Cookie 管理”中添加或切换 B站大会员账号。</div>
       <div id="accountRow" style="margin-top:14px">
         <div class="field">
           <label>使用哪个账号</label>
@@ -214,6 +216,7 @@ function setSource(src){
   document.querySelectorAll('input[name=src]').forEach(r => { r.checked = r.value === src; });
   $('accountRow').classList.toggle('hide', src !== 'bili_chat');
   $('cookieRow').classList.toggle('hide', src !== 'manual');
+  $('accountCenterRow').classList.toggle('hide', src !== 'account_center');
 }
 document.querySelectorAll('.radio-pill').forEach(el => {
   el.onclick = () => setSource(el.dataset.src);
@@ -240,7 +243,8 @@ function fillForm(cfg){
   TEXT_IDS.forEach(k => { if ($(k) && k !== 'cookie_source') $(k).value = cfg[k] == null ? '' : cfg[k]; });
   NUM_IDS.forEach(k => { if ($(k)) $(k).value = cfg[k] == null ? '' : cfg[k]; });
   BOOL_IDS.forEach(k => { if ($(k)) $(k).checked = !!cfg[k]; });
-  setSource(cfg.cookie_source === 'manual' ? 'manual' : 'bili_chat');
+  setSource(cfg.cookie_source === 'manual' ? 'manual' :
+            cfg.cookie_source === 'account_center' ? 'account_center' : 'bili_chat');
 }
 
 function renderHero(s){

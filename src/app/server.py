@@ -28,6 +28,8 @@ from modules.ai_gateway.routes import router as ai_gateway_router, proxy_router,
 from modules.ai_gateway.base import GatewayError  # noqa: E402
 from modules.heybox.routes import router as heybox_router  # noqa: E402
 from modules.douyin_fans.routes import router as douyin_fans_router  # noqa: E402
+from modules.amap.routes import router as amap_router  # noqa: E402
+from modules.account_center.routes import router as cookie_accounts_router  # noqa: E402
 
 
 @asynccontextmanager
@@ -85,6 +87,8 @@ app.include_router(ai_gateway_router)
 app.include_router(proxy_router)
 app.include_router(heybox_router)
 app.include_router(douyin_fans_router)
+app.include_router(amap_router)
+app.include_router(cookie_accounts_router)
 app.include_router(weibo_chat_router)
 app.include_router(starsky_router)
 app.mount("/douyin-chat", douyin_chat_app)

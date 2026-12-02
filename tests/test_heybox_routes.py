@@ -38,13 +38,22 @@ class HeyboxRouteSecurityTests(unittest.TestCase):
             **core.APP_DEFAULTS, "pkey": "app-secret",
             "x_xhh_tokenid": "token-secret", "heybox_id": "12345",
         }
+        managed = {"platform": "heybox", "active_id": "acct-1",
+                   "accounts": [{"id": "acct-1", "name": "我的账号",
+                                  "credential_fields": ["cookie", "app_pkey"]}]}
         with patch.object(core, "load_config", return_value=cfg), \
                 patch.object(core, "load_state", return_value={}):
-            result = routes.state()
+            with patch("modules.account_center.cookies.list_accounts",
+                       return_value=managed):
+                result = routes.state()
         self.assertTrue(result["app_logged_in"])
         self.assertNotIn("app_session", result["config"])
+        self.assertEqual(result["config"]["cookie"], "")
+        self.assertEqual(result["active_account"]["name"], "我的账号")
+        self.assertNotIn("web-secret", repr(result))
         self.assertNotIn("app-secret", repr(result))
         self.assertNotIn("token-secret", repr(result))
+        self.assertNotIn("credentials", repr(result["managed_accounts"]))
 
     def test_regular_save_cannot_replace_app_session(self):
         cfg = {**core.DEFAULT_CONFIG, "app_session": {
@@ -57,6 +66,17 @@ class HeyboxRouteSecurityTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(cfg["app_session"]["pkey"], "saved-app-key")
         self.assertEqual(cfg["cookie"], "pkey=web")
+        save.assert_called_once_with(cfg)
+
+    def test_blank_cookie_save_preserves_managed_web_login(self):
+        cfg = {**core.DEFAULT_CONFIG, "cookie": "pkey=saved-web-cookie",
+               "heybox_id": "12345"}
+        with patch.object(core, "load_config", return_value=cfg), \
+                patch.object(core, "save_config") as save:
+            result = routes.save({"cookie": "   ", "sign_enable": False})
+        self.assertTrue(result["ok"])
+        self.assertEqual(cfg["cookie"], "pkey=saved-web-cookie")
+        self.assertFalse(cfg["sign_enable"])
         save.assert_called_once_with(cfg)
 
 

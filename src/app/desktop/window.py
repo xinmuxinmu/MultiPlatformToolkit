@@ -19,6 +19,9 @@ from .window_chrome import TitleBar, WindowControlBar, apply_round_corners, inst
 from .gui_lifecycle import install_gui_gc
 
 WINDOW_TITLE = "多平台工具箱"
+SEARCH_ALIASES = {
+    "音乐平台签到": "QQ 音乐 网易云 网易云音乐 酷狗 酷狗音乐",
+}
 
 
 def _page_factory(module, name, *args):
@@ -28,7 +31,8 @@ def _page_factory(module, name, *args):
 
 
 class Sidebar(QWidget):
-    def __init__(self, specs, pick, toggle_theme, settings, parent=None, *, defer_navigation=False):
+    def __init__(self, specs, pick, toggle_theme, settings, parent=None, *,
+                 manage_accounts=None, defer_navigation=False):
         super().__init__(parent)
         self.setObjectName("workbenchSidebar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -96,6 +100,13 @@ class Sidebar(QWidget):
         self.theme_button.setToolTip("切换深色 / 浅色")
         self.theme_button.clicked.connect(toggle_theme)
         footer.addWidget(self.theme_button)
+        self.account_button = QPushButton("账号与 Cookie 管理")
+        self.account_button.setObjectName("workbenchFooter")
+        self.account_button.setToolTip("查看和切换各平台账号，或填写登录 Cookie")
+        self.account_button.setEnabled(manage_accounts is not None)
+        if manage_accounts is not None:
+            self.account_button.clicked.connect(manage_accounts)
+        footer.addWidget(self.account_button)
         settings_button = QPushButton("全局设置")
         settings_button.setObjectName("workbenchFooter")
         settings_button.clicked.connect(settings)
@@ -125,7 +136,7 @@ class Sidebar(QWidget):
         box = QVBoxLayout(holder)
         box.setContentsMargins(12, 0, 12, 8)
         box.setSpacing(2)
-        for group in ("每日任务", "聊天记录", "自动维护"):
+        for group in ("AI 接入", "每日任务", "聊天记录", "自动维护"):
             label = QLabel(group)
             label.setObjectName("workbenchGroup")
             box.addWidget(label)
@@ -134,6 +145,7 @@ class Sidebar(QWidget):
                 if category != group: continue
                 button = QPushButton(name)
                 button.setObjectName("workbenchNavButton")
+                button.setProperty("search_aliases", SEARCH_ALIASES.get(name, ""))
                 button.setCheckable(True)
                 button.setCursor(Qt.CursorShape.PointingHandCursor)
                 button.setIconSize(QSize(18, 18))
@@ -165,7 +177,9 @@ class Sidebar(QWidget):
     def filter(self, value):
         query = value.strip().casefold()
         for label, buttons in self.groups:
-            for button in buttons: button.setVisible(not query or query in button.text().casefold())
+            for button in buttons:
+                searchable = button.text() + " " + str(button.property("search_aliases") or "")
+                button.setVisible(not query or query in searchable.casefold())
             label.setVisible(any(not button.isHidden() for button in buttons))
 
     def pick_first_visible(self):
@@ -299,31 +313,33 @@ class DesktopWindow(QMainWindow):
         self.resize(1240, 820)
         self.setMinimumSize(880, 560)
         self.specs = [
-            ("QQ 音乐", "每日任务", "play", _page_factory("task_page", "TaskPage", self.api, "/qq", "QQ 音乐")),
+            ("AI 账号与反代", "AI 接入", "refresh", _page_factory("ai_gateway_page", "AIGatewayPage", self.api)),
+            ("火花续期", "AI 接入", "refresh", _page_factory("service_pages", "SparkPage", self.api)),
             ("一键签到", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/signin", "一键签到")),
-            ("网易云乐迷团", "每日任务", "play", _page_factory("task_page", "TaskPage", self.api, "/netease-fans", "网易云乐迷团")),
-            ("酷狗音乐", "每日任务", "play", _page_factory("task_page", "TaskPage", self.api, "/kugou", "酷狗音乐")),
+            ("音乐平台签到", "每日任务", "play", _page_factory("music_signin_page", "MusicSigninPage", self.api)),
             ("B站大会员", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/bili-vip", "B站大会员")),
             ("小黑盒", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/heybox", "小黑盒")),
             ("AI 工具签到", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/ai-checkin", "AI 工具签到")),
+            ("StarSky", "每日任务", "refresh", _page_factory("service_pages", "StarskyPage", self.api)),
+            ("高德地图", "每日任务", "table", _page_factory("amap_page", "AmapPage", self.api)),
             ("抖音聊天", "聊天记录", "download", _page_factory("chat_pages", "DouyinPage", self.api)),
             ("抖音粉丝团", "每日任务", "play", _page_factory("fans_page", "FansPage", self.api)),
             ("微博聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/weibo-chat", "微博聊天记录")),
             ("B站聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/bili-chat", "B站聊天记录")),
             ("淘宝聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/taobao", "淘宝旺旺聊天记录")),
-            ("火花续期", "自动维护", "refresh", _page_factory("service_pages", "SparkPage", self.api)),
-            ("StarSky", "自动维护", "refresh", _page_factory("service_pages", "StarskyPage", self.api)),
             ("高级操作", "自动维护", "sliders", _page_factory("service_pages", "OperationsPage", self.api)),
             ("全局设置", "设置", "sliders", lambda: SettingsPage(self.api, self)),
-            ("AI 账号与反代", "自动维护", "refresh", _page_factory("ai_gateway_page", "AIGatewayPage", self.api)),
         ]
+        self.settings_index = next(i for i, spec in enumerate(self.specs) if spec[0] == "全局设置")
         root = QWidget()
         root.setProperty("windowSurface", True)
         row = QHBoxLayout(root)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         self.side = Sidebar(self.specs, self.select_page, self.toggle_theme,
-                            lambda: self.select_page(15), defer_navigation=defer_navigation)
+                            lambda: self.select_page(self.settings_index),
+                            manage_accounts=self.manage_accounts, defer_navigation=defer_navigation)
+        self.side.account_button.setEnabled(self._service_ready)
         row.addWidget(self.side)
         content = QVBoxLayout()
         content.setContentsMargins(0, 0, 0, 0)
@@ -375,7 +391,7 @@ class DesktopWindow(QMainWindow):
             self.pages.insertWidget(index, page)
             placeholder.deleteLater()
             self._loaded_pages[index] = page
-        self.pages.widget(index).setEnabled(self._service_ready or index == 15)
+        self.pages.widget(index).setEnabled(self._service_ready or index == self.settings_index)
         self.pages.setCurrentIndex(index)
         self.side.select(index)
         name, group, icon, factory = self.specs[index]
@@ -396,6 +412,7 @@ class DesktopWindow(QMainWindow):
         elif self.service.ready.is_set():
             self.startup_timer.stop()
             self._service_ready = True
+            self.side.account_button.setEnabled(True)
             for page in self._loaded_pages.values():
                 page.setEnabled(True)
             self.statusBar().showMessage("就绪 · 数据保存在本机")
@@ -410,6 +427,13 @@ class DesktopWindow(QMainWindow):
             return
         function = getattr(self.pages.currentWidget(), "poll", None)
         if function: function()
+
+    def manage_accounts(self):
+        if not self._service_ready:
+            self.toast("本机服务启动后即可管理平台账号。")
+            return
+        from .account_manager_dialog import AccountManagerDialog
+        AccountManagerDialog(self.api, self).exec()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -426,7 +450,7 @@ class DesktopWindow(QMainWindow):
         self.side.refresh_icons()
         page_name, group, icon, factory = self.specs[self.pages.currentIndex()]
         self.top.refresh(group, page_name)
-        settings_page = self._loaded_pages.get(15)
+        settings_page = self._loaded_pages.get(self.settings_index)
         if settings_page is not None:
             settings_page.theme.setCurrentIndex(1 if name == "dark" else 0)
 
