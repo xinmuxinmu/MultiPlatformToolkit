@@ -368,6 +368,77 @@ class QishuiRunTests(unittest.TestCase):
         self.assertEqual(out["run_job"]["status"], "run_stopped")
         self.auth.assert_not_called()
 
+    def test_comment_continues_when_a_confirmed_receipt_has_not_moved_the_counter(self):
+        self.complete_other_tasks(11004)
+
+        def lagging(config, payload, **kwargs):
+            # The create receipt is accepted while the daily counter stays put,
+            # exactly as the live service lags behind its own receipt.
+            self.assertTrue(kwargs["execution_allowed"]())
+            self.comments.append(dict(payload))
+            return {"comment_job": {"request_id": payload["request_id"],
+                    "status": "comment_accepted", "accepted": True, "ambiguous": False,
+                    "counter_comparable": True, "task_counter_increased": False,
+                    "observed_date": NOW.date().isoformat()}, "listed": self.listed()}
+
+        self.comment.side_effect = lagging
+        self.patched(run, "_wait", return_value=False)
+        out = self.execute()
+        self.assertEqual(len(self.comments), 4)
+        self.assertEqual(len({row["track_id"] for row in self.comments}), 4)
+        self.assertIn("延迟", out["run_job"]["message"])
+        self.assertNotIn("尚未确认，已停止追加该项", out["run_job"]["message"])
+
+    def test_unconfirmed_receipt_still_stops_the_category_immediately(self):
+        self.complete_other_tasks(11004)
+
+        def unaccepted(config, payload, **kwargs):
+            self.comments.append(dict(payload))
+            return {"comment_job": {"request_id": payload["request_id"],
+                    "status": "comment_ambiguous", "accepted": False, "ambiguous": True,
+                    "counter_comparable": True}, "listed": self.listed()}
+
+        self.comment.side_effect = unaccepted
+        out = self.execute()
+        self.assertEqual(len(self.comments), 1)
+        self.assertEqual(out["run_job"]["status"], "run_unconfirmed")
+
+    def test_listening_report_fallback_counts_as_a_confirmed_receipt(self):
+        self.complete_other_tasks(11003)
+        self.listen.side_effect = lambda config, payload, **kwargs: {
+            "listening_job": {"request_id": payload["request_id"], "status": "listening_blocked"},
+            "listed": self.listed()}
+
+        def report(config, content, observe, session, *, stop=None, on_update=None, old_count=0):
+            self.assertEqual(old_count, 0)
+            self.counts[11003] = 1200
+            observe(self.listed())
+            on_update({"segments": 20, "reported_seconds": 1200, "completed": 1200})
+            return {"ok": True, "reason": "官方听歌计数已通过真实时长上报推进。"}
+
+        with patch.object(run, "_report_listening", side_effect=report):
+            out = self.execute()
+        self.assertEqual(out["run_job"]["status"], "run_complete")
+        self.assertTrue(out["run_job"]["task_complete"])
+        self.assertEqual(out["run_job"]["listening_seconds"], 1200)
+        self.assertTrue(any("正在听歌上报" in item["run_job"].get("message", "")
+                            for item in self.updates))
+
+    def test_listening_fallback_failure_names_why_nothing_was_sent(self):
+        self.complete_other_tasks(11003)
+        self.listen.side_effect = lambda config, payload, **kwargs: {
+            "listening_job": {"request_id": payload["request_id"], "status": "listening_blocked"},
+            "listed": self.listed()}
+        with patch.object(run, "_report_listening",
+                          return_value={"ok": False, "reason": "没有可用的授权抓包"}), \
+                patch.object(run, "_client_listening",
+                             return_value={"ok": False, "reason": "客户端播放器未连接"}) as client:
+            out = self.execute()
+        self.assertEqual(out["run_job"]["status"], "run_blocked")
+        self.assertIn("听歌没有送出可计入的时长", out["run_job"]["message"])
+        self.assertIn("没有可用的授权抓包", out["run_job"]["message"])
+        client.assert_called_once()
+
     def test_listening_fallback_publishes_progress_and_stops_before_next_path(self):
         self.complete_other_tasks(11003)
         allowed = [True]
@@ -381,14 +452,14 @@ class QishuiRunTests(unittest.TestCase):
         self.listen.side_effect = blocked
         seen = {}
 
-        def report(config, content, observe, session, *, stop=None, on_update=None):
+        def report(config, content, observe, session, *, stop=None, on_update=None, old_count=0):
             self.counts[11003] = 300
             observe(self.listed())
             seen["stop"] = stop
             on_update({"segments": 1, "reported_seconds": 5, "completed": 300})
             self.assertFalse(stop())
             allowed[0] = False
-            return False
+            return {"ok": False, "reason": "已请求停止，听歌上报已安全中断。"}
 
         with patch.object(run, "_report_listening", side_effect=report), \
                 patch.object(run, "_client_listening",

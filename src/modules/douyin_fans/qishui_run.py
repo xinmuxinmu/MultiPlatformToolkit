@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 from . import qishui, qishui_actions, qishui_jobs, qishui_listening_jobs
 from . import (qishui_client_player, qishui_listening_report, qishui_login,
@@ -31,6 +32,11 @@ _TERMINAL = {"run_complete", "run_blocked", "run_unconfirmed", "run_stopped"}
 _TASKS = {"comment": (11004, 4), "share": (11005, 2), "listening": (11003, 1200)}
 _MAX_LISTEN_SEGMENTS = 240  # 1200 seconds / the child player's 5-second minimum.
 _MAX_MEASURED_PLAYBACK_SECONDS = 1800
+_LISTEN_SEGMENT_SECONDS = 60     # one progress write per real minute
+_LISTEN_REPORT_SLACK = 60
+_LISTEN_REPORT_LIMIT = 3600
+_LABELS = {"comment": "评论", "share": "转发", "listening": "听歌"}
+_UNITS = {"comment": "条", "share": "次", "listening": "秒"}
 
 
 class _Blocked(ValueError):
@@ -170,37 +176,61 @@ def _uncertain_listening(root, tracks, today):
             raise _Blocked("有尚未确认结果的原听歌请求，请先更新原结果；未用新请求补播。")
 
 
-def _report_listening(config, content, observe, session, *, stop=None, on_update=None):
-    """Advance 11003 over plain HTTP when no playable media is available."""
+def _listening_tracks(content, config):
     artist = config.get("qishui_artist_id")
     anchor = config.get("qishui_anchor_uid")
-    tracks = [{"id": row["id"], "duration_ms": row["duration_ms"],
-               "artist_id": artist, "anchor_uid": anchor}
-              for row in (content.get("tracks") or [])
-              if isinstance(row, dict) and isinstance(row.get("duration_ms"), int)]
+    return [{"id": row["id"], "duration_ms": row["duration_ms"],
+             "artist_id": artist, "anchor_uid": anchor}
+            for row in ((content or {}).get("tracks") or [])
+            if isinstance(row, dict) and isinstance(row.get("duration_ms"), int)]
+
+
+def _why(exc):
+    """One readable line for a listening fallback that never sent anything."""
+    if isinstance(exc, qishui_listening_report.ReportError):
+        return str(exc.message or exc.reason)
+    return str(exc) or exc.__class__.__name__
+
+
+def _report_listening(config, content, observe, session, *, stop=None, on_update=None,
+                      old_count=0):
+    """Advance 11003 over plain HTTP when no playable media is available."""
+    tracks = _listening_tracks(content, config)
     if not tracks:
-        return False
+        return {"ok": False, "reason": "实时目录没有可用于筛选用时的歌曲，未上报听歌时长。"}
 
     def counter():
         try:
             return observe(qishui_share_jobs._tasks(config, session))["listening"]
+        except _Stopped:
+            raise
         except Exception:
             return None
 
+    target = _TASKS["listening"][1]
+    remaining = max(0, target - (old_count if isinstance(old_count, int) else 0))
     mode = config.get("qishui_listening_source") or "report"
     try:
         if mode == "audio":
             # Real playback of the song's own public audio, then report it.
             played = qishui_public_audio.play_and_report(
-                config, session, tracks, counter, _TASKS["listening"][1],
+                config, session, tracks, counter, target,
                 stop=stop, on_update=on_update)
         else:
             played = qishui_listening_report.report_listening(
-                config, session, tracks=tracks, counter=counter, target=_TASKS["listening"][1],
-                stop=stop, on_update=on_update)
-    except Exception:
-        return False
-    return played.get("ok") is True
+                config, session, tracks=tracks, counter=counter, target=target,
+                stop=stop, on_update=on_update,
+                # Reporting costs real seconds. Bound the loop by what is still
+                # missing so an uncredited report can never spin for hours.
+                max_seconds=min(remaining + _LISTEN_REPORT_SLACK, _LISTEN_REPORT_LIMIT),
+                segment_seconds=_LISTEN_SEGMENT_SECONDS)
+    except _Stopped:
+        raise
+    except Exception as exc:
+        return {"ok": False, "reason": _why(exc)}
+    if played.get("ok") is True:
+        return {"ok": True, "reason": "官方听歌计数已通过真实时长上报推进。"}
+    return {"ok": False, "reason": played.get("message") or "听歌上报未能推进官方计数。"}
 
 
 def _client_listening(config, content, track_id, observe, session, *, stop=None, on_update=None):
@@ -212,11 +242,13 @@ def _client_listening(config, content, track_id, observe, session, *, stop=None,
     """
     artist = ((content or {}).get("artist") or {}).get("name") or ""
     if not isinstance(artist, str) or not artist.strip():
-        return False
+        return {"ok": False, "reason": "实时目录没有可确认的目标歌手，未启动客户端播放。"}
 
     def counter():
         try:
             return observe(qishui_share_jobs._tasks(config, session))["listening"]
+        except _Stopped:
+            raise
         except Exception:
             return None
 
@@ -224,9 +256,45 @@ def _client_listening(config, content, track_id, observe, session, *, stop=None,
         played = qishui_client_player.play_until(
             config.get("qishui_client_serial", ""), artist.strip(), track_id,
             counter, _TASKS["listening"][1], stop=stop, on_update=on_update)
-    except Exception:
-        return False
-    return played.get("ok") is True
+    except _Stopped:
+        raise
+    except Exception as exc:
+        return {"ok": False, "reason": _why(exc)}
+    if played.get("ok") is True:
+        return {"ok": True, "reason": "客户端播放已推进官方听歌计数。"}
+    return {"ok": False, "reason": played.get("message") or "客户端播放未能推进官方计数。"}
+
+
+def _wait(seconds, stop=None):
+    """Interruptible pause so a queued stop is never hidden inside sleep()."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if callable(stop) and stop() is True:
+            return True
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    return bool(callable(stop) and stop() is True)
+
+
+def _await_growth(config, session, observe, kind, old_count, *, stop=None, rounds=4,
+                  delay=2.5):
+    """Re-read the official counter before treating a receipt as lagged.
+
+    The daily counter of a just-created comment is frequently one read behind
+    the create receipt. Four short reads separate "lagging" from "not counted".
+    """
+    counts = None
+    for attempt in range(rounds):
+        if attempt and _wait(delay, stop):
+            break
+        try:
+            counts = observe(qishui_share_jobs._tasks(config, session))
+        except _Stopped:
+            raise
+        except Exception:
+            counts = None
+        if counts is not None and counts[kind][0] > old_count:
+            return counts, True
+    return counts, bool(counts is not None and counts[kind][0] > old_count)
 
 
 def _bundle(record, latest):
@@ -314,6 +382,7 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
         return counts
 
     issues = []
+    lagged = []
     uncertain = False
     measured_playback = 0.0
     try:
@@ -365,6 +434,10 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                         break
                     child_id = "run_" + qishui_jobs._digest([payload["request_id"], kind, index])[:48]
                     old_count = counts[kind][0]
+                    reported_only = False
+                    record["message"] = (f"正在执行{_LABELS[kind]}任务：官方 "
+                                         f"{counts[kind][0]}/{counts[kind][1]}{_UNITS[kind]}。")
+                    save()
                     if kind == "comment":
                         candidates = [r for r in ordered[kind] if not _comment_used(root, r["id"], payload["text"])]
                         if not candidates:
@@ -385,9 +458,14 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                     else:
                         track = ordered[kind][index % len(ordered[kind])]["id"]
                         record["active_listening_request_id"] = child_id
+                        record["message"] = ("正在准备一次静音听歌：先核对今日计数、授权素材与输出设备，"
+                                             "不可用时改用真实时长上报。")
                         save()
                         def listening_update(value):
                             accept(value)
+                            child_job = (value or {}).get("listening_job") if isinstance(value, dict) else None
+                            if isinstance(child_job, dict) and isinstance(child_job.get("message"), str):
+                                record["message"] = child_job["message"]
                             save()
                         child = qishui_listening_jobs.execute_listening(config,
                             {"request_id": child_id, "track_id": track}, journal_root=root,
@@ -398,21 +476,48 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                             # Their long-running fallbacks must still honour a
                             # queued stop and publish progress, or the run looks
                             # stuck forever at the listening stage.
+                            reported_only = True
                             stop_requested = lambda: not permitted()
 
                             def fallback_update(value):
+                                # Publish the seconds each segment actually sent,
+                                # so the page shows movement instead of a frozen
+                                # "正在执行" line for the whole 20 minutes.
                                 accept(value)
+                                sent = value.get("reported_seconds") if isinstance(value, dict) else None
+                                seen = value.get("completed") if isinstance(value, dict) else None
+                                if type(sent) in (int, float):
+                                    record["message"] = ("正在听歌上报：本次累计已报 "
+                                        f"{int(sent)} 秒，官方 "
+                                        f"{seen if seen is not None else '未读到'}"
+                                        f"/{_TASKS['listening'][1]} 秒。可随时停止。")
                                 save()
 
-                            advanced = _report_listening(config, content, observe, session,
-                                stop=stop_requested, on_update=fallback_update)
-                            if not advanced and not stop_requested():
-                                advanced = _client_listening(config, content, track, observe, session,
+                            outcome = _report_listening(config, content, observe, session,
+                                stop=stop_requested, on_update=fallback_update, old_count=old_count)
+                            reasons = [] if outcome["ok"] else [str(outcome["reason"])]
+                            if not outcome["ok"] and not stop_requested():
+                                outcome = _client_listening(config, content, track, observe, session,
                                     stop=stop_requested, on_update=fallback_update)
+                                if not outcome["ok"]:
+                                    reasons.append(str(outcome["reason"]))
                             if stop_requested():
                                 raise _Stopped("已请求停止，听歌兜底已安全中断；未确认的时长不补报。")
-                            if advanced:
-                                child = {"listed": qishui_share_jobs._tasks(config, session)}
+                            if not outcome["ok"]:
+                                raise _Blocked("听歌没有送出可计入的时长："
+                                               + "；".join(dict.fromkeys(reasons)))
+                            listed = qishui_share_jobs._tasks(config, session)
+                            counts = observe(listed)
+                            child = {**child, "listed": listed, "listening_job": {
+                                "request_id": child_id, "status": "listening_reported",
+                                "accepted": True, "ambiguous": False,
+                                "task_counter_increased": counts["listening"][0] > old_count,
+                                "task_complete": counts["listening"][0] >= counts["listening"][1],
+                                "counter_before": {"completed_num": old_count,
+                                                   "total_num": counts["listening"][1]},
+                                "counter_after": {"completed_num": counts["listening"][0],
+                                                  "total_num": counts["listening"][1]},
+                                "counter_comparable": True, "message": outcome["reason"]}}
                     accept(child)
                     record["steps_completed"] += 1
                     job = child.get({"comment": "comment_job", "share": "share_action_job",
@@ -428,14 +533,29 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                     check()
                     if counts[kind][0] >= counts[kind][1]:
                         break
-                    comparable = (job.get("task_counter_increased") is True if kind == "share"
-                                  else job.get("counter_comparable") is True)
-                    if (job.get("ambiguous") is True or job.get("accepted") is not True
-                            or not comparable
-                            or counts[kind][0] <= old_count):
+                    if job.get("ambiguous") is True or job.get("accepted") is not True:
                         uncertain = True
-                        raise _Blocked("本项操作结果或同日进度增长尚未确认，已停止追加该项；请更新原结果。")
-                    if kind == "listening":
+                        raise _Blocked("本项操作结果尚未确认，已停止追加该项；请更新原结果。")
+                    if counts[kind][0] <= old_count:
+                        # The daily counter of a just-created action is often one
+                        # read behind its own receipt; give it a bounded moment
+                        # before deciding the action was not credited.
+                        counts, grew = _await_growth(config, session, observe, kind, old_count,
+                                                     stop=lambda: not permitted())
+                        if counts is None:
+                            raise _Blocked("官方同日进度无法读取，未追加该项；请更新原结果。")
+                        if not grew:
+                            if kind == "listening" or job.get("counter_comparable") is not True:
+                                uncertain = True
+                                raise _Blocked("本项操作结果或同日进度增长尚未确认，已停止追加该项；请更新原结果。")
+                            # A confirmed receipt is enough to continue: the same
+                            # song+content can never be submitted twice, so the
+                            # remaining distinct songs are all that is left.
+                            lagged.append(_LABELS[kind])
+                            record["message"] = (f"官方{_LABELS[kind]}计数尚未跟上，已确认的回执不会重发；"
+                                                 "继续处理剩余歌曲。")
+                            save()
+                    if kind == "listening" and not reported_only:
                         measured = job.get("measured_seconds")
                         if (job.get("audio_muted") is not True or type(measured) not in (int, float)
                                 or not math.isfinite(measured) or not 0 < measured <= 600):
@@ -450,20 +570,27 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                 raise
             except _Blocked as exc:
                 issues.append(str(exc))
-            except (ValueError, OSError):
-                issues.append("本项登录、目录或执行记录未能核对，已停止追加该项。")
+            except (ValueError, OSError) as exc:
+                # These messages are already written for the operator; keeping
+                # them makes a silent "did nothing" stage explain itself.
+                issues.append("本项登录、目录或执行记录未能核对，已停止追加该项：" + str(exc))
             record["active_listening_request_id"] = ""
             save()
         check()
         final = qishui_share_jobs._tasks(config, session)
         counts = observe(final)
         complete = all(a >= b for a, b in counts.values())
+        lag_note = ("官方" + "、".join(dict.fromkeys(lagged))
+                    + "计数仍有延迟，已按确认回执继续处理剩余项目。") if lagged else ""
         record.update(task_complete=complete, status="run_complete" if complete else
                       "run_unconfirmed" if uncertain else "run_blocked", stage="complete" if complete else "pending",
-                      message="官方今日评论、转发和听歌任务均已达到目标。" if complete else
-                      "本次执行已结束，仍有未完成项目。" + " ".join(dict.fromkeys(issues)))
+                      message=(("官方今日评论、转发和听歌任务均已达到目标。")
+                               if complete else
+                               ("本次执行已结束，仍有未完成项目。" + " ".join(dict.fromkeys(issues))))
+                              + lag_note)
     except _Stopped as exc:
-        record.update(status="run_stopped", message=str(exc))
+        record.update(status="run_stopped", message=str(exc) + (
+            " 停止前已发现：" + " ".join(dict.fromkeys(issues)) if issues else ""))
     except _Blocked as exc:
         record.update(status="run_blocked", message=str(exc))
     except Exception:

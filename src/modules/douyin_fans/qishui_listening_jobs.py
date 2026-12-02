@@ -35,6 +35,8 @@ _MEDIA_FAILURES = {
     "authorized_media_unavailable": "未找到所选歌曲当前有效的授权素材；旧素材可能已过期或不适用，未播放或上报。",
     "authorized_media_download_failed": "当前授权音频未能下载，未播放或上报。",
     "listening_decoder_unavailable": "当前环境缺少音频解码支持，未播放或上报。",
+    "matching_log_session_unavailable": "抓包里的日志会话与当前登录态不是同一个令牌，未用抓包上下文播放。",
+    "listening_log_context_invalid": "抓包的日志上下文不可用，未用抓包上下文播放。",
     "authorized_media_decode_failed": "授权音频未能解码，未播放或上报。",
     "authorized_media_decode_unconfirmed": "音频解码结果与授权时长不符，未播放或上报。",
     "public_preview_unavailable": "未能确认所选歌曲的实时官方试听授权，未播放或上报。",
