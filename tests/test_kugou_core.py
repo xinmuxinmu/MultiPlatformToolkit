@@ -223,6 +223,223 @@ class KugouCoreTests(unittest.TestCase):
         ):
             client.progress_list("188254")
 
+    def test_activity_scratch_list_uses_captured_app_identity_and_signed_body(self):
+        client = core.KugouActivityClient("123", "test-token", mid="test-mid", dfid="test-dfid")
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"errcode":0,"status":1,"data":{"chance_num":2,"task_list":[]}}'
+
+        with patch("modules.kugou.core.urllib.request.urlopen", return_value=Response()) as opened:
+            result = client.scratch_task_list(188254)
+
+        request = opened.call_args.args[0]
+        parsed = urlsplit(request.full_url)
+        params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+        signature = params.pop("signature")
+        self.assertEqual(parsed.netloc, "gateway.kugou.com")
+        self.assertEqual(parsed.path, "/singerdiscussgo/v1/scratch_card/task_list")
+        self.assertEqual(params["appid"], "1000")
+        self.assertEqual(params["clientver"], "20929")
+        body = json.loads(request.data)
+        self.assertEqual(body, {"singer_id": 188254, "activity_id": 1})
+        self.assertEqual(signature, core.sign_web(params, json.dumps(body, separators=(",", ":"))))
+        self.assertEqual(request.get_header("Accept"), "*/*")
+        self.assertEqual(request.get_header("Accept-language"), "zh-Hans-CN;q=1, en-CN;q=0.9")
+        self.assertTrue(request.get_header("User-agent").startswith("IPhone-20929-KGTuiBiWeb#"))
+        self.assertEqual(request.get_header("Kg-fake"), "123")
+        self.assertEqual(request.get_header("Kg-fake-type"), "0,2")
+        self.assertEqual(request.get_header("Kg-fake-subtype"), "0,0,0")
+        self.assertEqual(len(request.get_header("Kg-rf")), 32)
+        self.assertEqual(request.get_header("Kg-rfb"), "0")
+        self.assertEqual(result["data"]["chance_num"], 2)
+
+    def test_activity_task_parsers_keep_only_safe_progress_fields(self):
+        scratch = core._activity_data({"errcode": 0, "status": 1, "data": {
+            "chance_num": 1,
+            "task_list": [{"task_id": "fans_task_finish", "name": "领取", "times": 5,
+                           "finish_times": 9, "task_status": 2,
+                           "sec_tasks": [{"task_id": "play", "times": 3,
+                                          "finish_times": 3, "task_status": 1,
+                                          "auth_sign": "must-not-leak"}]}],
+        }}, "刮刮乐")
+        rows = core._activity_task_rows(scratch["task_list"])
+        self.assertEqual(rows[0]["finish"], 9)
+        self.assertEqual(rows[0]["need"], 5)
+        self.assertEqual(rows[0]["task_status"], 2)
+        self.assertNotIn("auth_sign", str(rows))
+
+        welfare = core._activity_data({"errcode": 0, "status": 1, "data": {
+            "list": {"task_id": "ad_mystery:ad_mystery:50", "name": "浏览广告",
+                     "times": 4, "finish_times": 1},
+        }}, "福利盲盒")
+        self.assertEqual(core._activity_task_rows(welfare["list"])[0]["finish"], 1)
+
+    def test_scratch_award_array_is_logged_from_captured_response_shape(self):
+        messages = []
+
+        class ActivityClient:
+            def scratch_off(self, _singer_id):
+                return {"errcode": 0, "status": 1, "data": [
+                    {"award_name": "守护值", "award_num": 20},
+                ]}
+
+        daily = core.KugouDaily({}, lambda _level, message: messages.append(message))
+        with patch.object(daily, "_read_scratch_card", return_value={"chance_num": 0, "tasks": []}):
+            result, completed = daily._run_scratch_card(
+                ActivityClient(), 188254, {"chance_num": 1, "tasks": []})
+
+        self.assertEqual(completed, 1)
+        self.assertEqual(result["chance_num"], 0)
+        self.assertTrue(any("获得守护值 +20" in message for message in messages))
+
+    def test_activity_read_failures_keep_cached_state_and_add_error(self):
+        previous = {"activities": {
+            "scratch_card": {"chance_num": 2, "tasks": [{"name": "旧刮奖进度"}]},
+            "welfare_box": {"tasks": [{"name": "旧盲盒进度"}]},
+        }}
+        daily = core.KugouDaily({"medal_singer_id": "188254"}, lambda *_: None)
+        with (
+            patch("modules.kugou.core.load_state", return_value=previous),
+            patch.object(daily, "_read_scratch_card", side_effect=core.KugouError("刮奖读取失败")),
+            patch.object(daily, "_read_welfare_box", return_value={"tasks": [{"name": "新盲盒进度"}]}),
+        ):
+            result = daily._fetch_activities(object())
+
+        self.assertEqual(result["scratch_card"]["chance_num"], 2)
+        self.assertEqual(result["scratch_card"]["tasks"][0]["name"], "旧刮奖进度")
+        self.assertEqual(result["scratch_card"]["error"], "刮奖读取失败")
+        self.assertNotIn("error", result["welfare_box"])
+        self.assertEqual(result["welfare_box"]["tasks"][0]["name"], "新盲盒进度")
+
+    def test_activity_client_failure_preserves_cache_with_errors(self):
+        previous = {"activities": {
+            "scratch_card": {"chance_num": 3},
+            "welfare_box": {"tasks": [{"finish": 1}]},
+        }}
+        daily = core.KugouDaily({}, lambda *_: None)
+        with patch("modules.kugou.core.load_state", return_value=previous):
+            result = daily._fetch_activities(client_error=core.KugouError("客户端无效"))
+
+        self.assertEqual(result["scratch_card"]["chance_num"], 3)
+        self.assertEqual(result["welfare_box"]["tasks"][0]["finish"], 1)
+        self.assertEqual(result["scratch_card"]["error"], "客户端无效")
+        self.assertEqual(result["welfare_box"]["error"], "客户端无效")
+
+    def test_scratch_card_claims_server_ready_task_then_draws_once(self):
+        events = []
+
+        class ActivityClient:
+            def claim_scratch_chance(self, singer_id):
+                events.append(("claim", singer_id))
+                return {"errcode": 0, "status": 1, "data": {}}
+
+            def scratch_off(self, singer_id):
+                events.append(("scratch", singer_id))
+                return {"errcode": 0, "status": 1,
+                        "data": {"award_name": "守护值", "award_type": "fans_guard"}}
+
+        daily = core.KugouDaily({}, lambda *_: None)
+        current = {"chance_num": 0, "tasks": [{
+            "task_id": "fans_task_finish", "finish": 9, "need": 5,
+            "task_status": 2,
+        }]}
+        after_claim = {"chance_num": 1, "tasks": [{
+            "task_id": "fans_task_finish", "finish": 9, "need": 5,
+            "task_status": 1,
+        }]}
+        after_draw = {"chance_num": 0, "tasks": after_claim["tasks"]}
+        with patch.object(daily, "_read_scratch_card", side_effect=[after_claim, after_draw]) as read:
+            result, completed = daily._run_scratch_card(ActivityClient(), 188254, current)
+
+        self.assertEqual(events, [("claim", 188254), ("scratch", 188254)])
+        self.assertEqual(completed, 2)
+        self.assertEqual(result["chance_num"], 0)
+        self.assertEqual(read.call_count, 2)
+
+    def test_scratch_card_does_not_claim_unready_task_or_draw_without_ticket(self):
+        class ActivityClient:
+            def claim_scratch_chance(self, *_args):
+                raise AssertionError("not ready")
+
+            def scratch_off(self, *_args):
+                raise AssertionError("no available ticket")
+
+        daily = core.KugouDaily({}, lambda *_: None)
+        state = {"chance_num": 0, "tasks": [{
+            "task_id": "fans_task_finish", "finish": 4, "need": 5,
+            "task_status": 0,
+        }]}
+        with patch.object(daily, "_read_scratch_card", side_effect=AssertionError("no reread")):
+            result, completed = daily._run_scratch_card(ActivityClient(), 188254, state)
+        self.assertEqual(completed, 0)
+        self.assertEqual(result["chance_num"], 0)
+
+    def test_scratch_card_consumes_at_most_one_existing_ticket(self):
+        events = []
+
+        class ActivityClient:
+            def claim_scratch_chance(self, *_args):
+                raise AssertionError("task already claimed")
+
+            def scratch_off(self, singer_id):
+                events.append(singer_id)
+                return {"errcode": 0, "status": 1, "data": {"award_name": "奖励"}}
+
+        daily = core.KugouDaily({}, lambda *_: None)
+        state = {"chance_num": 8, "tasks": [{
+            "task_id": "fans_task_finish", "finish": 5, "need": 5,
+            "task_status": 1,
+        }]}
+        after = {"chance_num": 7, "tasks": state["tasks"]}
+        with patch.object(daily, "_read_scratch_card", return_value=after):
+            result, completed = daily._run_scratch_card(ActivityClient(), 188254, state)
+        self.assertEqual(events, [188254])
+        self.assertEqual(completed, 1)
+        self.assertEqual(result["chance_num"], 7)
+
+    def test_all_free_task_automation_controls_scratch_card(self):
+        class Client:
+            def my_info(self):
+                return {"data": {"userid": "123", "nickname": "Tester"}}
+
+        class ActivityClient:
+            pass
+
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                daily = core.KugouDaily({
+                    "auto_all_nonpaid": enabled,
+                    "medal_enable": False,
+                    "ad_enable": False,
+                    "listen_enable": False,
+                }, lambda *_: None)
+                activity_state = {
+                    "scratch_card": {"chance_num": 1, "tasks": []},
+                    "welfare_box": {"tasks": []},
+                }
+                with (
+                    patch.object(daily, "_client", return_value=Client()),
+                    patch.object(daily, "_activity_client", return_value=ActivityClient()),
+                    patch.object(daily, "_fetch_activities", return_value=activity_state),
+                    patch.object(daily, "_run_scratch_card", return_value=(
+                        {"chance_num": 0, "tasks": []}, 1)) as run_scratch,
+                    patch.object(core, "load_state", return_value={}),
+                    patch.object(core, "save_state"),
+                ):
+                    daily.run()
+
+                if enabled:
+                    run_scratch.assert_called_once()
+                else:
+                    run_scratch.assert_not_called()
+
     def test_concept_risk_check_uses_daily_sign_task_id(self):
         client = core.ConceptSignClient({
             "concept_sign_userid": "123", "concept_sign_token": "token", "mid": "mid",
@@ -360,6 +577,11 @@ class KugouCoreTests(unittest.TestCase):
         with (
             patch.object(daily, "_client", return_value=Client()),
             patch.object(daily, "_medal_client", return_value=MedalClient()),
+            patch.object(daily, "_activity_client", return_value=object()),
+            patch.object(daily, "_fetch_activities", return_value={
+                "scratch_card": {"chance_num": 0, "tasks": []},
+                "welfare_box": {"tasks": []},
+            }),
             patch.object(daily, "_fetch_medal", return_value=medal_info),
             patch.object(daily, "_sleep"),
             patch.object(core, "load_state", return_value=state),

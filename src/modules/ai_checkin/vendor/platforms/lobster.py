@@ -17,6 +17,7 @@ LobsterAI（网易有道桌面 Agent）每日签到模块 —— 「每日积分
   %APPDATA%\\LobsterAI\\lobsterai.sqlite   （kv 表）
 """
 import json
+import hashlib
 import os
 import sqlite3
 import urllib.error
@@ -44,8 +45,9 @@ class LobsterCheckin(BaseCheckin):
         os.path.join(os.environ.get("APPDATA", ""), "LobsterAI", "lobsterai.sqlite"),
     ]
 
-    def __init__(self, dry: bool = False):
+    def __init__(self, dry: bool = False, account: dict | None = None):
         super().__init__(dry=dry)
+        self.account = account if isinstance(account, dict) else None
         self.token = ""
 
     # ---------- 登录态 ----------
@@ -57,6 +59,12 @@ class LobsterCheckin(BaseCheckin):
         raise FileNotFoundError("未找到 LobsterAI 数据库，请先打开 LobsterAI 登录一次")
 
     def _load_token(self) -> str:
+        if self.account is not None:
+            token = self.account.get("access_token")
+            if not isinstance(token, str) or not token.strip():
+                raise RuntimeError("保存的 LobsterAI 账号缺少登录令牌，请重新导入")
+            self.token = token.strip()
+            return self.token
         db = self._locate_db()
         conn = sqlite3.connect(db)
         try:
@@ -69,6 +77,37 @@ class LobsterCheckin(BaseCheckin):
         if not token:
             raise RuntimeError("LobsterAI 登录态中缺少 accessToken")
         return token
+
+    @staticmethod
+    def _identity(token: str) -> str:
+        """Use the account claim when the client token is JWT; never expose the token."""
+        try:
+            import base64
+            part = token.split(".")[1]
+            payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+            for key in ("sub", "userId", "user_id", "uid", "accountId"):
+                value = payload.get(key) if isinstance(payload, dict) else None
+                if isinstance(value, (str, int)) and str(value).strip():
+                    return str(value).strip()
+        except (IndexError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def local_accounts(cls) -> list[dict]:
+        """Import the account currently signed in to LobsterAI.
+
+        LobsterAI stores one active token in its local SQLite database; it does
+        not expose a list of saved profiles. Users can switch accounts in the
+        client and import again.
+        """
+        reader = cls(dry=True)
+        token = reader._load_token()
+        identity = cls._identity(token)
+        external_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        return [{"credential": {"access_token": token},
+                 "external_id": external_id,
+                 "label": f"LobsterAI 账号·{external_id[-6:]}"}]
 
     # ---------- 网络请求 ----------
 

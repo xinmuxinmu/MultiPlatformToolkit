@@ -90,8 +90,8 @@ class DoubaoProviderTests(TestCase):
 
     def test_import_local_keeps_cookie_private_and_stable_identity(self):
         provider = DoubaoProvider()
-        cookies = ([{"name": "sessionid", "value": "session-a", "domain": ".doubao.com"}], "ok")
-        with patch("modules.ai_gateway.providers.doubao.protocol.read_client_cookies", return_value=cookies), \
+        profiles = ([("Default", [{"name": "sessionid", "value": "session-a", "domain": ".doubao.com"}])], "ok")
+        with patch("modules.ai_gateway.providers.doubao.protocol.read_client_profiles", return_value=profiles), \
              patch("modules.ai_gateway.providers.doubao._read_desktop_context",
                    return_value={"device_id": self.credential["device_id"]}):
             first = provider.import_local()[0]
@@ -99,6 +99,24 @@ class DoubaoProviderTests(TestCase):
         self.assertEqual(first["external_id"], second["external_id"])
         self.assertEqual(first["credential"],
                          {"cookies": "sessionid=session-a", "device_id": self.credential["device_id"]})
+        self.assertEqual(first["label"], "豆包 · Default")
+
+    def test_import_local_keeps_each_profile_as_a_separate_account(self):
+        provider = DoubaoProvider()
+        profiles = ([
+            ("Default", [{"name": "sessionid", "value": "session-a", "domain": ".doubao.com"}]),
+            ("Profile 2", [{"name": "sessionid", "value": "session-b", "domain": ".doubao.com"}]),
+        ], "ok")
+        with patch("modules.ai_gateway.providers.doubao.protocol.read_client_profiles", return_value=profiles), \
+             patch("modules.ai_gateway.providers.doubao._read_desktop_context",
+                   return_value={"device_id": self.credential["device_id"]}):
+            accounts = provider.import_local()
+
+        self.assertEqual([row["label"] for row in accounts], ["豆包 · Default", "豆包 · Profile 2"])
+        self.assertEqual(len({row["external_id"] for row in accounts}), 2)
+        self.assertEqual([row["credential"]["cookies"] for row in accounts],
+                         ["sessionid=session-a", "sessionid=session-b"])
+        self.assertNotIn("session-a", str([row["label"] for row in accounts]))
 
     def test_desktop_context_reads_only_native_field_and_rejects_ambiguous_devices(self):
         with tempfile.TemporaryDirectory() as directory:

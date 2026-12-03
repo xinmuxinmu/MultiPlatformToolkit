@@ -310,6 +310,7 @@ class XingchiCheckinTests(unittest.TestCase):
                 return {"ok": True, "status": "already", "message": "done"}
 
             with patch.object(core, "BASE_DIR", Path(temp)), patch.object(core, "CONFIG_PATH", config_path), \
+                    patch("modules.ai_checkin.xingchi_accounts.migrate_legacy", return_value=False), \
                     patch("modules.ai_checkin.xingchi_accounts.accounts", return_value=[]), \
                     patch.object(xingchi, "checkin", side_effect=invoke_refresh):
                 result = core.run_platform("xingchi", stale_config)
@@ -330,7 +331,10 @@ class XingchiCheckinTests(unittest.TestCase):
             "xingchi_token": "newer-login-access",
             "xingchi_refresh_token": "newer-login-refresh",
         }
-        with patch.object(core, "load_config", return_value=newer_config), \
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(core, "BASE_DIR", Path(temp)), \
+                patch("modules.ai_checkin.xingchi_accounts.migrate_legacy", return_value=False), \
+                patch.object(core, "load_config", return_value=newer_config), \
                 patch("modules.ai_checkin.xingchi_accounts.accounts", return_value=[]), \
                 patch.object(core, "save_config") as save_config, \
                 patch("modules.ai_checkin.xingchi._OPENER.open", side_effect=[
@@ -347,6 +351,41 @@ class XingchiCheckinTests(unittest.TestCase):
         save_config.assert_not_called()
         self.assertEqual(newer_config["xingchi_token"], "newer-login-access")
         self.assertEqual(newer_config["xingchi_refresh_token"], "newer-login-refresh")
+
+    def test_legacy_refresh_stops_when_new_login_is_imported_into_account_manager(self):
+        from modules.ai_checkin import xingchi_accounts
+        stale_config = {"xingchi_token": ACCESS, "xingchi_refresh_token": REFRESH}
+        calls = []
+
+        def invoke(request, *args, **kwargs):
+            calls.append(request)
+            if len(calls) == 1:
+                raise http_error(401, {"code": 401})
+            self.assertEqual(len(calls), 2, "stale refresh must stop before a status retry or claim")
+            self.assertEqual(request.full_url, BASE + "/auth/refresh")
+            xingchi_accounts.upsert({"id": 22, "username": "New login"},
+                                    "newer-login-access", "newer-login-refresh")
+            return response({"code": 0, "data": {
+                "access_token": "rotated-access", "refresh_token": "rotated-refresh",
+            }})
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(core, "BASE_DIR", Path(temp)), \
+                patch.object(core, "load_config", return_value=dict(stale_config)), \
+                patch.object(core, "save_config") as save_config, \
+                patch.object(xingchi_accounts, "migrate_legacy", return_value=False), \
+                patch.object(xingchi._OPENER, "open", side_effect=invoke):
+            result = core.run_platform("xingchi", stale_config)
+            rows = xingchi_accounts.accounts()
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(len(calls), 2)
+        save_config.assert_not_called()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["token"], rows[0]["refresh_token"]),
+                         ("newer-login-access", "newer-login-refresh"))
+        self.assertEqual(stale_config, {"xingchi_token": ACCESS, "xingchi_refresh_token": REFRESH})
 
 
 if __name__ == "__main__":

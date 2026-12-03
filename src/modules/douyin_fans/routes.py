@@ -36,6 +36,47 @@ def qishui_login_status():
     return qishui_login.status()
 
 
+@router.get("/api/qishui-accounts", summary="读取汽水本机保存账号的安全摘要")
+def qishui_accounts_list():
+    from . import qishui_accounts
+    config = core.load_config()
+    return {"ok": True, **qishui_accounts.list_accounts(core.HOME,
+                                                        config.get("qishui_session_file", ""))}
+
+
+@router.post("/api/qishui-accounts/select", summary="切换当前汽水账号并关闭任务执行")
+def qishui_accounts_select(body: dict = Body(...)):
+    if set(body) != {"id"} or not isinstance(body.get("id"), str):
+        return JSONResponse({"ok": False, "error": "账号切换只接受账号 ID。"}, status_code=400)
+    from . import qishui_accounts
+    try:
+        return {"ok": True, **qishui_accounts.select_account(body["id"])}
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@router.post("/api/qishui-accounts/rename", summary="修改本机汽水账号标签")
+def qishui_accounts_rename(body: dict = Body(...)):
+    if set(body) != {"id", "name"}:
+        return JSONResponse({"ok": False, "error": "重命名需要账号 ID 和新标签。"}, status_code=400)
+    from . import qishui_accounts
+    try:
+        return {"ok": True, **qishui_accounts.rename_account(body["id"], body["name"])}
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@router.post("/api/qishui-accounts/delete", summary="删除本机汽水账号记录")
+def qishui_accounts_delete(body: dict = Body(...)):
+    if set(body) != {"id"} or not isinstance(body.get("id"), str):
+        return JSONResponse({"ok": False, "error": "删除账号只接受账号 ID。"}, status_code=400)
+    from . import qishui_accounts
+    try:
+        return {"ok": True, **qishui_accounts.delete_account(body["id"])}
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
 @router.post("/api/qishui-login/connect", summary="连接本人的汽水会话文件或抓包并只读在线验证")
 def qishui_login_connect(body: dict = Body(...)):
     from . import qishui_login

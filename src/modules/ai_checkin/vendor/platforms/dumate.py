@@ -16,6 +16,7 @@
   %APPDATA%\\qianfan-desktop-app\\.cookie-key
 """
 import base64
+import hashlib
 import json
 import os
 import urllib.error
@@ -42,9 +43,10 @@ class DuMateCheckin(BaseCheckin):
         os.path.join(os.environ.get("APPDATA", ""), "qianfan-desktop-app"),
     ]
 
-    def __init__(self, dry: bool = False):
+    def __init__(self, dry: bool = False, account: dict | None = None):
         super().__init__(dry=dry)
-        self.app_dir = self._locate_app_dir()
+        self.account = account if isinstance(account, dict) else None
+        self.app_dir = self._locate_app_dir() if self.account is None else ""
         self.cookies = []
 
     # ---------- 登录态读取与解密 ----------
@@ -79,6 +81,12 @@ class DuMateCheckin(BaseCheckin):
 
     def _load_active_cookies(self) -> list:
         """读取并解密当前激活账号的 cookies"""
+        if self.account is not None:
+            cookies = self.account.get("cookies")
+            if not isinstance(cookies, list) or not cookies:
+                raise RuntimeError("保存的百度搭子账号缺少 Cookie，请重新导入登录态")
+            self.cookies = cookies
+            return self.cookies
         with open(os.path.join(self.app_dir, "auth.json"), "r", encoding="utf-8") as f:
             auth = json.load(f)
 
@@ -101,6 +109,49 @@ class DuMateCheckin(BaseCheckin):
         key = self._load_key()
         self.cookies = self._decrypt_cookies(key, encrypted)
         return self.cookies
+
+    @classmethod
+    def local_accounts(cls) -> list[dict]:
+        """读取客户端账号档案并在内存中解密；返回值由 DPAPI 账号库加密保存。"""
+        reader = cls(dry=True)
+        with open(os.path.join(reader.app_dir, "auth.json"), "r", encoding="utf-8") as f:
+            auth = json.load(f)
+        profiles = auth.get("accountProfiles") or []
+        if not isinstance(profiles, list):
+            raise RuntimeError("百度搭子账号档案格式异常")
+        key = reader._load_key()
+        rows = []
+        seen = set()
+        for profile in profiles:
+            if not isinstance(profile, dict) or not profile.get("encryptedCookies"):
+                continue
+            try:
+                cookies = reader._decrypt_cookies(key, profile["encryptedCookies"])
+            except Exception:  # noqa: BLE001 - skip an unreadable profile, retain other accounts
+                continue
+            if not cookies:
+                continue
+            source_id = str(profile.get("profileId") or "").strip()
+            if not source_id:
+                source_id = next((str(cookie.get("value")) for cookie in cookies
+                                  if isinstance(cookie, dict) and cookie.get("name") in
+                                  ("BDUSS", "bce-user-info", "STOKEN") and cookie.get("value")), "")
+            if not source_id:
+                continue
+            external_id = hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:32]
+            if external_id in seen:
+                continue
+            seen.add(external_id)
+            label = next((str(profile.get(field)).strip() for field in
+                          ("nickname", "nickName", "userName", "username", "name")
+                          if isinstance(profile.get(field), str) and profile[field].strip()), "")
+            if not label:
+                label = f"百度搭子账号·{external_id[-6:]}"
+            rows.append({"credential": {"cookies": cookies},
+                         "external_id": external_id, "label": label[:80]})
+        if not rows:
+            raise RuntimeError("未找到可导入的百度搭子登录账号")
+        return rows
 
     # ---------- 请求头构造 ----------
 

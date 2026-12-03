@@ -59,6 +59,10 @@ MEDAL_HOST = "https://singerdiscussgo.kugou.com"
 MEDAL_APPID_STD, MEDAL_APPID_LITE = 1005, 3116
 MEDAL_CLIENTVER = "20000"
 
+# The separately captured activity endpoints use the current standard app identity.
+ACTIVITY_APPID_STD, ACTIVITY_CLIENTVER_STD = 1000, "20929"
+SCRATCH_ACTIVITY_ID = 1
+
 UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
 UA_LISTEN = "Android13-1070-10566-201-0-ReportPlaySongToServerProtocol-wifi"
 
@@ -110,7 +114,7 @@ DEFAULT_CONFIG = {
     "medal_enable": True,          # 乐迷勋章 · 每日守护
     "medal_tasks_enable": True,    # 勋章页任务（分享/日历/点赞）
     "medal_task_ids": None,        # 手动勾选要执行的勋章任务
-    "auto_all_nonpaid": True,      # 自动尝试全部非付费任务（购买/付费/金币兑换除外）
+    "auto_all_nonpaid": True,      # 自动执行已支持的免费任务，含刮刮乐，不执行付费任务
     "medal_singer_id": "188254",  # 守护的歌手 id（默认封茗囧菌）
     "concept_sign_enable": False,   # 酷狗概念版早期每日签到（需单独点击或执行任务）
 }
@@ -175,7 +179,7 @@ def load_config() -> dict:
     cookie_accounts.migrate_legacy(
         "kugou", {key: cfg.get(key, "") for key in credential_fields})
     account_id = cookie_accounts.active_account_id("kugou")
-    if account_id:
+    if account_id or cookie_accounts.was_managed("kugou"):
         credentials = cookie_accounts.get_credentials("kugou", account_id)
         for key in credential_fields:
             if key in credentials:
@@ -204,7 +208,8 @@ def save_config(cfg: dict):
     )
     account_id = cookie_accounts.active_account_id("kugou")
     credentials = {key: cfg.get(key, "") for key in credential_fields}
-    if any(credentials.values()) or account_id:
+    if account_id or any(credentials.get(key) for key in
+                         ("cookie", "web_cookie", "token", "concept_sign_token")):
         cookie_accounts.set_credentials("kugou", credentials, source="settings")
     with _cfg_lock:
         HOME.mkdir(parents=True, exist_ok=True)
@@ -611,12 +616,23 @@ class MedalClient:
         # 实测：勋章接口只认账号自己的 appid（标准版 1005），
         # 传 1058/1014 会报 20017 invalid signature，概念版 3116 没验证过。
         self.appid = MEDAL_APPID_STD
+        self.clientver = MEDAL_CLIENTVER
+
+    def _headers(self, *, has_body: bool) -> dict:
+        headers = {
+            "User-Agent": UA,
+            "Content-Type": "application/json; charset=utf-8",
+            "Cookie": f"token={self.token}; userid={self.userid}",
+        }
+        if not has_body:
+            headers.pop("Content-Type", None)
+        return headers
 
     def _call(self, path: str, params: dict | None = None,
               data: dict | None = None, host: str | None = None) -> dict:
         now_ms = int(time.time() * 1000)
         p = {
-            "appid": self.appid, "clientver": MEDAL_CLIENTVER,
+            "appid": self.appid, "clientver": self.clientver,
             "clienttime": now_ms, "mid": self.mid, "uuid": self.mid,
             "dfid": self.dfid, "srcappid": SRCAPPID,
             "userid": self.userid, "token": self.token,
@@ -631,11 +647,7 @@ class MedalClient:
         req = urllib.request.Request(
             url, data=body.encode("utf-8") if data is not None else None,
             method="POST" if data is not None else "GET",
-            headers={
-                "User-Agent": UA,
-                "Content-Type": "application/json; charset=utf-8",
-                "Cookie": f"token={self.token}; userid={self.userid}",
-            })
+            headers=self._headers(has_body=data is not None))
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 raw = resp.read()
@@ -700,6 +712,75 @@ class MedalClient:
         }
         return self._call("/v2/task/outside_finish", data=body)
 
+
+class KugouActivityClient(MedalClient):
+    """乐迷福利盲盒与刮刮乐活动接口。
+
+    These routes use a distinct app identity from the singer-medal task API.
+    Only captured read/claim/draw routes are implemented; ad completion and
+    welfare-box opening require genuine app callbacks not present in HTTP data.
+    """
+
+    def __init__(self, userid: str, token: str, mid: str = "",
+                 dfid: str = "-", log=None):
+        super().__init__(userid, token, mid, dfid, log)
+        self.appid = ACTIVITY_APPID_STD
+        self.clientver = ACTIVITY_CLIENTVER_STD
+
+    def _headers(self, *, has_body: bool) -> dict:
+        # Activity endpoints are served by the captured iOS/Web activity
+        # client.  Keep its routing/fingerprint headers separate from the
+        # Android medal client; kg-rf is per-request and never copied from
+        # a capture.
+        headers = {
+            "Accept": "*/*",
+            "Accept-Language": "zh-Hans-CN;q=1, en-CN;q=0.9",
+            "User-Agent": (
+                "IPhone-20929-KGTuiBiWeb#250298373/414512628/245024724/"
+                "542178169/542178169-WebACKGetData"),
+            "Connection": "keep-alive",
+            "kg-rc": "1",
+            "kg-rec": "1",
+            "kg-fake": self.userid,
+            "kg-fake-type": "0,2",
+            "kg-fake-subtype": "0,0,0",
+            "kg-rf": secrets.token_hex(16),
+            "kg-rfb": "0",
+        }
+        if has_body:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        return headers
+
+    def scratch_task_list(self, singer_id: int,
+                          activity_id: int = SCRATCH_ACTIVITY_ID) -> dict:
+        return self._call(
+            "/singerdiscussgo/v1/scratch_card/task_list",
+            data={"singer_id": int(singer_id),
+                  "activity_id": int(activity_id)},
+            host=BASE)
+
+    def claim_scratch_chance(self, singer_id: int,
+                             activity_id: int = SCRATCH_ACTIVITY_ID) -> dict:
+        return self._call(
+            "/singerdiscussgo/v1/scratch_card/finish_fans_task_chance",
+            data={"singer_id": int(singer_id),
+                  "activity_id": int(activity_id)},
+            host=BASE)
+
+    def scratch_off(self, singer_id: int,
+                    activity_id: int = SCRATCH_ACTIVITY_ID) -> dict:
+        return self._call(
+            "/singerdiscussgo/v1/scratch_card/scratch_off",
+            data={"singer_id": int(singer_id),
+                  "activity_id": int(activity_id)},
+            host=BASE)
+
+    def welfare_box_task_list(self, singer_id: int) -> dict:
+        return self._call(
+            "/singerdiscussgo/v1/ad_mystery/task_list",
+            params={"singer_id": int(singer_id)},
+            host=BASE)
+
 def medal_of(payload: dict) -> dict:
     """progress_list 的返回压成 UI 好用的形状。"""
     data = (payload or {}).get("data") or {}
@@ -724,6 +805,43 @@ def medal_of(payload: dict) -> dict:
         "task_total": len(rows),
         "tasks": rows,
     }
+
+def _activity_task_rows(rows) -> list[dict]:
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        return []
+    result = []
+    for task in rows:
+        if not isinstance(task, dict):
+            continue
+        finish = max(0, _int(task.get("finish_times")) or 0)
+        need = max(0, _int(task.get("times")) or 0)
+        result.append({
+            "task_id": _str(task.get("task_id")),
+            "name": _str(task.get("name") or task.get("title")),
+            "finish": finish,
+            "need": need,
+            "task_status": _int(task.get("task_status")) or 0,
+            "tasks": _activity_task_rows(task.get("sec_tasks")),
+        })
+    return result
+
+def _activity_response_data(payload: dict, label: str):
+    if not isinstance(payload, dict):
+        raise KugouError(f"{label}接口返回格式无效")
+    code = _int(payload.get("errcode"))
+    status = _int(payload.get("status"))
+    if code != 0 or status != 1:
+        message = _str(payload.get("errmsg") or payload.get("error") or "接口未确认成功")
+        code_note = f" (errcode={code})" if code is not None else ""
+        raise KugouError(f"{label}失败：{message}{code_note}", code)
+    data = payload.get("data")
+    return data if isinstance(data, (dict, list)) else {}
+
+def _activity_data(payload: dict, label: str) -> dict:
+    data = _activity_response_data(payload, label)
+    return data if isinstance(data, dict) else {}
 
 # ---------------------------------------------------------------- 小工具
 
@@ -852,6 +970,105 @@ class KugouDaily:
         c = self.cfg
         return MedalClient(c.get("userid", ""), c.get("token", ""),
                            c.get("mid", ""), c.get("dfid", "-"), self.log)
+
+    def _activity_client(self) -> KugouActivityClient:
+        c = self.cfg
+        return KugouActivityClient(c.get("userid", ""), c.get("token", ""),
+                                  c.get("mid", ""), c.get("dfid", "-"), self.log)
+
+    def _read_scratch_card(self, client: KugouActivityClient, sid: int) -> dict:
+        data = _activity_data(client.scratch_task_list(sid), "刮刮乐任务")
+        return {
+            "chance_num": max(0, _int(data.get("chance_num")) or 0),
+            "tasks": _activity_task_rows(data.get("task_list")),
+        }
+
+    def _read_welfare_box(self, client: KugouActivityClient, sid: int) -> dict:
+        data = _activity_data(client.welfare_box_task_list(sid), "福利盲盒任务")
+        rows = data.get("list") or data.get("task_list") or []
+        return {
+            "tasks": _activity_task_rows(rows),
+            "timestamp": _int(data.get("timestamp")),
+        }
+
+    def _fetch_activities(self, client: KugouActivityClient | None = None,
+                          client_error: KugouError | None = None) -> dict:
+        previous = load_state().get("activities") or {}
+
+        def failed_state(key: str, exc: Exception) -> dict:
+            cached = previous.get(key)
+            state = dict(cached) if isinstance(cached, dict) else {}
+            state["error"] = str(exc)
+            return state
+
+        if client is None and client_error is None:
+            try:
+                client = self._activity_client()
+            except KugouError as exc:
+                client_error = exc
+        if client_error is not None:
+            for label in ("刮刮乐任务", "福利盲盒任务"):
+                self.log("info", f"{label}状态读取失败：{client_error}")
+            return {key: failed_state(key, client_error)
+                    for key in ("scratch_card", "welfare_box")}
+        sid = self._medal_singer()
+        result = {}
+        for key, reader, label in (
+                ("scratch_card", self._read_scratch_card, "刮刮乐任务"),
+                ("welfare_box", self._read_welfare_box, "福利盲盒任务")):
+            try:
+                result[key] = reader(client, sid)
+            except KugouError as exc:
+                result[key] = failed_state(key, exc)
+                self.log("info", f"{label}状态读取失败：{exc}")
+        return result
+
+    def _run_scratch_card(self, client: KugouActivityClient, sid: int,
+                          state: dict | None = None) -> tuple[dict, int]:
+        """Claim a server-marked free task chance, then consume at most one ticket."""
+        state = state if isinstance(state, dict) else {}
+        if state.get("error"):
+            state = self._read_scratch_card(client, sid)
+        claims = 0
+        task = next((row for row in state.get("tasks", [])
+                     if row.get("task_id") == "fans_task_finish"), None)
+        if (task and task.get("task_status") == 2
+                and task.get("finish", 0) >= task.get("need", 0)):
+            payload = client.claim_scratch_chance(sid)
+            _activity_data(payload, "领取刮刮乐次数")
+            claims += 1
+            self.log("success", "刮刮乐：已领取完成乐迷任务的免费次数")
+            # Confirm the updated ticket balance before performing the draw.
+            state = self._read_scratch_card(client, sid)
+        elif task and task.get("task_status") == 2:
+            self.log("warn", "刮刮乐：任务进度未达到领取条件，未提交领取")
+
+        chances = max(0, _int(state.get("chance_num")) or 0)
+        if chances <= 0:
+            self.log("info", "刮刮乐：当前没有可用免费次数")
+            return state, claims
+
+        # A draw consumes a random-reward chance; bound each task run to one
+        # draw and never retry a request whose outcome is ambiguous.
+        payload = client.scratch_off(sid)
+        data = _activity_response_data(payload, "刮刮乐")
+        if isinstance(data, list):
+            award_data = next((row for row in data if isinstance(row, dict)), {})
+        elif isinstance(data, dict):
+            award_data = data
+        else:
+            award_data = {}
+        award = _str(award_data.get("award_name") or "奖励")
+        amount = _int(award_data.get("award_num"))
+        amount_text = f" +{amount}" if amount is not None and amount > 0 else ""
+        self.log("success", f"刮刮乐：已刮 1 次，获得{award}{amount_text}")
+        claims += 1
+        try:
+            state = self._read_scratch_card(client, sid)
+        except KugouError as exc:
+            state = {**state, "error": f"刮奖后状态回读失败：{exc}"}
+            self.log("warn", state["error"])
+        return state, claims
 
     def _concept_client(self) -> ConceptSignClient:
         return ConceptSignClient(self.cfg, self.log)
@@ -1125,6 +1342,7 @@ class KugouDaily:
 
         medal = self._fetch_medal()
         concept_sign = self._fetch_concept_sign()
+        activities = self._fetch_activities()
 
         info = {
             **prof,
@@ -1133,6 +1351,7 @@ class KugouDaily:
             "ad_max": _int(self.cfg.get("ad_times")) or 8,
             "team": team,
             "medal": medal,
+            "activities": activities,
             "medal_singer_id": self._medal_singer(),
             "concept_sign": concept_sign,
             "fetched_at": int(time.time()),
@@ -1231,7 +1450,50 @@ class KugouDaily:
                 self.log("error", f"乐迷勋章失败：{exc}")
                 fail += 1
 
-        # 2) 先处理广告领 VIP。
+        # Welfare blind-box status is read-only. Ad progress is displayed,
+        # but it cannot be advanced without the real ad-completion callback.
+        activity_client = None
+        activity_client_error = None
+        try:
+            activity_client = self._activity_client()
+        except KugouError as exc:
+            activity_client_error = exc
+            self.log("info", f"酷狗活动状态暂不可用：{exc}")
+        activities = self._fetch_activities(activity_client, activity_client_error)
+        welfare = activities.get("welfare_box") or {}
+        if welfare.get("error"):
+            self.log("info", f"福利盲盒：暂时读不到广告任务进度（{welfare['error']}）")
+        elif welfare.get("tasks"):
+            for task in welfare["tasks"]:
+                self.log("info", f"福利盲盒：{task.get('name') or '广告任务'} "
+                         f"{task.get('finish', 0)}/{task.get('need', 0)}；"
+                         "需在酷狗客户端完成真实广告流程；当前没有可用的自动完成回执")
+        else:
+            self.log("info", "福利盲盒：当前接口未返回可执行任务；只读取状态")
+
+        if self.cfg.get("auto_all_nonpaid", True):
+            if activity_client is None:
+                self.log("warn", "刮刮乐：活动接口不可用，未尝试操作")
+                fail += 1
+            else:
+                try:
+                    scratch_state, scratch_done = self._run_scratch_card(
+                        activity_client, self._medal_singer(),
+                        activities.get("scratch_card"))
+                    activities["scratch_card"] = scratch_state
+                    done += scratch_done
+                except KugouError as exc:
+                    current = activities.get("scratch_card") or {}
+                    activities["scratch_card"] = {
+                        **(current if isinstance(current, dict) else {}),
+                        "error": str(exc),
+                    }
+                    self.log("warn", f"刮刮乐：{exc}；不会自动重试本次操作")
+                    fail += 1
+        else:
+            self.log("info", "自动执行全部免费任务未启用，跳过刮刮乐")
+
+        # 3) 先处理广告领 VIP。
         if not self.cfg.get("ad_enable", True):
             self.log("info", "广告领 VIP 关着，跳过")
         else:
@@ -1289,6 +1551,7 @@ class KugouDaily:
                       "fetched_at": int(time.time())})
         if medal:
             after["medal"] = medal
+        after["activities"] = activities
         try:
             prof2 = profile_of(client.my_info())
             if prof2["nickname"]:

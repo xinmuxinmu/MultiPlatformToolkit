@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 def default_providers() -> dict:
     from .providers.workbuddy import WorkBuddyProvider, WorkBuddyAIProvider
+    from .providers.local_checkin import (DuMateCheckinProvider, LobsterCheckinProvider,
+                                          MiniMaxCheckinProvider)
     providers = [WorkBuddyProvider(), WorkBuddyAIProvider()]
     # Each adapter advertises only its verified capabilities; local import does
     # not imply that its chat transport is implemented.
@@ -42,10 +44,8 @@ def default_providers() -> dict:
             providers.append(UnavailableProvider(pid, name, "尚未核实该平台的独立授权与聊天协议"))
         else:
             providers.append(getattr(adapter, cls)())
-    for pid, name in (("minimax", "MiniMax Code"), ("dumate", "百度搭子 DuMate"),
-                      ("lobster", "LobsterAI")):
-        providers.append(UnavailableProvider(
-            pid, name, "签到功能在 AI 签到页；模型目录与聊天协议尚未核实，未接入统一反代"))
+    providers.extend((MiniMaxCheckinProvider(), DuMateCheckinProvider(),
+                      LobsterCheckinProvider()))
     return {p.id: p for p in providers}
 
 
@@ -183,8 +183,15 @@ class Gateway:
     def import_local(self, provider_id):
         provider = self.provider(provider_id, "local_import")
         rows = provider.import_local()
-        accounts = [self.store.upsert(provider_id, row["credential"], str(row["external_id"]), row.get("label", ""))
-                    for row in rows]
+        accounts = []
+        for row in rows:
+            arguments = (provider_id, row["credential"], str(row["external_id"]),
+                         row.get("label", ""))
+            if "enabled" in row:
+                account = self.store.upsert(*arguments, enabled=row["enabled"])
+            else:
+                account = self.store.upsert(*arguments)
+            accounts.append(account)
         return {"accounts": accounts, "count": len(accounts)}
 
     def import_credential(self, provider_id, options):

@@ -8,8 +8,8 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTime
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from app.desktop.amap_page import AmapPage
 
 
@@ -23,7 +23,11 @@ def state():
                      "task_data_available": False, "tasks": []},
         "integration": {"mode": "builtin", "capture_required": False,
                         "activity_name": "写评打车阶梯活动", "account_login_available": False},
-        "capabilities": {"activity_read": True, "automatic_task_execution": False},
+        "capabilities": {"activity_read": True, "account_login": True,
+                         "automatic_task_execution": False, "reward_check_available": False},
+        "automation": {"running": False, "settings": {"enabled": False, "time": "09:30"},
+                       "message": "尚未执行任务。", "logs": [], "results": []},
+        "accounts": {"active_id": "", "accounts": []},
     }
 
 
@@ -85,13 +89,13 @@ class AmapDesktopTests(unittest.TestCase):
         self.assertEqual(item.text(1), "—（未同步）")
         self.assertEqual(item.text(3), "截图参考")
         self.assertNotIn("0 / 8", item.text(1))
-        self.assertEqual(self.page.connection_label.text(), "账号状态：未登录")
+        self.assertEqual(self.page.connection_label.text(), "高德网页登录：未登录")
         self.assertEqual(self.page.activity_name.text(), "官方活动")
         self.assertIn("官方活动接口记录", self.page.activity_source.text())
-        self.assertIn("不代表账号登录", self.page.activity_notice.text())
+        self.assertIn("领取当前官方活动", self.page.activity_notice.text())
         self.assertIn("匿名活动资料", self.page.activity_tasks_notice.text())
         self.assertTrue(self.page.activity_tasks.isHidden())
-        self.assertFalse(any("执行" in b.text() for b in self.page.findChildren(QPushButton)))
+        self.assertFalse(self.page.run_button.isEnabled())
 
     def test_ugc_activity_tasks_have_their_own_table_and_do_not_change_daren_login(self):
         self.api.value["activity"].update(is_login=True, task_data_available=True, tasks=[{
@@ -108,7 +112,7 @@ class AmapDesktopTests(unittest.TestCase):
         self.assertEqual(item.text(1), "1 / 2")
         self.assertEqual(item.text(3), "独立 UGC 活动任务")
         self.assertIn("不计入高德达人任务", self.page.activity_tasks_notice.text())
-        self.assertEqual(self.page.connection_label.text(), "账号状态：未登录")
+        self.assertEqual(self.page.connection_label.text(), "高德网页登录：未登录")
 
     def test_anonymous_activity_does_not_display_unavailable_task_progress(self):
         self.api.value["activity"]["tasks"] = [{"title": "不应显示", "progress": {"current": 8, "total": 8}}]
@@ -144,7 +148,7 @@ class AmapDesktopTests(unittest.TestCase):
         self.assertIn("刷新未成功", self.page.status.text())
         self.assertNotIn("private-secret", self.page.activity_stale_notice.text())
         self.assertNotIn("private-secret", self.page.status.text())
-        self.assertEqual(self.page.connection_label.text(), "账号状态：未登录")
+        self.assertEqual(self.page.connection_label.text(), "高德网页登录：未登录")
         self.assertFalse(self.page.busy)
         self.assertTrue(self.page.activity_refresh_button.isEnabled())
 
@@ -163,14 +167,17 @@ class AmapDesktopTests(unittest.TestCase):
     def test_refresh_activity_uses_explicit_post_and_does_not_create_login(self):
         self.page.activity_refresh_button.click()
         self.assertEqual(self.api.calls, [("POST", "/amap/api/refresh", {})])
-        self.assertEqual(self.page.connection_label.text(), "账号状态：未登录")
+        self.assertEqual(self.page.connection_label.text(), "高德网页登录：未登录")
         self.assertEqual(self.page.tasks.topLevelItem(0).text(1), "—（未同步）")
         self.assertFalse(self.page.busy)
 
-    def test_page_has_no_capture_import_or_unavailable_action(self):
+    def test_page_has_direct_login_actions_and_no_capture_import(self):
         self.page.refresh()
-        self.assertEqual([b.text() for b in self.page.findChildren(QPushButton)],
-                         ["刷新本地状态", "刷新活动资料"])
+        buttons = [b.text() for b in self.page.findChildren(QPushButton)]
+        for expected in ("扫码登录", "校验登录", "刷新任务", "检查并领取奖励", "退出登录", "保存自动化"):
+            self.assertIn(expected, buttons)
+        self.assertTrue(self.page.login_button.isEnabled())
+        self.assertFalse(self.page.run_button.isEnabled())
         self.assertFalse(hasattr(self.page, "import_button"))
         self.assertFalse(hasattr(self.page, "import_capture"))
         self.assertFalse(any("抓包" in widget.text() for widget in self.page.findChildren(QLabel)))
@@ -216,6 +223,159 @@ class AmapDesktopTests(unittest.TestCase):
         self.assertEqual(item.text(1), "8 / 8")
         self.assertEqual(item.text(2), "历史记录未核验")
         self.assertEqual(item.text(3), "历史记录")
+
+    def test_login_check_and_logout_use_explicit_empty_post(self):
+        self.page.check_login_button.click()
+        self.page.logout_button.click()
+        self.assertEqual(self.api.calls, [("POST", "/amap/api/login/check", {}),
+                                         ("POST", "/amap/api/logout", {})])
+
+    def test_accounts_show_only_masked_identity_and_support_switch_and_remove(self):
+        from unittest.mock import patch
+
+        active = "a" * 64
+        other = "b" * 64
+        self.api.value["accounts"] = {"active_id": active, "accounts": [
+            {"id": active, "name": "张***", "masked_id": "****4321", "active": True},
+            {"id": other, "name": "李***", "masked_id": "****9876", "active": False},
+        ]}
+        self.page.refresh()
+        self.assertEqual(self.page.account_list.topLevelItemCount(), 2)
+        self.assertEqual(self.page.account_list.topLevelItem(0).text(0), "张***")
+        self.assertEqual(self.page.account_list.topLevelItem(0).text(1), "****4321")
+        visible = " ".join(widget.text() for widget in self.page.findChildren(QLabel))
+        self.assertNotIn(active, visible)
+        self.assertNotIn(other, visible)
+        self.page.account_list.setCurrentItem(self.page.account_list.topLevelItem(1))
+        self.assertTrue(self.page.switch_account_button.isEnabled())
+        self.page.switch_account_button.click()
+        self.assertEqual(self.api.calls[-1],
+                         ("POST", f"/amap/api/accounts/{other}/active", {}))
+        self.page.account_list.setCurrentItem(self.page.account_list.topLevelItem(1))
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            self.page.remove_account_button.click()
+        self.assertEqual(self.api.calls[-1],
+                         ("DELETE", f"/amap/api/accounts/{other}", None))
+
+    def test_web_login_does_not_imply_daren_task_access_or_execution(self):
+        self.api.value["connection"].update(is_login=True, message="网页登录成功，达人任务尚未接通。")
+        self.api.value["profile"] = {"nickname": "测试高德账号", "uid": "private-uid", "cookie": "private-cookie"}
+        self.page.refresh()
+        self.assertEqual(self.page.connection_label.text(), "高德网页登录：已登录")
+        self.assertIn("达人任务尚未接通", self.page.connection_message.text())
+        self.assertEqual(self.page.profile_label.text(), "当前账号：测试高德账号")
+        self.assertFalse(self.page.run_button.isEnabled())
+        self.assertEqual(self.page.tasks.topLevelItem(0).text(1), "—（未同步）")
+        visible = " ".join(widget.text() for widget in self.page.findChildren(QLabel))
+        self.assertNotIn("private-", visible)
+
+    def test_reward_check_requires_explicit_capability_and_tracks_background_results(self):
+        self.page.refresh()
+        self.page.run_tasks()
+        self.assertEqual(len(self.api.calls), 1)
+        self.api.value["capabilities"]["reward_check_available"] = True
+        self.page.refresh()
+        self.api.value["automation"].update(running=True, message="正在核验可领奖励",
+            logs=[{"time": "09:30:00", "message": "已查询官方活动", "cookie": "private-cookie"}],
+            results=[{"title": "当前活动奖励", "status": "待核验", "message": "等待官方回读"}])
+        self.page.run_button.click()
+        self.assertEqual(self.api.calls[-1], ("POST", "/amap/api/run", {}))
+        self.assertFalse(self.page.run_button.isEnabled())
+        self.assertEqual(self.page.run_button.text(), "执行中…")
+        self.assertTrue(self.page.poll_timer.isActive())
+        self.assertIn("已查询官方活动", self.page.run_log.toPlainText())
+        self.assertNotIn("private-cookie", self.page.run_log.toPlainText())
+        self.assertEqual(self.page.results.topLevelItem(0).text(1), "待核验")
+        self.api.value["automation"].update(running=False, message="本次已结束，有任务待核验。")
+        self.page._poll_running()
+        self.assertFalse(self.page.poll_timer.isActive())
+        self.assertTrue(self.page.run_button.isEnabled())
+        self.assertNotIn("全部完成", self.page.run_message.text())
+
+    def test_saved_login_can_check_zero_progress_without_claimable_reward(self):
+        self.api.value["capabilities"]["reward_check_available"] = True
+        self.api.value["activity"].update(is_login=True, task_data_available=True, tasks=[{
+            "title": "独立活动评价", "progress": {"current": 0, "total": 8},
+            "status": "待完成", "source": "official_ugc_activity", "can_execute": False}])
+        self.page.refresh()
+        self.assertFalse(self.api.value["capabilities"]["automatic_task_execution"])
+        self.assertTrue(self.page.run_button.isEnabled())
+        self.assertEqual(self.page.run_button.text(), "检查并领取奖励")
+        self.assertEqual(self.page.activity_tasks.topLevelItem(0).text(1), "0 / 8")
+        self.page.run_button.click()
+        self.assertEqual(self.api.calls[-1], ("POST", "/amap/api/run", {}))
+        self.assertEqual(self.page.tasks.topLevelItem(0).text(2), "未同步")
+
+    def test_claimable_reward_alone_does_not_grant_reward_check_access(self):
+        self.api.value["capabilities"]["automatic_task_execution"] = True
+        self.api.value["capabilities"].pop("reward_check_available")
+        self.page.refresh()
+        self.assertFalse(self.page.run_button.isEnabled())
+        self.page.run_tasks()
+        self.assertEqual(self.api.calls, [("GET", "/amap/api/state", None)])
+
+    def test_reward_automation_labels_keep_daren_scope_explicit(self):
+        self.page.refresh()
+        self.assertEqual(self.page.schedule_enabled.text(), "每天自动检查并领取已达标奖励")
+        self.assertIn("已达标奖励", self.page.schedule_notice.text())
+        self.assertIn("六项达人任务尚未支持自动执行", self.page.task_notice.text())
+        self.assertIn("六项达人任务尚未支持自动执行", self.page.activity_notice.text())
+        self.assertNotIn("车牌", " ".join(widget.text() for widget in self.page.findChildren(QLabel)))
+
+    def test_automation_defaults_and_explicit_save_preserve_unsaved_edits(self):
+        self.page.refresh()
+        self.assertFalse(self.page.schedule_enabled.isChecked())
+        self.assertEqual(self.page.schedule_time.time().toString("HH:mm"), "09:30")
+        self.page.schedule_enabled.setChecked(True)
+        self.page.schedule_time.setTime(QTime(10, 15))
+        self.page.refresh()
+        self.assertTrue(self.page.schedule_enabled.isChecked())
+        self.assertEqual(self.page.schedule_time.time(), QTime(10, 15))
+        self.api.value["automation"]["settings"] = {"enabled": True, "time": "10:15"}
+        self.page.schedule_save_button.click()
+        self.assertEqual(self.api.calls[-1], ("POST", "/amap/api/automation", {"enabled": True, "time": "10:15"}))
+        self.assertFalse(self.page._schedule_dirty)
+        self.assertIn("北京时间", self.page.schedule_notice.text())
+
+    def test_unknown_permissions_never_enable_execution(self):
+        self.api.value.pop("capabilities")
+        self.api.value.pop("automation")
+        self.page.refresh()
+        self.assertTrue(self.page.login_button.isEnabled())
+        self.assertFalse(self.page.run_button.isEnabled())
+        self.assertFalse(self.page.schedule_enabled.isChecked())
+
+    def test_unknown_nested_shapes_are_ignored_and_do_not_enable_execution(self):
+        self.api.value.update(connection="unknown", capabilities="unknown",
+                              activity=[], automation={"settings": "unknown"}, tasks="unknown")
+        self.page.refresh()
+        self.assertFalse(self.page.run_button.isEnabled())
+        self.assertFalse(self.page.schedule_enabled.isChecked())
+        self.assertEqual(self.page.connection_label.text(), "高德网页登录：未登录")
+
+    def test_close_discards_late_state_callback_and_stops_polling(self):
+        self.api.defer = True
+        self.page.refresh_activity()
+        previous = self.page.connection_label.text()
+        self.page.close()
+        self.api.value["connection"]["is_login"] = True
+        self.api.finish()
+        self.assertEqual(self.page.connection_label.text(), previous)
+        self.assertFalse(self.page.poll_timer.isActive())
+        self.assertFalse(self.page.busy)
+
+    def test_login_dialog_connected_refreshes_tasks_without_locally_faking_login(self):
+        from unittest.mock import patch
+        self.page.refresh()
+        with patch("app.desktop.amap_page.AmapLoginDialog.start") as start, \
+                patch("app.desktop.amap_page.AmapLoginDialog.open"):
+            self.page.open_login()
+            dialog = self.page._login_dialog
+            start.assert_called_once_with()
+            dialog.connected.emit()
+            self.assertEqual(self.api.calls[-1], ("POST", "/amap/api/refresh", {}))
+            self.assertEqual(self.page.connection_label.text(), "高德网页登录：未登录")
+            dialog.reject()
 
 
 if __name__ == "__main__":

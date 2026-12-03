@@ -75,7 +75,7 @@ class AmapBuiltinTests(unittest.TestCase):
         self.assertTrue(all(task["progress"] is None for task in value["tasks"]))
         self.assert_no_legacy_identity(value)
         saved = json.loads(self.service.path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["version"], 2)
+        self.assertEqual(saved["version"], 3)
         self.assertEqual(saved["activity_id"], BUILTIN_ID)
         self.assert_no_legacy_identity(saved)
 
@@ -99,7 +99,7 @@ class AmapBuiltinTests(unittest.TestCase):
         self.service.refresh()
         self.client.read.assert_called_once_with(EXPECTED_CONTEXT)
         saved = json.loads(self.service.path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["version"], 2)
+        self.assertEqual(saved["version"], 3)
         self.assert_no_legacy_identity(saved)
 
     def test_different_or_absent_v1_target_does_not_relabel_cached_activity(self):

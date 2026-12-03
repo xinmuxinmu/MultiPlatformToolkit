@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 
 from .widgets import JsonTree
 from .upload import download, upload
+from .log_view import RuntimeLog, chronological_entries
+from .task_components import Card
 
 
 def button(text, callback, layout):
@@ -113,6 +115,36 @@ def _message_sender(message):
     if message.get("conv_name"):
         sender = f"{message['conv_name']} · {sender}"
     return sender
+
+
+def _mark_export_directions(convs, me_uid):
+    """Backfill direction for older Bilibili/Weibo raw.json exports."""
+    owner = str(me_uid or "").strip()
+    if not owner:
+        return convs
+    for conv in convs or []:
+        for message in conv.get("messages") or []:
+            if message.get("direction"):
+                continue
+            sender = str(message.get("from") or "").strip()
+            if sender:
+                message["direction"] = "outgoing" if sender == owner else "incoming"
+    return convs
+
+
+def _mark_taobao_directions(convs):
+    """Recover the explicit sender markers written by older Taobao exports."""
+    for conv in convs or []:
+        partner = str(conv.get("id") or "").strip()
+        for message in conv.get("messages") or []:
+            if message.get("direction") or message.get("fromName") == "系统":
+                continue
+            sender = str(message.get("from") or "").strip()
+            if sender == "me":
+                message["direction"] = "outgoing"
+            elif partner and sender == partner:
+                message["direction"] = "incoming"
+    return convs
 
 
 def _attachment_button_text(value):
@@ -421,6 +453,17 @@ class ExportPage(QWidget):
         tabs.addTab(browser, "聊天记录")
         controls = QWidget()
         controls_layout = QVBoxLayout(controls)
+        self.log_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.log_splitter.setHandleWidth(12)
+        controls_layout.addWidget(self.log_splitter, 1)
+        settings = QWidget()
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        settings_scroll.setWidget(settings)
+        self.log_splitter.addWidget(settings_scroll)
         options = QGroupBox("导出设置")
         form = QFormLayout(options)
         self.mode = QComboBox()
@@ -442,19 +485,26 @@ class ExportPage(QWidget):
         self.urls.setMaximumHeight(110)
         if self.taobao:
             form.addRow("淘宝聊天链接", self.urls)
-        controls_layout.addWidget(options)
+        settings_layout.addWidget(options)
         row = QHBoxLayout()
         self.run_button = button("开始导出", self.run_export, row)
         self.stop_button = button("停止", lambda: self.post("/api/stop", refresh=False), row)
+        row.addStretch()
+        settings_layout.addLayout(row)
+        row = QHBoxLayout()
         button("刷新本机记录", self.refresh, row)
         button("打开导出目录", self.open_output, row)
         row.addStretch()
-        controls_layout.addLayout(row)
-        self.logs = QPlainTextEdit()
-        self.logs.setReadOnly(True)
-        self.logs.document().setMaximumBlockCount(2000)
+        settings_layout.addLayout(row)
+        settings_layout.addStretch()
+        log_card = Card("运行日志")
+        self.logs = RuntimeLog(max_blocks=2000)
         self.logs.setPlaceholderText("导出过程日志")
-        controls_layout.addWidget(self.logs, 1)
+        log_card.content.addWidget(self.logs, 1)
+        self.log_splitter.addWidget(log_card)
+        self.log_splitter.setStretchFactor(0, 3)
+        self.log_splitter.setStretchFactor(1, 2)
+        self.log_splitter.setSizes([580, 360])
         tabs.addTab(controls, "导出与日志")
         row = QHBoxLayout()
         button("刷新", self.refresh, row)
@@ -520,11 +570,19 @@ class ExportPage(QWidget):
             return
         self._raw_stamp = stamp
         self._convs = payload["convs"]
+        if self.prefix in {"/bili-chat", "/weibo-chat"}:
+            _mark_export_directions(self._convs, (payload.get("me") or {}).get("uid"))
+        elif self.taobao:
+            _mark_taobao_directions(self._convs)
         self.filter_conversations()
 
     def show_logs(self, data):
-        for entry in data.get("logs") or []:
-            self._seq = max(self._seq, int(entry.get("seq") or 0))
+        previous_seq = self._seq
+        for entry in chronological_entries(data.get("logs") or []):
+            sequence = int(entry.get("seq") or 0)
+            if sequence and sequence <= previous_seq:
+                continue
+            self._seq = max(self._seq, sequence)
             self.logs.appendPlainText(str(entry.get("line") or ""))
         task = data.get("task") or {}
         running = bool(task.get("running"))
@@ -708,6 +766,17 @@ class DouyinPage(QWidget):
         tabs.addTab(browse, "聊天记录")
         manage = QWidget()
         manage_layout = QVBoxLayout(manage)
+        self.log_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.log_splitter.setHandleWidth(12)
+        manage_layout.addWidget(self.log_splitter, 1)
+        settings = QWidget()
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        settings_scroll.setWidget(settings)
+        self.log_splitter.addWidget(settings_scroll)
         form = QFormLayout()
         self.incremental = QCheckBox("只补齐新消息（增量）")
         self.incremental.setChecked(True)
@@ -720,27 +789,39 @@ class DouyinPage(QWidget):
         form.addRow(self.incremental)
         form.addRow("抓取 / 导出会话", self.filter)
         form.addRow("导出格式", self.format)
-        manage_layout.addLayout(form)
+        settings_layout.addLayout(form)
         row = QHBoxLayout()
         self.scrape_button = button("开始抓取", self.scrape, row)
         self.stop_button = button("停止抓取", lambda: self.post("/api/scrape/stop"), row)
+        row.addStretch()
+        settings_layout.addLayout(row)
+        row = QHBoxLayout()
         button("刷新平台会话列表", lambda: self.post("/api/conversations/refresh"), row)
         button("停止刷新", lambda: self.post("/api/conversations/refresh/stop"), row)
+        row.addStretch()
+        settings_layout.addLayout(row)
+        row = QHBoxLayout()
         button("生成导出文件", self.export, row)
-        manage_layout.addLayout(row)
+        row.addStretch()
+        settings_layout.addLayout(row)
         schedule = QGroupBox("定时抓取（应用运行期间生效）")
-        schedule_layout = QHBoxLayout(schedule)
+        schedule_layout = QVBoxLayout(schedule)
         self.schedule_enabled = QCheckBox("启用")
         self.schedule_cron = QLineEdit("0 10 * * *")
         self.schedule_cron.setPlaceholderText("cron：分 时 日 月 周")
         schedule_layout.addWidget(self.schedule_enabled)
-        schedule_layout.addWidget(self.schedule_cron, 1)
+        schedule_layout.addWidget(self.schedule_cron)
         button("保存定时", self.save_schedule, schedule_layout)
-        manage_layout.addWidget(schedule)
-        self.logs = QPlainTextEdit()
-        self.logs.setReadOnly(True)
-        self.logs.document().setMaximumBlockCount(1500)
-        manage_layout.addWidget(self.logs, 1)
+        settings_layout.addWidget(schedule)
+        settings_layout.addStretch()
+        log_card = Card("运行日志")
+        self.logs = RuntimeLog(max_blocks=1500)
+        self.logs.setPlaceholderText("采集和导出过程日志")
+        log_card.content.addWidget(self.logs, 1)
+        self.log_splitter.addWidget(log_card)
+        self.log_splitter.setStretchFactor(0, 3)
+        self.log_splitter.setStretchFactor(1, 2)
+        self.log_splitter.setSizes([580, 360])
         tabs.addTab(manage, "采集 / 导出 / 定时")
         row = QHBoxLayout()
         button("刷新本机记录", self.refresh, row)

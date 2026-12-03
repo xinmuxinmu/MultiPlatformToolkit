@@ -30,7 +30,7 @@ class CheckinConfigMigrationTests(unittest.TestCase):
                 self.assertNotIn("qwen", core.enabled_platforms(config))
         self.assertEqual(core.enabled_platforms({"platforms": {"qwen": True}}), [])
 
-    def test_legacy_config_enables_every_catalog_platform_once(self):
+    def test_legacy_config_preserves_saved_platform_choices(self):
         with tempfile.TemporaryDirectory() as temp:
             config_path = Path(temp) / "config.json"
             config_path.write_text(json.dumps({
@@ -41,7 +41,7 @@ class CheckinConfigMigrationTests(unittest.TestCase):
                 config = core.load_config()
 
         self.assertEqual(config["config_version"], core.DEFAULT_CONFIG["config_version"])
-        self.assertTrue(all(config["platforms"].values()))
+        self.assertTrue(all(value is False for value in config["platforms"].values()))
         self.assertFalse(config["schedule"]["enabled"])
         self.assertEqual(config["schedule"]["time"], "08:30")
 

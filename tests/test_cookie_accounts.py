@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 
 import pytest
@@ -103,3 +105,54 @@ def test_platform_list_contains_metadata_only(store):
     assert platforms["kugou"]["accounts"][0]["id"] == account["id"]
     assert "token" in platforms["kugou"]["accounts"][0]["credential_fields"]
     assert "secret-token" not in json.dumps(platforms)
+
+
+def test_credentials_are_encrypted_at_rest_and_open_for_platform_use(store):
+    account = cookies.create_account(
+        "qq_music", "个人号", {"cookie": "uin=123; skey=private-cookie"})
+
+    saved = json.loads(store.read_text("utf-8"))
+    stored_credentials = saved["platforms"]["qq_music"]["accounts"][0]["credentials"]
+    assert saved["version"] == 2
+    assert stored_credentials.startswith("mpt1:")
+    assert "private-cookie" not in store.read_text("utf-8")
+    assert cookies.get_credentials("qq_music", account["id"]) == {
+        "cookie": "uin=123; skey=private-cookie"}
+
+    if os.name != "nt":
+        key_path = cookies._key_path()
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+
+def test_plaintext_version_one_store_migrates_in_place(store):
+    legacy = {
+        "version": 1,
+        "platforms": {"qq_music": {
+            "active_id": "old-account",
+            "legacy_migrated": True,
+            "accounts": [{
+                "id": "old-account", "name": "旧账号",
+                "credentials": {"cookie": "uin=old; skey=legacy-private"},
+                "source": "legacy", "created_at": 1, "updated_at": 1,
+            }],
+        }},
+    }
+    store.write_text(json.dumps(legacy, ensure_ascii=False), "utf-8")
+
+    assert cookies.get_credentials("qq_music") == {
+        "cookie": "uin=old; skey=legacy-private"}
+    migrated = json.loads(store.read_text("utf-8"))
+    assert migrated["version"] == 2
+    assert migrated["platforms"]["qq_music"]["accounts"][0]["id"] == "old-account"
+    assert migrated["platforms"]["qq_music"]["accounts"][0]["credentials"].startswith("mpt1:")
+    assert "legacy-private" not in store.read_text("utf-8")
+
+
+def test_encrypted_credentials_are_bound_to_their_account(store):
+    account = cookies.create_account("qq_music", "个人号", {"cookie": "private"})
+    saved = json.loads(store.read_text("utf-8"))
+    row = saved["platforms"]["qq_music"]["accounts"][0]
+    row["id"] = "different-account"
+
+    with pytest.raises(cookies.CookieAccountError, match="解密|解开"):
+        cookies._open_credentials("qq_music", row, row["credentials"])

@@ -130,9 +130,13 @@ def to_viewer_message(raw, context):
             audio = stripped[5:].strip()
         else:
             kept.append(line)
-    mine = bool(raw.get("self"))
+    mine = raw.get("self") is True
+    direction = ("outgoing" if mine else "incoming") if isinstance(raw.get("self"), bool) else ""
+    if raw.get("sender") == "系统":
+        direction = ""
     return {"from": "me" if mine else context["convId"],
             "fromName": raw.get("sender") or ("我" if mine else context["partner"]),
+            "direction": direction,
             "avatar": "" if mine else context.get("avatar", ""), "text": "\n".join(kept).strip(),
             "ts": stamp, "pics": [raw["imgUrl"]] if raw.get("imgUrl") else [],
             "audio": audio, "audioRaw": audio, "video": video, "recall": False}

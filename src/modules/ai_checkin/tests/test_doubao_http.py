@@ -119,6 +119,21 @@ class DoubaoHttpCheckinTests(TestCase):
         self.assertEqual(result["status"], "skipped")
         post.assert_not_called()
 
+    def test_saved_account_cookie_is_used_without_reading_current_profile(self):
+        responses = [
+            (200, {"code": 0, "data": {"ug_campaign_info": {"campaign_group_code": "campaign-x"}}}),
+            (200, {"code": 0, "data": {"main_page_info": {"buttons": []}}}),
+            (200, {"code": 0, "data": {"checked_in": True}}),
+        ]
+        with patch.object(doubao, "read_client_cookies") as read_local, \
+             patch.object(doubao, "_doubao_post", side_effect=responses) as post:
+            result = doubao.checkin_http(credential={"cookies": "sessionid=selected-account"})
+
+        self.assertEqual(result["status"], "success")
+        read_local.assert_not_called()
+        self.assertTrue(all(call.args[2] == "sessionid=selected-account"
+                            for call in post.call_args_list))
+
     def test_cookie_header_keeps_only_doubao_cookie_values(self):
         cookie = doubao._cookie_header([
             {"name": "sid", "value": "abc", "domain": ".doubao.com"},
@@ -652,6 +667,19 @@ class DoubaoProfileSelectionTests(TestCase):
              patch.object(doubao, "_copy_cookie_database", side_effect=copy):
             return doubao._read_client_cookies_live()
 
+    def _read_profiles(self):
+        def copy(source, target):
+            shutil.copy(source, target)
+            return True, "test"
+        with patch.object(doubao.sys, "platform", "win32"), \
+             patch.dict(doubao.os.environ, {"DOUBAO_PROFILE": ""}), \
+             patch.object(doubao.time, "time", return_value=1000), \
+             patch.object(doubao, "_windows_client_roots", return_value=[self.root]), \
+             patch.object(doubao, "_windows_os_crypt_key", return_value=b"test"), \
+             patch.object(doubao, "_decrypt_cookie_windows", side_effect=lambda blob, key: blob.decode()), \
+             patch.object(doubao, "_copy_cookie_database", side_effect=copy):
+            return doubao._read_client_cookies_live(all_profiles=True)
+
     def test_expired_default_cannot_mask_active_profile2(self):
         cookies, note = self._read()
         self.assertIn("Profile 2", note)
@@ -663,4 +691,21 @@ class DoubaoProfileSelectionTests(TestCase):
             with self.subTest(forced=forced):
                 cookies, note = self._read(forced)
                 self.assertEqual(cookies, [])
+
+    def test_import_reads_each_active_profile_without_merging_cookies(self):
+        for label, token in (("Default", "active-default"), ("Profile 2", "active-profile2")):
+            db = sqlite3.connect(self.root / label / "Cookies")
+            try:
+                db.execute("UPDATE cookies SET encrypted_value=?, expires_utc=? WHERE name='sessionid'",
+                           (token.encode(), int((3000 + 11644473600) * 1_000_000)))
+                db.commit()
+            finally:
+                db.close()
+
+        profiles, note = self._read_profiles()
+
+        self.assertIn("2 个独立 Profile", note)
+        self.assertEqual([name for name, _cookies in profiles], ["Default", "Profile 2"])
+        self.assertEqual([next(c["value"] for c in cookies if c["name"] == "sessionid")
+                          for _name, cookies in profiles], ["active-default", "active-profile2"])
 

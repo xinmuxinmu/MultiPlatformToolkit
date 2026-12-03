@@ -173,11 +173,10 @@ def load_config() -> dict:
         "netease_fans", {"cookie": cfg.get("cookie", ""),
                          "device_id": cfg.get("device_id", "")})
     account_id = cookie_accounts.active_account_id("netease_fans")
-    if account_id:
+    if account_id or cookie_accounts.was_managed("netease_fans"):
         credentials = cookie_accounts.get_credentials("netease_fans", account_id)
         cfg["cookie"] = credentials.get("cookie", "")
-        if credentials.get("device_id"):
-            cfg["device_id"] = credentials["device_id"]
+        cfg["device_id"] = credentials.get("device_id", "")
     if not cfg.get("device_id"):
         cfg["device_id"] = uuid.uuid4().hex[:16].upper()
         save_config(cfg)

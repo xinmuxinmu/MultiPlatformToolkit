@@ -21,12 +21,17 @@ class AccountManagerDialog(QDialog):
         self.accounts: list[dict] = []
         self.selected_id = ""
         self._busy = False
+        self._loading_accounts = False
+        self._accounts_request = 0
         self.setWindowTitle("账号与 Cookie 管理")
         self.resize(900, 680)
         self.setMinimumSize(720, 520)
 
         outer = QVBoxLayout(self)
-        intro = QLabel("按平台保存多份登录状态。切换账号后，该平台的任务会使用当前账号；凭据保存在本机账号库。")
+        intro = QLabel(
+            "这里统一管理 QQ 音乐、网易云音乐、酷狗、B站大会员、微博、吾爱破解、贴吧和小黑盒的登录凭据。"
+            "每个平台可保存多个账号，切换后该平台的任务使用当前账号；Cookie 和令牌保存在本机。"
+            "AI、聊天、火花续期、StarSky、高德和抖音粉丝团账号，请在各自功能页管理。")
         intro.setWordWrap(True)
         intro.setProperty("role", "muted")
         outer.addWidget(intro)
@@ -110,14 +115,16 @@ class AccountManagerDialog(QDialog):
         return self.platforms[index] if 0 <= index < len(self.platforms) else None
 
     def refresh(self):
+        if self._busy:
+            return
         self._busy = True
-        self.refresh_button.setEnabled(False)
+        self._update_action_state()
         self.api.get("/api/cookie-accounts", self._platforms_loaded,
                      done=self._refresh_done)
 
     def _refresh_done(self):
         self._busy = False
-        self.refresh_button.setEnabled(True)
+        self._update_action_state()
 
     def _platforms_loaded(self, data):
         previous = self.platform.currentData()
@@ -132,6 +139,7 @@ class AccountManagerDialog(QDialog):
         self._platform_changed()
 
     def _platform_changed(self, *_):
+        self._accounts_request += 1
         platform = self._current_platform()
         if not platform:
             self.account_list.clear()
@@ -139,7 +147,9 @@ class AccountManagerDialog(QDialog):
             return
         next_platform_id = platform.get("id", "")
         if next_platform_id != self._platform_id:
-            self.selected_id = ""
+            self.accounts = []
+            self.account_list.clear()
+            self._new_account()
         self._platform_id = next_platform_id
         self._build_fields(platform.get("fields") or {})
         self._load_accounts(keep_id=self.selected_id)
@@ -161,9 +171,31 @@ class AccountManagerDialog(QDialog):
     def _load_accounts(self, keep_id=""):
         if not self._platform_id:
             return
+        self._accounts_request += 1
+        request_id = self._accounts_request
+        platform_id = self._platform_id
+        self._loading_accounts = True
+        self._update_action_state()
         self.status.setText("正在读取账号…")
-        self.api.get("/api/cookie-accounts/" + quote(self._platform_id, safe=""),
-                     lambda data: self._accounts_loaded(data, keep_id))
+        loaded = [False]
+
+        def is_current():
+            return request_id == self._accounts_request and platform_id == self._platform_id
+
+        def receive(data):
+            if is_current():
+                loaded[0] = True
+                self._accounts_loaded(data, keep_id)
+
+        def done():
+            if is_current():
+                self._loading_accounts = False
+                self._update_action_state()
+                if not loaded[0]:
+                    self.status.setText("账号读取失败，请刷新后重试。")
+
+        self.api.get("/api/cookie-accounts/" + quote(platform_id, safe=""),
+                     receive, done=done)
 
     def _accounts_loaded(self, data, keep_id=""):
         self.accounts = data.get("accounts") or []
@@ -214,10 +246,22 @@ class AccountManagerDialog(QDialog):
 
     def _set_action_state(self, *, is_new: bool, account: dict):
         active = bool(account.get("active"))
+        blocked = self._busy or self._loading_accounts
         self.activate_button.setVisible(not is_new)
-        self.activate_button.setEnabled(not active and not self._busy)
+        self.activate_button.setEnabled(not active and not blocked)
         self.delete_button.setVisible(not is_new)
-        self.save_button.setEnabled(not self._busy)
+        self.delete_button.setEnabled(not blocked)
+        self.save_button.setEnabled(not blocked and bool(self._current_platform()))
+        self.platform.setEnabled(not self._busy)
+        self.refresh_button.setEnabled(not self._busy)
+        self.account_list.setEnabled(not blocked)
+        self.new_button.setEnabled(not blocked)
+        self.name.setEnabled(not blocked)
+        self.fields_host.setEnabled(not blocked)
+
+    def _update_action_state(self):
+        account = next((row for row in self.accounts if row.get("id") == self.selected_id), {})
+        self._set_action_state(is_new=not bool(self.selected_id), account=account)
 
     def _toggle_secrets(self, visible):
         mode = QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
@@ -226,7 +270,7 @@ class AccountManagerDialog(QDialog):
 
     def _save(self):
         platform = self._current_platform()
-        if not platform or self._busy:
+        if not platform or self._busy or self._loading_accounts:
             return
         name = self.name.text().strip()
         credentials = {key: edit.text().strip() for key, edit in self._credential_inputs.items()
@@ -244,14 +288,14 @@ class AccountManagerDialog(QDialog):
                      ("账号已创建，可稍后补充登录凭据。" if is_new else "账号名称已保存。")))
 
     def _activate(self):
-        if not self.selected_id or self._busy:
+        if not self.selected_id or self._busy or self._loading_accounts:
             return
         path = ("/api/cookie-accounts/" + quote(self._platform_id, safe="") + "/"
                 + quote(self.selected_id, safe="") + "/active")
         self._mutate("POST", path, {}, success="当前账号已切换。")
 
     def _delete(self):
-        if not self.selected_id or self._busy:
+        if not self.selected_id or self._busy or self._loading_accounts:
             return
         account = next((row for row in self.accounts if row.get("id") == self.selected_id), {})
         answer = QMessageBox.question(
@@ -267,22 +311,19 @@ class AccountManagerDialog(QDialog):
 
     def _mutate(self, method, path, body, *, success: str, keep_id=None):
         self._busy = True
-        self.save_button.setEnabled(False)
-        self.activate_button.setEnabled(False)
-        self.delete_button.setEnabled(False)
+        self._update_action_state()
         self.status.setText("正在保存…")
         result = [False]
 
         def done():
             self._busy = False
-            self.save_button.setEnabled(True)
-            self.refresh_button.setEnabled(True)
+            self._update_action_state()
             if result[0]:
                 self.status.setText(success)
                 self._load_accounts(self.selected_id if keep_id is None else keep_id)
             else:
                 self.status.setText("操作未完成，请检查输入后重试。")
-                self._set_action_state(is_new=not bool(self.selected_id), account={})
+                self._update_action_state()
 
         def loaded(_data):
             result[0] = True

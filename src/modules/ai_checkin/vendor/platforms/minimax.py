@@ -118,15 +118,20 @@ class MiniMaxCheckin(BaseCheckin):
         os.path.join(os.environ.get("APPDATA", ""), "MiniMax", "logs"),
     ]
 
-    def __init__(self, dry: bool = False):
+    def __init__(self, dry: bool = False, account: dict | None = None):
         super().__init__(dry=dry)
+        # When called through the encrypted account vault, operate only on this
+        # account. Refreshes update the supplied dictionary so the vault can
+        # persist rotated tokens without touching the currently open client.
+        self.account = account if isinstance(account, dict) else None
         self.token = None
         self.token_kind = ""          # "oauth" | "jwt"
         self.cn_config = self._load_cn_config()
         self.device_params = None     # 客户端实测参数（惰性发现）
         # 注意：签到请求的 device_id 取自客户端真实请求日志，与 cn-config 的
         # USER_HARD_WARE_INFO 不同，优先使用客户端日志发现值
-        self.user_id = str(self.cn_config.get("realUserID") or "")
+        self.user_id = str((self.account or {}).get("user_id") or
+                           self.cn_config.get("realUserID") or "")
 
     def _log(self, msg: str, level: str = "INFO") -> None:
         """输出诊断信息（本仓库无统一日志模块，沿用框架的 print 风格）"""
@@ -158,6 +163,11 @@ class MiniMaxCheckin(BaseCheckin):
 
     def _load_jwt(self) -> str:
         """提取旧 JWT 登录态（local-runtime.auth.json 的 auth.accessToken）"""
+        if self.account is not None and self.account.get("kind") == "jwt":
+            token = str(self.account.get("accessToken") or "").strip()
+            self.token = token
+            self.token_kind = "jwt" if token else ""
+            return token
         for path in self.AUTH_FILE_CANDIDATES:
             if path and os.path.isfile(path):
                 try:
@@ -175,6 +185,11 @@ class MiniMaxCheckin(BaseCheckin):
 
     def _read_oauth_credential(self) -> dict:
         """读取桌面端 OAuth 凭据记录（含 refreshToken）"""
+        if self.account is not None:
+            if self.account.get("kind") != "oauth":
+                return {}
+            return {key: value for key, value in self.account.items()
+                    if key not in ("kind", "external_id", "label")}
         path = self.OAUTH_CRED_FILE
         if not os.path.isfile(path):
             return {}
@@ -202,6 +217,9 @@ class MiniMaxCheckin(BaseCheckin):
 
         new_cred = self._refresh_oauth(cred)
         if new_cred:
+            if self.account is not None:
+                self.account.update({key: value for key, value in new_cred.items()
+                                     if key != "_key"})
             return str(new_cred.get("accessToken") or "")
         # 刷新失败：若原 token 尚未过期就继续用它
         if exp_ms / 1000 > time.time():
@@ -249,10 +267,11 @@ class MiniMaxCheckin(BaseCheckin):
             "expiresAtMs": int(time.time() * 1000) + int(data.get("expires_in") or 3600) * 1000,
             "generation": int(cred.get("generation") or 0) + 1,
         }
-        try:
-            self._persist_oauth_credential(cred, new_cred)
-        except Exception as e:  # noqa: BLE001
-            self._log(f"OAuth 凭据写回失败（不影响本次签到）: {e}")
+        if self.account is None:
+            try:
+                self._persist_oauth_credential(cred, new_cred)
+            except Exception as e:  # noqa: BLE001
+                self._log(f"OAuth 凭据写回失败（不影响本次签到）: {e}")
         return new_cred
 
     def _persist_oauth_credential(self, old_cred: dict, new_cred: dict) -> None:
@@ -647,6 +666,9 @@ class MiniMaxCheckin(BaseCheckin):
 
     def _persist_jwt(self, new_jwt: str) -> None:
         """把续期得到的新 JWT 写回 local-runtime.auth.json（避免 40 天后必然过期）"""
+        if self.account is not None:
+            self.account["accessToken"] = new_jwt
+            return
         path = os.path.join(os.path.expanduser("~"), ".minimax", "local-runtime.auth.json")
         if not os.path.isfile(path):
             return

@@ -106,14 +106,53 @@ class BackgroundCheckinTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         runner.assert_not_called()
 
-    def test_child_command_passes_only_executable_path(self):
+    def test_child_command_contains_paths_and_fixed_operation_only(self):
         _, runner = self.invoke(b'{"ok":true,"message":"done"}')
         command = runner.call_args.args[0]
         self.assertIn("-NonInteractive", command)
         self.assertIn("-NoProfile", command)
-        self.assertEqual(command[-2:], ["-ExePath", str(self.executable)])
+        self.assertEqual(command[-4:], ["-ExePath", str(self.executable), "-Operation", "checkin"])
         self.assertEqual(runner.call_args.kwargs["cwd"], str(self.executable.parent))
         self.assertTrue(runner.call_args.kwargs["capture_output"])
+
+    def test_import_returns_opaque_config_only_to_internal_caller(self):
+        blob = "client-private-config"
+        fingerprint = "a" * 64
+        stdout = json.dumps({"ok": True, "error": "", "config_blob": blob,
+                            "fingerprint": fingerprint}).encode()
+        completed = subprocess.CompletedProcess([], 0, stdout, b"")
+        with patch.object(Path, "is_file", return_value=True), patch.object(
+            background.subprocess, "run", return_value=completed
+        ) as runner:
+            result = background.import_current_account(self.executable)
+        self.assertEqual(result, {"ok": True, "config_blob": blob, "fingerprint": fingerprint})
+        self.assertEqual(runner.call_args.kwargs["input"], b"")
+        self.assertEqual(runner.call_args.args[0][-1], "import")
+
+    def test_import_rejects_missing_or_malformed_private_fields(self):
+        for payload in (
+            {"ok": True, "message": "done"},
+            {"ok": True, "config_blob": "secret", "fingerprint": "not-a-hash"},
+        ):
+            with self.subTest(payload=payload), patch.object(Path, "is_file", return_value=True), patch.object(
+                background.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(payload).encode(), b"")
+            ):
+                result = background.import_current_account(self.executable)
+                self.assertFalse(result["ok"])
+                self.assertNotIn("secret", repr(result))
+
+    def test_config_snapshot_is_sent_over_stdin_not_command_line(self):
+        blob = "client-private-config"
+        completed = subprocess.CompletedProcess([], 0, b'{"ok":true,"message":"done"}', b"")
+        with patch.object(Path, "is_file", return_value=True), patch.object(
+            background.subprocess, "run", return_value=completed
+        ) as runner:
+            result = background.run_checkin(self.executable, config_blob=blob)
+        self.assertTrue(result["ok"])
+        command = runner.call_args.args[0]
+        self.assertNotIn(blob, command)
+        self.assertEqual(json.loads(runner.call_args.kwargs["input"].decode())["client_config_blob"], blob)
 
 
 class CheckinConfigTests(unittest.TestCase):
@@ -151,8 +190,24 @@ class CheckinDispatchTests(unittest.TestCase):
                     stack.enter_context(patch.object(core, name, side_effect=AssertionError("desktop path used")))
                 self.assertEqual(core.run_checkin(quiet=True), 0 if ok else 1)
                 resolver.assert_called_once_with(str(self.executable))
-                runner.assert_called_once_with(self.executable, 12)
+                runner.assert_called_once_with(self.executable, 12, config_blob=None)
                 logger.assert_any_call("safe result", True)
+
+    def test_selected_account_snapshot_is_passed_to_background_bridge(self):
+        from modules.starsky import accounts
+        snapshot = "opaque-private-config"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(core, "read_config", return_value={
+                "签到方式": "api", "软件路径": str(self.executable), "等待超时": "17"
+            }))
+            stack.enter_context(patch.object(core, "resolve_exe", return_value=self.executable))
+            stack.enter_context(patch.object(accounts, "active_config_blob", return_value=snapshot))
+            runner = stack.enter_context(patch.object(background, "run_checkin", return_value={
+                "ok": True, "message": "safe result"
+            }))
+            stack.enter_context(patch.object(core, "log"))
+            self.assertEqual(core.run_checkin(quiet=True), 0)
+        runner.assert_called_once_with(self.executable, 17, config_blob=snapshot)
 
     def test_missing_executable_fails_without_starting_background_or_desktop(self):
         with ExitStack() as stack:

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from .widgets import JsonTree, secret
+from .log_view import RuntimeLog
 
 
 def _payload(data):
@@ -89,11 +90,10 @@ class _ResultView(QWidget):
         super().__init__()
         box = _page_layout(self, 0)
         self.tabs = QTabWidget()
-        self.summary = QPlainTextEdit()
-        self.summary.setReadOnly(True)
+        self.summary = RuntimeLog()
         self.summary.setPlainText(empty)
         self.raw = JsonTree()
-        self.tabs.addTab(self.summary, "状态与记录")
+        self.tabs.addTab(self.summary, "运行日志")
         self.tabs.addTab(self.raw, "详细结果")
         box.addWidget(self.tabs)
 
@@ -107,6 +107,10 @@ class _ResultView(QWidget):
             if value.get("log_tail"):
                 lines.extend(str(line) for line in value["log_tail"])
             else:
+                for entry in value.get("detail") or []:
+                    if isinstance(entry, dict):
+                        result = "成功" if entry.get("ok") else "失败"
+                        lines.append(f"{entry.get('name') or '任务'} · {result} · {entry.get('msg') or ''}")
                 for key in ("message", "msg", "note", "stage", "current", "last_line", "error"):
                     if value.get(key):
                         prefix = {"stage": "当前步骤", "current": "当前好友"}.get(key)
@@ -117,7 +121,7 @@ class _ResultView(QWidget):
                     lines.append(f"已完成 {value.get('done', 0)} / {value['total']}；成功 {value.get('ok', 0)}，失败 {value.get('fail', 0)}")
                 if not lines and isinstance(value.get("state"), dict):
                     lines.append("正在签到" if value["state"].get("running") else "当前未执行签到")
-        self.summary.setPlainText("\n\n".join(lines) if lines else "操作已完成，可在「详细结果」查看返回内容。")
+        self.summary.setPlainText("\n".join(lines) if lines else "操作已完成，可在「详细结果」查看返回内容。")
 
 
 class _FriendsTable(QTreeWidget):
@@ -218,8 +222,12 @@ class SparkPage(QWidget):
         self.status = _label("选择账号后登录，再添加每日消息任务。")
         account_box.box.addWidget(self.status)
         layout.addWidget(account_box)
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.content_splitter.setChildrenCollapsible(False)
         self.tabs = QTabWidget()
-        layout.addWidget(self.tabs, 1)
+        self.tabs.setMinimumWidth(0)
+        self.content_splitter.addWidget(self.tabs)
+        layout.addWidget(self.content_splitter, 1)
 
         task_page = QWidget()
         task_layout = _page_layout(task_page, 12)
@@ -324,7 +332,11 @@ class SparkPage(QWidget):
         friend_layout.addWidget(self.friend_stack, 1)
         self.tabs.addTab(self.friend_page, "好友")
         self.result = _ResultView("暂无执行记录，任务运行后可在这里查看进度。")
-        self.tabs.addTab(self.result, "执行记录")
+        self.result.setMinimumWidth(0)
+        self.content_splitter.addWidget(self.result)
+        self.content_splitter.setStretchFactor(0, 3)
+        self.content_splitter.setStretchFactor(1, 2)
+        self.content_splitter.setSizes([570, 380])
         self._update_task_selection()
 
     def on_activate(self):
@@ -591,7 +603,7 @@ class SparkPage(QWidget):
         self._set_browser_busy(self._browser_busy)
         self._update_task_selection()
         self._show(data)
-        self.tabs.setCurrentWidget(self.result)
+        self.result.tabs.setCurrentWidget(self.result.summary)
 
     def stop_sending(self):
         self.api.post("/spark/Time/batchCancel", self._show)
@@ -681,9 +693,27 @@ class StarskyPage(QWidget):
         self._poll_at = 0.0
         layout = _page_layout(self, 0)
         tabs = QTabWidget()
-        layout.addWidget(tabs)
+        self.tabs = tabs
+        tabs.setMinimumWidth(0)
         overview = QWidget()
         overview_layout = _page_layout(overview, 12)
+        accounts_box = _Card("后台签到账号")
+        self.account_combo = QComboBox()
+        self.account_combo.addItem("使用 StarSky 客户端当前登录账号", "")
+        self.account_combo.setToolTip("后台签到使用所选账号；窗口点击模式始终使用客户端当前登录账号。")
+        accounts_row = QHBoxLayout()
+        accounts_row.addWidget(self.account_combo, 1)
+        _button("导入当前账号", self.import_account, accounts_row)
+        _button("使用所选账号", self.activate_account, accounts_row, "primary")
+        _menu_button(accounts_row, [("重命名", self.rename_account), ("删除", self.delete_account)])
+        accounts_box.box.addLayout(accounts_row)
+        self.account_hint = _label("后台签到会使用所选账号。窗口点击模式继续使用 StarSky 客户端当前登录账号。")
+        accounts_box.box.addWidget(self.account_hint)
+        layout.addWidget(accounts_box)
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.content_splitter.setChildrenCollapsible(False)
+        self.content_splitter.addWidget(tabs)
+        layout.addWidget(self.content_splitter, 1)
         status_card = _Card("签到状态")
         self.status = _label("尚未读取状态，点「刷新状态」检查。")
         status_card.box.addWidget(self.status)
@@ -707,8 +737,13 @@ class StarskyPage(QWidget):
         _button("保存时间", self.create_schedule, schedule_row, "primary")
         schedule_box.box.addLayout(schedule_row)
         overview_layout.addWidget(schedule_box)
+        overview_layout.addStretch()
         self.result = _ResultView("暂无签到日志，执行签到后可在这里查看结果。")
-        overview_layout.addWidget(self.result, 1)
+        self.result.setMinimumWidth(0)
+        self.content_splitter.addWidget(self.result)
+        self.content_splitter.setStretchFactor(0, 3)
+        self.content_splitter.setStretchFactor(1, 2)
+        self.content_splitter.setSizes([570, 380])
         tabs.addTab(overview, "签到")
 
         settings_scroll = QScrollArea()
@@ -758,7 +793,7 @@ class StarskyPage(QWidget):
         self.mode_help.setText(
             "窗口点击会移动鼠标并可能请求管理员授权，请保持桌面解锁、StarSky 窗口可见。"
             if desktop else
-            "后台签到读取本机已保存的登录态，需要已安装 StarSky 并登录过一次。登录失效时请打开客户端重新登录。"
+            "后台签到使用上方选定的账号；未选定时读取客户端当前登录态。窗口点击模式始终使用客户端当前登录账号。登录失效时请打开客户端重新登录。"
         )
 
     def on_activate(self):
@@ -769,7 +804,27 @@ class StarskyPage(QWidget):
     def refresh(self):
         self.api.get("/starsky/api/status", lambda data: self._status_loaded(data, True))
 
+    def _update_accounts(self, data):
+        data = data if isinstance(data, dict) else {}
+        active_id = str(data.get("active_id") or "")
+        rows = data.get("accounts") or []
+        self.account_combo.blockSignals(True)
+        self.account_combo.clear()
+        self.account_combo.addItem("使用 StarSky 客户端当前登录账号", "")
+        for row in rows:
+            if isinstance(row, dict) and row.get("id"):
+                self.account_combo.addItem(str(row.get("name") or "StarSky 账号"), str(row["id"]))
+        self.account_combo.setCurrentIndex(max(0, self.account_combo.findData(active_id)))
+        self.account_combo.blockSignals(False)
+        note = "后台签到会使用所选账号。窗口点击模式继续使用 StarSky 客户端当前登录账号。"
+        if data.get("error"):
+            note += "\n账号列表读取失败：" + str(data["error"])
+        elif not rows:
+            note += "\n导入当前客户端账号后，可保存并管理多个 StarSky 账号。"
+        self.account_hint.setText(note)
+
     def _status_loaded(self, data, load_config=False):
+        self._update_accounts(data.get("accounts", {}))
         state = data.get("state", {})
         self._running = bool(state.get("running"))
         self.run_button.setEnabled(not self._running)
@@ -799,6 +854,35 @@ class StarskyPage(QWidget):
     def _done(self, data):
         self.result.show_data(data)
         self.api.get("/starsky/api/status", self._status_loaded)
+
+    def import_account(self):
+        self.api.post("/starsky/api/accounts/import", self._done)
+
+    def activate_account(self):
+        account_id = str(self.account_combo.currentData() or "")
+        if account_id:
+            self.api.post(f"/starsky/api/accounts/{account_id}/activate", self._done)
+        else:
+            self.api.post("/starsky/api/accounts/client-login", self._done)
+
+    def rename_account(self):
+        account_id = str(self.account_combo.currentData() or "")
+        if not account_id:
+            QMessageBox.information(self, "重命名账号", "请先选择已导入的 StarSky 账号。")
+            return
+        old_name = self.account_combo.currentText()
+        name, accepted = QInputDialog.getText(self, "重命名 StarSky 账号", "账号名称", text=old_name)
+        if accepted and name.strip():
+            self.api.call("PATCH", f"/starsky/api/accounts/{account_id}", self._done, body={"name": name.strip()})
+
+    def delete_account(self):
+        account_id = str(self.account_combo.currentData() or "")
+        if not account_id:
+            QMessageBox.information(self, "删除账号", "请先选择已导入的 StarSky 账号。")
+            return
+        name = self.account_combo.currentText()
+        if _confirm(self, "删除 StarSky 账号", f"删除已保存的「{name}」登录态？此操作不可撤销。"):
+            self.api.call("DELETE", f"/starsky/api/accounts/{account_id}", self._done)
 
     def save(self):
         config = {"签到方式": self.mode.currentData(),

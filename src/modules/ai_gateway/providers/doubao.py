@@ -394,18 +394,24 @@ class DoubaoProvider:
 
     def import_local(self) -> list[dict]:
         try:
-            cookies, _ = protocol.read_client_cookies()
-            cookie = _cookie_header(cookies)
+            profiles, _ = protocol.read_client_profiles()
         except GatewayError:
             raise
         except Exception as exc:
             raise GatewayError("豆包本机登录态不可读取，请在豆包电脑版登录后重试", 401, "local_import_failed") from exc
-        # Keep account identity stable without exposing the cookie value.
-        identity = next((str(c.get("value")) for c in cookies
-                         if c.get("name") in ("uid", "uid_tt", "sessionid") and c.get("value")), cookie)
-        external_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
-        return [{"credential": {"cookies": cookie, **_read_desktop_context()},
-                 "external_id": external_id, "label": "豆包账号"}]
+        context = _read_desktop_context()
+        accounts = []
+        for profile, cookies in profiles:
+            cookie = _cookie_header(cookies)
+            if not cookie:
+                continue
+            # Keep account identity stable without exposing cookie values.
+            identity = next((str(c.get("value")) for c in cookies
+                             if c.get("name") in ("uid", "uid_tt", "sessionid") and c.get("value")), cookie)
+            external_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
+            accounts.append({"credential": {"cookies": cookie, **context},
+                             "external_id": external_id, "label": f"豆包 · {profile}"})
+        return accounts
 
     def models(self, credential):
         if not isinstance(credential, dict) or not _token(credential.get("cookies")):
@@ -607,9 +613,7 @@ class DoubaoProvider:
             raise GatewayError("豆包对话连接中断", 502, "upstream_unavailable") from exc
 
     def checkin(self, credential, dry=False):
-        # Reuse the already verified desktop-cookie check-in implementation.
-        if dry:
-            return {"status": "skipped", "message": "只读模式跳过豆包签到"}
-        result = protocol.checkin_http(dry=False)
+        # Keep each imported account pinned to its own saved Cookie.
+        result = protocol.checkin_http(dry=dry, credential=credential)
         status = result.get("status") if isinstance(result, dict) else "failed"
         return {"status": status, "message": result.get("message", "豆包签到结果未知")}

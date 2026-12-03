@@ -40,6 +40,65 @@ class StoreSpy:
 
 
 class TraeGatewayTests(unittest.TestCase):
+    def test_local_import_preserves_disabled_legacy_accounts_without_desktop_fallback(self):
+        auth_store = type("AuthStore", (), {
+            "list_accounts": staticmethod(lambda: [{"path": "disabled.json",
+                                                        "label": "Old account",
+                                                        "disabled": True}])
+        })()
+        provider = TraeProvider(HttpSpy())
+        row = {"credential": {"access_token": "saved"},
+               "external_id": "old-user", "label": "Old account"}
+        with patch("importlib.import_module", return_value=auth_store), \
+                patch.object(provider, "_credential_from_auth_file", return_value=row), \
+                patch.object(provider, "_credential_from_desktop") as desktop:
+            imported = provider.import_local()
+
+        self.assertEqual(len(imported), 1)
+        self.assertFalse(imported[0]["enabled"])
+        desktop.assert_not_called()
+
+    def test_local_import_with_only_disabled_or_unreadable_auths_does_not_import_active_desktop(self):
+        auth_store = type("AuthStore", (), {
+            "list_accounts": staticmethod(lambda: [{"path": "old.json",
+                                                        "label": "Old account",
+                                                        "disabled": True}])
+        })()
+        provider = TraeProvider(HttpSpy())
+        with patch("importlib.import_module", return_value=auth_store), \
+                patch.object(provider, "_credential_from_auth_file", side_effect=ValueError("bad file")), \
+                patch.object(provider, "_credential_from_desktop") as desktop:
+            imported = provider.import_local()
+
+        self.assertEqual(imported, [])
+        desktop.assert_not_called()
+
+    def test_saved_account_checkin_uses_its_credential_and_persists_rotation(self):
+        received = {}
+
+        class Adapter:
+            def __init__(self, dry=False, account=None):
+                received.update(dry=dry, account=account)
+                self.token = "rotated-access"
+                self.refresh_token = "rotated-refresh"
+                self.device_id = "device-1"
+                self.machine_id = "machine-1"
+                self.device_key_pem = "private"
+                self.device_pub_pem = "public"
+                self.host = "https://api.trae.cn"
+
+            def run(self):
+                return {"status": "success", "message": "签到成功"}
+
+        credential = {"access_token": "saved-access", "refresh_token": "saved-refresh"}
+        with patch("modules.ai_gateway.providers.trae._checkin_adapter", return_value=Adapter):
+            result = TraeProvider(HttpSpy()).checkin(credential)
+
+        self.assertEqual(received["account"]["credential"], credential)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(credential["access_token"], "rotated-access")
+        self.assertEqual(credential["refresh_token"], "rotated-refresh")
+
     def test_public_models_exposes_names_without_signed_model_params(self):
         response = Response(body={"config_info_list": [catalog_row()]})
         provider = TraeProvider(HttpQueue(response))

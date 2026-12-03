@@ -70,6 +70,12 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       <div class="result-line" style="margin-top:14px">
         <span class="k">最近结果</span><span id="musicResult">还没有执行过</span>
       </div>
+      <div class="result-line">
+        <span class="k">音乐推历史</span><span id="promotionResult">点「刷新状态」读取；只读，不确认广告奖励</span>
+      </div>
+      <div class="result-line">
+        <span class="k">摇钱树</span><span id="moneytreeResult">还没有执行过</span>
+      </div>
     </div>
 
     <div class="card">
@@ -121,6 +127,11 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
         <label>歌词卡卡池每日签到</label>
         <label class="switch"><input type="checkbox" id="card_pool_enable"><span></span></label>
       </div>
+      <div class="field">
+        <label for="moneytree_enable">摇钱树普通免费签到</label>
+        <label class="switch"><input type="checkbox" id="moneytree_enable"><span></span></label>
+      </div>
+      <div class="note">仅当官方状态明确提供免广告普通签到且奖励可确认全为水滴时执行；签到后独立核对签到状态和水滴余额。</div>
       <div class="field">
         <label for="card_draw_enable">允许使用已有普通抽卡次数</label>
         <label class="switch"><input type="checkbox" id="card_draw_enable"><span></span></label>
@@ -213,6 +224,7 @@ let medalPickDirty = false;
 let selectionSaveTimer = null;
 let saveChain = Promise.resolve();
 let loginWhich = 'music', loginStage = 'idle', loginBusy = '', loginTimer = null;
+let adTaskReturnPending = false, adTaskLeftPage = false, adTaskRefreshTimer = null;
 
 function esc(v){
   return String(v == null ? '' : v).replace(/[&<>"']/g,
@@ -255,10 +267,38 @@ function paintState(){
   $('musicDot').classList.toggle('ok', mok);
   const m = cached.music || {};
   const sg = cached.sign || {};
+  const promotion = cached.music_promotion || {};
+  const moneytree = cached.moneytree || {};
   const useSign = typeof sg.signed === 'boolean' && (!m.at || !sg.at || sg.at >= m.at);
   $('musicResult').textContent = useSign
     ? (sg.signed ? `今天已签到（连续 ${sg.continue_days || 0} 天）` : '今天还没签到')
     : (m.msg || '还没有执行过');
+  if (promotion.request_succeeded === true
+      && typeof promotion.has_free_light_record === 'boolean'){
+    $('promotionResult').textContent = promotion.has_free_light_record
+      ? '发现已有免费点亮历史（不代表本次广告奖励到账）'
+      : '未发现免费点亮历史（不代表当前资格或奖励状态）';
+  }else if (promotion.error){
+    $('promotionResult').textContent = '历史查询失败（未重试）';
+  }else if (promotion.request_succeeded === true){
+    $('promotionResult').textContent = '历史状态字段无效，未作判断';
+  }else{
+    $('promotionResult').textContent = '点「刷新状态」读取；只读，不确认广告奖励';
+  }
+  if (moneytree.state === 'claimed' && moneytree.verified === true){
+    $('moneytreeResult').textContent = '普通签到已完成，水滴到账已核实';
+  }else if (moneytree.state === 'unconfirmed' && moneytree.changed === true){
+    $('moneytreeResult').textContent = '签到已提交，结果待核对；不会自动重试';
+  }else if (moneytree.state === 'unsupported_reward'){
+    $('moneytreeResult').textContent = '奖励类型未确认，本次未提交';
+  }else if (moneytree.state === 'not_available'){
+    $('moneytreeResult').textContent = '当前没有符合条件的普通免费签到';
+  }else if (moneytree.state === 'error'){
+    $('moneytreeResult').textContent = moneytree.changed
+      ? '签到结果待核对；不会自动重试' : '查询失败，本次未确认签到';
+  }else{
+    $('moneytreeResult').textContent = '执行任务后读取';
+  }
   renderMissions(cached);
   renderMedal(cached);
   renderMedalPick();
@@ -346,7 +386,7 @@ function renderMedal(cached){
       <div class="mission">
         <div class="m-body">
           <div class="m-title">${esc(t.name)}</div>
-          <div class="m-desc">${t.need ? `${t.finish}/${t.need}` : '进行中'}${t.reason ? ' · ' + esc(t.reason) : ''}${t.url ? ` · <a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">打开任务</a>` : ''}</div>
+          <div class="m-desc">${t.need ? `${t.finish}/${t.need}` : '进行中'}${t.reason ? ' · ' + esc(t.reason) : ''}${t.url ? ` · <a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer"${(t.type || '').startsWith('mp_reward_light') ? ' data-refresh-on-return="1"' : ''}>打开任务</a>` : ''}</div>
         </div>
         <span class="badge ${t.done ? 'ok' : 'wait'}">${esc(badge)}</span>
       </div>`;
@@ -363,6 +403,13 @@ function renderMedal(cached){
       ${tasks.length ? `<details class="task-more"><summary>查看全部任务（${x.task_done || 0}/${x.task_total || 0}）</summary>${rows}</details>` : ''}
     </div>`;
   }).join('');
+  box.onclick = event => {
+    const link = event.target && event.target.closest
+      ? event.target.closest('a[data-refresh-on-return="1"]') : null;
+    if (!link) return;
+    adTaskReturnPending = true;
+    adTaskLeftPage = false;
+  };
 }
 
 function renderMedalPick(){
@@ -483,6 +530,7 @@ function fillForm(){
   $('medal_enable').checked = mc.medal_enable !== false;
   $('medal_tasks_enable').checked = mc.medal_tasks_enable !== false;
   $('card_pool_enable').checked = mc.card_pool_enable !== false;
+  $('moneytree_enable').checked = mc.moneytree_enable !== false;
   $('card_draw_enable').checked = mc.card_draw_enable === true;
   $('auto_all_free').checked = mc.auto_all_free !== false;
   $('schedule_enabled').checked = mc.schedule_enabled === true;
@@ -508,6 +556,7 @@ async function saveAll(silent, reload = true){
                    medal_enable: $('medal_enable').checked,
                    medal_tasks_enable: $('medal_tasks_enable').checked,
                     card_pool_enable: $('card_pool_enable').checked,
+                    moneytree_enable: $('moneytree_enable').checked,
                     card_draw_enable: $('card_draw_enable').checked,
                     auto_all_free: $('auto_all_free').checked,
                     schedule_enabled: $('schedule_enabled').checked,
@@ -594,24 +643,46 @@ async function poll(){
   }catch(e){ /* ignore */}
 }
 
-async function refreshLive(){
+async function refreshLive({save = true, notify = true} = {}){
   const btn = $('btnRefresh');
   btn.disabled = true;
   btn.textContent = '刷新中…';
   try{
-    if (!await saveAll(true)) return;
+    if (save && !await saveAll(true)) return;
     const r = await fetch(API + '/refresh', {method: 'POST'});
     const d = await r.json();
-    if (!d.ok){ toast(d.error || '刷新失败', 'err'); return; }
+    if (!d.ok){ if (notify) toast(d.error || '刷新失败', 'err'); return; }
     await refresh();
-    toast('已更新', 'ok');
+    if (notify) toast('已更新', 'ok');
   }catch(e){
-    toast('刷新失败：程序可能已经退出', 'err');
+    if (notify) toast('刷新失败：程序可能已经退出', 'err');
   }finally{
     btn.disabled = false;
     btn.textContent = '刷新状态';
   }
 }
+
+function refreshAfterAdTaskReturn(){
+  if (!adTaskReturnPending || !adTaskLeftPage || adTaskRefreshTimer !== null
+      || document.visibilityState === 'hidden') return;
+  adTaskReturnPending = false;
+  adTaskLeftPage = false;
+  adTaskRefreshTimer = setTimeout(async () => {
+    adTaskRefreshTimer = null;
+    if (!running) await refreshLive({save: false, notify: false});
+  }, 900);
+}
+window.onblur = () => {
+  if (adTaskReturnPending) adTaskLeftPage = true;
+};
+window.onfocus = refreshAfterAdTaskReturn;
+document.onvisibilitychange = () => {
+  if (document.visibilityState === 'hidden' && adTaskReturnPending){
+    adTaskLeftPage = true;
+  }else{
+    refreshAfterAdTaskReturn();
+  }
+};
 
 async function loadTaskList(){
   const btn = $('btnLoadTasks');

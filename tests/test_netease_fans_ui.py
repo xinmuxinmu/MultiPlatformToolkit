@@ -45,8 +45,10 @@ class NeteaseDesktopResultTests(unittest.TestCase):
 
     def test_finished_poll_distinguishes_pending_partial_and_failure(self):
         class FakeApi:
-            def get(self, path, callback):
+            def get(self, path, callback, *, done=None):
                 callback({"config": {}, "cached": {}})
+                if done:
+                    done()
 
         page = TaskPage(FakeApi(), "/netease-fans", "网易云")
         try:

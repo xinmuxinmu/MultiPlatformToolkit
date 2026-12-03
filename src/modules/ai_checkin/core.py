@@ -106,21 +106,10 @@ def load_config() -> dict:
         return cfg
     if not isinstance(raw, dict):
         return cfg
-    # The old defaults left several AI clients unchecked because their check-in
-    # paths were incomplete. The HTTP/local-credential implementation now covers
-    # the full catalog, so migrate existing installations once to enable them.
-    try:
-        old_version = int(raw.get("config_version") or 1)
-    except (TypeError, ValueError):
-        old_version = 1
-    migrate_platforms = old_version < DEFAULT_CONFIG["config_version"]
-    if migrate_platforms:
-        cfg["platforms"] = {pid: True for pid in cfg["platforms"]}
-        cfg["config_version"] = DEFAULT_CONFIG["config_version"]
+    # Keep each previously saved platform choice during upgrades. New platform
+    # keys inherit the defaults above, while existing off switches stay off.
     for key, value in raw.items():
         if key == "platforms" and isinstance(value, dict):
-            if migrate_platforms:
-                continue
             for pid, enabled in value.items():
                 if pid in cfg["platforms"]:
                     cfg["platforms"][pid] = bool(enabled)
@@ -392,24 +381,74 @@ def _run_aiauto(key: str, dry: bool) -> dict:
     module_name, class_name = AIAUTO_CLASSES[key]
     try:
         module = __import__(module_name, fromlist=["_"])
-        instance = getattr(module, class_name)(dry=dry)
+        checkin_class = getattr(module, class_name)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status": "failed", "message": f"加载实现失败：{exc}"}
 
-    result = instance.run()
-    status = str(result.get("status") or "")
-    message = " ".join(str(result.get("message") or "未知结果").split())
-    credits = result.get("credits")
-    if credits and "积分" not in message:
-        message = f"{message}，积分 {credits}"
-    # 上游把「设备今日已签」当失败返回（HTTP 200 + 文案），这里统一认成 already，
-    # 否则用户每天看到的就是一片红。
-    if status == "failed" and any(k in message for k in ALREADY_HINTS):
-        return {"ok": True, "status": "already", "message": message}
-    ok = bool(result.get("success")) and status in ("success", "already")
-    if status == "skipped":
-        return {"ok": True, "status": "skipped", "message": message}
-    return {"ok": ok, "status": status or "failed", "message": message}
+    def normalize(result: dict) -> dict:
+        status = str(result.get("status") or "")
+        message = " ".join(str(result.get("message") or "未知结果").split())
+        credits = result.get("credits")
+        if credits and "积分" not in message:
+            message = f"{message}，积分 {credits}"
+        # 上游把「设备今日已签」当失败返回（HTTP 200 + 文案），这里统一认成 already，
+        # 否则用户每天看到的就是一片红。
+        if status == "failed" and any(k in message for k in ALREADY_HINTS):
+            return {"ok": True, "status": "already", "message": message}
+        ok = bool(result.get("success")) and status in ("success", "already")
+        if status == "skipped":
+            return {"ok": True, "status": "skipped", "message": message}
+        return {"ok": ok, "status": status or "failed", "message": message}
+
+    # Trae and WorkBuddy already have per-account credential stores. Expand them
+    # here so one broken account does not prevent the remaining accounts from
+    # receiving their own check-in attempt. Other adapters keep their legacy
+    # single-client behavior.
+    specs = []
+    account_specs = getattr(checkin_class, "account_specs", None)
+    if callable(account_specs):
+        try:
+            specs = account_specs()
+        except Exception:  # noqa: BLE001 - retain the old local-client fallback
+            specs = []
+    if isinstance(specs, list) and specs:
+        # Old auth files can be disabled independently. Keep those switches
+        # meaningful during migration and never fall back to the active desktop
+        # session when every saved account is disabled.
+        disabled = [spec for spec in specs if isinstance(spec, dict) and
+                    isinstance(spec.get("account"), dict) and spec["account"].get("disabled")]
+        specs = [spec for spec in specs if not (isinstance(spec, dict) and
+                 isinstance(spec.get("account"), dict) and spec["account"].get("disabled"))]
+        if not specs and disabled:
+            return {"ok": True, "status": "skipped", "message": "保存的账号均已停用"}
+    if not isinstance(specs, list) or not specs:
+        specs = [{}]
+
+    results = []
+    for spec in specs:
+        spec = spec if isinstance(spec, dict) else {}
+        account = spec.get("account") if isinstance(spec.get("account"), dict) else {}
+        label = str(account.get("label") or account.get("nickname") or account.get("uid") or "").strip()
+        try:
+            result = checkin_class(dry=dry, **spec).run()
+            normalized = normalize(result if isinstance(result, dict) else {})
+        except Exception as exc:  # noqa: BLE001 - continue to the next account
+            normalized = {"ok": False, "status": "failed",
+                          "message": f"账号初始化失败：{type(exc).__name__}: {exc}"}
+        if label:
+            normalized = {**normalized, "message": f"{label}：{normalized['message']}"}
+        results.append({"account": label or "本机账号", **normalized})
+
+    if len(results) == 1 and results[0]["account"] == "本机账号":
+        return {key: value for key, value in results[0].items() if key != "account"}
+
+    statuses = [row["status"] for row in results]
+    ok = all(row["ok"] for row in results)
+    status = ("failed" if not ok else "success" if "success" in statuses
+              else "already" if all(value == "already" for value in statuses) else "skipped")
+    return {"ok": ok, "status": status,
+            "message": "；".join(row["message"] for row in results),
+            "accounts": results}
 
 
 def _run_doubao(dry: bool) -> dict:
@@ -430,6 +469,9 @@ def _run_xingchi(cfg: dict, dry: bool) -> dict:
     from modules.ai_checkin.xingchi_login import LOGIN
     if LOGIN.snapshot().get("stage") in ("launching", "waiting", "verifying"):
         return {"ok": True, "status": "skipped", "message": "星驰正在登录，完成后可再次签到"}
+    # Migrate the old single-account config only after confirming the official
+    # profile. If verification is unavailable, keep the legacy fallback below.
+    xingchi_accounts.migrate_legacy(cfg)
     try:
         rows = xingchi_accounts.accounts()
     except RuntimeError:
@@ -462,20 +504,17 @@ def _run_xingchi(cfg: dict, dry: bool) -> dict:
         message = "；".join(f"{item['name']}：{item['message']}" for item in results)
         return {"ok": ok, "status": status, "message": message, "accounts": results}
 
-    # Retain the optional manual credential pair for existing installations.
+    # Retain the optional manual credential pair only until the user manages
+    # this provider. Deleting the last managed account must leave the list empty.
+    if xingchi_accounts.is_managed():
+        return {"ok": True, "status": "skipped",
+                "message": "账号列表为空，请在“AI 账号与反代”中添加或重新导入星驰账号"}
     original_tokens = (str(cfg.get("xingchi_token") or ""),
                        str(cfg.get("xingchi_refresh_token") or ""))
 
     def persist_tokens(access: str, refresh: str) -> None:
-        with CONFIG_LOCK:
-            latest = load_config()
-            current_tokens = (str(latest.get("xingchi_token") or ""),
-                              str(latest.get("xingchi_refresh_token") or ""))
-            if current_tokens != original_tokens:
-                raise RuntimeError("星驰登录态已更改，请重新运行")
-            latest.update(xingchi_token=access, xingchi_refresh_token=refresh)
-            save_config(latest)
-            cfg.update(xingchi_token=access, xingchi_refresh_token=refresh)
+        xingchi_accounts.persist_legacy_tokens(original_tokens, access, refresh)
+        cfg.update(xingchi_token=access, xingchi_refresh_token=refresh)
 
     return xingchi.checkin(*original_tokens, dry=dry, on_refresh=persist_tokens)
 
@@ -485,27 +524,55 @@ def run_platform(key: str, cfg: dict, dry: bool = False) -> dict:
         return {"ok": False, "status": "failed", "message": "千问办公没有签到任务，已从签到平台移除；账号授权和聊天仍可在 AI 账号与反代页面使用"}
     if key == "xingchi":
         return _run_xingchi(cfg, dry)
-    if key in ("workbuddy", "workbuddy_ai", "zhipu"):
+    if key in ("trae", "workbuddy", "workbuddy_ai", "zhipu", "doubao",
+               "qoder", "qoder_cn", "minimax", "dumate", "lobster"):
         from modules.ai_gateway.core import GATEWAY
         from modules.ai_gateway.base import GatewayError
         try:
             provider = GATEWAY.provider(key)
+        except GatewayError as exc:
+            # Providers not present in an older installation can still use the
+            # existing sign-in implementation below. Store failures, once a
+            # provider is resolved, are handled separately and fail closed.
+            provider = None
+        if provider is not None:
             if not provider.capabilities.get("checkin"):
                 return {"ok": True, "status": "skipped", "message": provider.capabilities.get("reason") or "该版本签到接口尚未确认"}
-            accounts = GATEWAY.store.accounts(key)
+            try:
+                accounts = GATEWAY.store.accounts(key)
+                managed = GATEWAY.store.was_managed(key)
+            except GatewayError as exc:
+                return {"ok": False, "status": "failed",
+                        "message": f"AI 账号库读取失败：{exc}"}
+            # On a fresh install, import native logins once into the protected
+            # account manager. After a user has managed this provider, an empty
+            # account list stays empty until they explicitly add/import again.
+            if not accounts and not managed and provider.capabilities.get("local_import"):
+                try:
+                    GATEWAY.import_local(key)
+                    accounts = GATEWAY.store.accounts(key)
+                    managed = GATEWAY.store.was_managed(key)
+                except GatewayError as exc:
+                    if exc.code in ("store_unavailable", "vault_unavailable"):
+                        return {"ok": False, "status": "failed",
+                                "message": f"AI 账号库保存失败：{exc}"}
+                    # A missing/expired client login should retain the legacy
+                    # local-auth/config path for upgrades.
+                except Exception:
+                    pass
             if accounts:
                 if not any(a["enabled"] for a in accounts):
                     return {"ok": True, "status": "skipped", "message": "此平台的账号均已停用"}
-                result = GATEWAY.checkin(key, dry=dry)
+                try:
+                    result = GATEWAY.checkin(key, dry=dry)
+                except GatewayError as exc:
+                    return {"ok": False, "status": "failed", "message": str(exc)}
                 return {**result, "ok": result["status"] != "failed"}
+            if managed:
+                return {"ok": True, "status": "skipped", "message": "账号列表为空，请在“AI 账号与反代”中添加或重新导入账号"}
             if key == "zhipu":
-                rows = provider.import_local()
-                if not rows:
-                    return {"ok": False, "status": "failed", "message": "未找到清言本地登录态，可在 AI 账号与反代页面扫码添加"}
-                result = provider.checkin(rows[0]["credential"], dry=dry)
-                return {**result, "ok": result.get("status") != "failed"}
-        except GatewayError as exc:
-            return {"ok": False, "status": "failed", "message": str(exc)}
+                return {"ok": False, "status": "failed",
+                        "message": "未找到智谱清言账号，请在“AI 账号与反代”页面扫码添加或导入本机登录态"}
     if key in AIAUTO_CLASSES:
         return _run_aiauto(key, dry)
     if key == "doubao":

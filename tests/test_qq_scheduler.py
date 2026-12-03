@@ -60,7 +60,8 @@ class SchedulerTests(unittest.TestCase):
             {"schedule_enabled": False},
             {"schedule_time": "10:01"},
             {"cookie": ""},
-            {"sign_enable": False, "medal_enable": False, "card_pool_enable": False},
+            {"sign_enable": False, "medal_enable": False, "card_pool_enable": False,
+             "moneytree_enable": False},
         ]
         initial = dict(self.config)
         for changes in scenarios:
@@ -69,6 +70,12 @@ class SchedulerTests(unittest.TestCase):
                 self.assertFalse(self.subject.tick())
                 self.assertFalse(self.records.exists())
         self.assertEqual(self.task.calls, 0)
+
+    def test_moneytree_is_enough_to_schedule_the_task_runner(self):
+        self.config.update(sign_enable=False, medal_enable=False, card_pool_enable=False,
+                           moneytree_enable=True)
+        self.assertTrue(self.subject.tick())
+        self.assertEqual(self.task.calls, 1)
 
     def test_uses_beijing_date_and_exact_scheduled_minute(self):
         self.now = datetime(2026, 11, 27, 1, 29, tzinfo=timezone.utc)

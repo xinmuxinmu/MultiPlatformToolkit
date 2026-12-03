@@ -21,6 +21,7 @@ from .gui_lifecycle import install_gui_gc
 WINDOW_TITLE = "多平台工具箱"
 SEARCH_ALIASES = {
     "音乐平台签到": "QQ 音乐 网易云 网易云音乐 酷狗 酷狗音乐",
+    "平台任务": "B站 B站大会员 哔哩哔哩 bilibili 小黑盒 heybox 抖音粉丝团 汽水音乐 圈子",
 }
 
 
@@ -102,7 +103,7 @@ class Sidebar(QWidget):
         footer.addWidget(self.theme_button)
         self.account_button = QPushButton("账号与 Cookie 管理")
         self.account_button.setObjectName("workbenchFooter")
-        self.account_button.setToolTip("查看和切换各平台账号，或填写登录 Cookie")
+        self.account_button.setToolTip("管理音乐、B站大会员和签到任务的 Cookie 账号；AI、聊天等账号在对应功能页管理")
         self.account_button.setEnabled(manage_accounts is not None)
         if manage_accounts is not None:
             self.account_button.clicked.connect(manage_accounts)
@@ -317,13 +318,11 @@ class DesktopWindow(QMainWindow):
             ("火花续期", "AI 接入", "refresh", _page_factory("service_pages", "SparkPage", self.api)),
             ("一键签到", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/signin", "一键签到")),
             ("音乐平台签到", "每日任务", "play", _page_factory("music_signin_page", "MusicSigninPage", self.api)),
-            ("B站大会员", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/bili-vip", "B站大会员")),
-            ("小黑盒", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/heybox", "小黑盒")),
+            ("平台任务", "每日任务", "table", _page_factory("platform_tasks_page", "PlatformTasksPage", self.api)),
             ("AI 工具签到", "每日任务", "table", _page_factory("task_page", "TaskPage", self.api, "/ai-checkin", "AI 工具签到")),
             ("StarSky", "每日任务", "refresh", _page_factory("service_pages", "StarskyPage", self.api)),
             ("高德地图", "每日任务", "table", _page_factory("amap_page", "AmapPage", self.api)),
             ("抖音聊天", "聊天记录", "download", _page_factory("chat_pages", "DouyinPage", self.api)),
-            ("抖音粉丝团", "每日任务", "play", _page_factory("fans_page", "FansPage", self.api)),
             ("微博聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/weibo-chat", "微博聊天记录")),
             ("B站聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/bili-chat", "B站聊天记录")),
             ("淘宝聊天", "聊天记录", "download", _page_factory("chat_pages", "ExportPage", self.api, "/taobao", "淘宝旺旺聊天记录")),
@@ -432,8 +431,17 @@ class DesktopWindow(QMainWindow):
         if not self._service_ready:
             self.toast("本机服务启动后即可管理平台账号。")
             return
+        for page in self._loaded_pages.values():
+            pending = getattr(page, "has_pending_account_operation", None)
+            if pending and pending():
+                self.toast("正在保存或启动任务，请稍后再切换账号。")
+                return
         from .account_manager_dialog import AccountManagerDialog
         AccountManagerDialog(self.api, self).exec()
+        for page in self._loaded_pages.values():
+            refresh_accounts = getattr(page, "refresh_accounts", None)
+            if refresh_accounts:
+                refresh_accounts()
 
     def paintEvent(self, event):
         super().paintEvent(event)

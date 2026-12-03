@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
-from .common import MediaStore, finish, merge_messages, read_baseline
+from .common import MediaStore, finish, merge_messages, message_direction, read_baseline
 
 NAV_API = "https://api.bilibili.com/x/web-interface/nav"
 SESSIONS_API = "https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions"
@@ -198,6 +198,7 @@ def export(session, args, tool: Path) -> dict:
             sender = str(message.get("sender_uid") or "")
             normalized.append({"id": str(message.get("msg_seqno")), "text": parsed["text"], "ts": (message.get("timestamp") or 0) * 1000,
                 "from": sender, "fromName": me["name"] if sender == me["uid"] else ("" if conv["isGroup"] else conv["name"]),
+                "direction": message_direction(sender, me["uid"]),
                 "avatar": "", "recall": int(parsed["recall"]), "picUrl": parsed["pic"], "audioUrl": parsed["audio"]})
         conv["messages"] = merge_messages(normalized, old)
         results.append(conv)

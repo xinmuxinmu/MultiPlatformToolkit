@@ -27,8 +27,8 @@ def _text(value):
 
 class _QoderBaseProvider:
     capabilities = dict(
-        login=False, local_import=True, chat=False, checkin=False,
-        reason="支持 Qoder 桌面登录态导入；模型请求依赖桌面端 WASM 签名，聊天协议尚未闭环",
+        login=False, local_import=True, chat=False, checkin=True,
+        reason="支持导入 Qoder 桌面登录态并按账号签到；模型请求依赖桌面端 WASM 签名，聊天协议尚未闭环",
     )
 
     def __init__(self, http=None, base=None):
@@ -87,6 +87,24 @@ class _QoderBaseProvider:
 
     def chat(self, credential, payload):
         raise GatewayError(self.capabilities["reason"], 501, "unsupported_capability")
+
+    def checkin(self, credential, dry=False):
+        """Run the existing Qoder HTTP check-in flow with this saved account."""
+        from modules.ai_checkin.core import _qoder_flow
+
+        token = str((credential or {}).get("access_token") or
+                    (credential or {}).get("token") or "").strip()
+        cookie = str((credential or {}).get("cookie") or "").strip()
+        base = str((credential or {}).get("base_url") or self.base).rstrip("/")
+        if base not in BASES.values():
+            base = self.base
+        if not token and not cookie:
+            return {"status": "failed", "message": "Qoder 账号没有可用的登录凭据"}
+        result = _qoder_flow(base, token, cookie, dry)
+        return {key: value for key, value in result.items() if key != "ok"} | {
+            "status": result.get("status", "failed"),
+            "message": result.get("message", "未知结果"),
+        }
 
 
 class QoderProvider(_QoderBaseProvider):

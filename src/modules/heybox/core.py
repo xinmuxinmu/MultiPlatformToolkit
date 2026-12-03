@@ -219,7 +219,7 @@ def load_config() -> dict:
     from modules.account_center import cookies as cookie_accounts
     cookie_accounts.migrate_legacy("heybox", _account_credentials(cfg))
     account_id = cookie_accounts.active_account_id("heybox")
-    if account_id:
+    if account_id or cookie_accounts.was_managed("heybox"):
         credentials = cookie_accounts.get_credentials("heybox", account_id)
         cfg["cookie"] = credentials.get("cookie", "")
         cfg["heybox_id"] = credentials.get("heybox_id", "")
@@ -1039,14 +1039,10 @@ def app_login_verify(phone: str, code: str, captcha: dict | None = None) -> dict
         candidate.update({"heybox_id": hid, "pkey": pkey})
         snapshot = validate_app_login_tasks(AppClient(candidate).tasks(), hid)
         from modules.account_center import cookies as cookie_accounts
-        # App 登录只补齐 App 凭据，网页 Cookie 与设备标识要跟着账号一起带过去，
-        # 否则新账号激活后 load_config 会把原网页登录态读成空值。
-        previous = load_config()
+        # Import any pre-account-center credentials before activating a newly
+        # logged-in account. Keep a different web account in its own record.
+        load_config()
         login_credentials = {"heybox_id": hid}
-        if previous.get("cookie"):
-            login_credentials["cookie"] = previous["cookie"]
-        if previous.get("device_id"):
-            login_credentials["device_id"] = previous["device_id"]
         login_credentials.update({"app_" + key: value
                                   for key, value in candidate.items()})
         cookie_accounts.save_login_account(
@@ -1055,7 +1051,6 @@ def app_login_verify(phone: str, code: str, captcha: dict | None = None) -> dict
         cfg = load_config()
         cfg["app_session"] = candidate
         cfg["heybox_id"] = hid
-        cfg["cookie"] = login_credentials.get("cookie", "") or cfg.get("cookie", "")
         save_config(cfg)
         with _APP_LOGIN_LOCK:
             _APP_LOGIN.update(stage="success", msg="App 登录成功，任务数据已验证",

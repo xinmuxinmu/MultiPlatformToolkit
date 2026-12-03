@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import gzip
 import hashlib
 import json
@@ -51,6 +52,7 @@ QQ_UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
 DEFAULT_MUSIC = {"cookie": "", "sign_enable": True, "medal_enable": True,
                  "medal_tasks_enable": True, "medal_task_types": None,
                  "medal_selected_ids": None, "card_pool_enable": True,
+                 "moneytree_enable": True,
                  "auto_all_free": True, "card_draw_enable": False,
                  "lottery_enable": True, "family_enable": True, "family_id": "",
                  "redpack_enable": True,
@@ -60,14 +62,10 @@ DEFAULT_MUSIC = {"cookie": "", "sign_enable": True, "medal_enable": True,
 # NeedReportCondition 的浏览任务才上报。广告、听歌不能用空上报代替。
 REPORT_TASK_TYPES = ("page_browsed", "homepage_browsed", "comm_jump",
                      "jump_external_app_singer")
-# 分享类任务没有网页入口，官方客户端的分享面板点击后就是发一次
-# CgiReportCondition（实测 code=0 且任务进度 +1），可逐次上报后回读核对。
+# 分享与广告类不能仅凭条件报告代替实际分享或广告播放。
 SHARE_TASK_TYPES = ("share_song", "share_medal")
-# 实测只有这几类任务的服务端不校验前置动作：watch_ads（看视频得乐迷值）、
-# watch_ads_lottery（看视频赠抽奖球）直接上报 code=0 且进度 +1，而
-# watch_ads_new / watch_ads_spbox_singer / watch_ads_blind_box_singer /
-# second_click_ads_singer 仍返回 20555，必须真实广告回执。
-REPORT_ONLY_TASK_TYPES = (*SHARE_TASK_TYPES, "watch_ads", "watch_ads_lottery")
+# 仅在真实动作之后报告；不可自动伪造广告观看或分享回调。
+REPORT_ONLY_TASK_TYPES = ()
 # 勋章详情页其余入口的单条任务：GetTaskInfo 用 From 区分入口。
 EXTRA_TASK_FROMS = (1, 2, 3, 5, 6, 7)
 # 单次执行里每个「直接上报」类任务最多上报几次，以及两次上报之间的间隔。
@@ -114,7 +112,7 @@ def load_music() -> dict:
     from modules.account_center import cookies as cookie_accounts
     cookie_accounts.migrate_legacy("qq_music", {"cookie": data.get("cookie", "")})
     account_id = cookie_accounts.active_account_id("qq_music")
-    if account_id:
+    if account_id or cookie_accounts.was_managed("qq_music"):
         data["cookie"] = cookie_accounts.get_credentials("qq_music", account_id).get("cookie", "")
     return data
 
@@ -124,6 +122,7 @@ def save_music(cfg: dict):
         raise ValueError("Cookie 必须是文本")
     data["cookie"] = norm_cookie(data["cookie"])
     for key in ("sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable",
+                "moneytree_enable",
                 "auto_all_free", "card_draw_enable", "lottery_enable", "family_enable",
                 "redpack_enable", "schedule_enabled"):
         if not isinstance(data[key], bool):
@@ -762,12 +761,14 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
             return "auto", "仅普通卡池使用1次已有抽卡次数；付费卡池或余额不明时跳过"
         return "manual", "需开启“允许使用已有普通抽卡次数”，每任务最多1次，不自动购买"
     if typ in SHARE_TASK_TYPES:
-        return "auto", "按客户端分享回调逐次上报，每报一次回读进度确认后再报下一次"
+        return "manual", "需通过官方分享面板完成真实分享；条件上报不能代替分享动作"
     if typ in REPORT_ONLY_TASK_TYPES:
-        return "auto", "服务端只按客户端声明计数，逐次上报并回读进度（不触发任何真实广告）"
+        return "manual", "缺少可验证的真实动作流程"
     if typ == "page_browsed" and not _task_url(task):
-        return "auto", "该浏览任务没有网页入口，按客户端声明上报并回读进度"
-    if "watch_ad" in typ or typ.startswith(("mp_reward_light", "second_click_ads")):
+        return "manual", "任务没有可访问的网页入口，不能仅上报浏览条件"
+    if typ.startswith("mp_reward_light"):
+        return "manual", "需在官方音乐推页面完成真实广告；返回本页后自动回读进度，不模拟广告回执"
+    if "watch_ad" in typ or typ.startswith("second_click_ads"):
         return "manual", "需真实播放激励视频并由广告平台回执，HTTP 无可用完成凭证"
     if "listen" in typ or typ.startswith("song_listening"):
         return "manual", "尚未验证可计入勋章任务的 HTTP 收听记录流程"
@@ -902,34 +903,6 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     raise QQError(f"本次点赞 {got}/{need}，可能没有可点赞对象")
             elif typ == "set_medal_role_ai_player_singer":
                 client.set_free_companion(task)
-            elif typ in SHARE_TASK_TYPES or typ in REPORT_ONLY_TASK_TYPES or (
-                    typ == "page_browsed" and not _task_url(task)):
-                # 这类任务没有网页入口（分享 / watch_ads / 无链接的浏览），
-                # 官方客户端就是直接发一次 CgiReportCondition：按次上报，
-                # 每次都必须回读确认进度增长，才继续下一次。
-                rounds = min(need, REPORT_MAX_ROUNDS)
-                sent = 0
-                label = "分享" if typ in SHARE_TASK_TYPES else "上报"
-                for n in range(rounds):
-                    ok, code = client.report_share(medal_id, task)
-                    if not ok:
-                        if not sent:
-                            raise QQError(f"{label}上报被拒绝（code={code}）")
-                        break
-                    sent += 1
-                    if n + 1 >= rounds:
-                        break
-                    time.sleep(SHARE_REPORT_INTERVAL)
-                    refreshed = client.task_list(medal_id)
-                    last_confirmed_tasks = refreshed
-                    current = next((t for t in refreshed
-                                    if _task_identity(t) == _task_identity(task)), None)
-                    if current is None or _task_done(current):
-                        break
-                    if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
-                        raise QQError(f"{label}上报未计入任务进度，已停止继续上报")
-                    task = current
-                action = {"msg": f"已上报 {sent} 次，等待任务进度核对"}
             elif typ == "medal_card_draw_card":
                 client.draw_card(_pool_id(task), allow_existing_chances=allow_card_draw)
             elif typ == "farm_game_plant_fan_flower":
@@ -1071,23 +1044,26 @@ class Task:
         with self.lock:
             if self.running:
                 return False
+            # Capture the selected account before acknowledging this run. The
+            # worker may wait for a refresh while the user switches accounts.
+            config = deepcopy(load_music())
             self.running = True
             self.done = False
             self.logs = []
             self.seq = 0
             self.summary = {}
-        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._run, args=(config,), daemon=True).start()
         return True
 
-    def _run(self):
+    def _run(self, config=None):
         with OPERATION_LOCK:
-            self._run_locked()
+            self._run_locked(config)
 
-    def _run_locked(self):
+    def _run_locked(self, config=None):
         result = {"music": {}}
         done = fail = skipped = 0
         try:
-            mc = load_music()
+            mc = load_music() if config is None else config
             cookie = mc.get("cookie") or ""
             if not mc.get("sign_enable", True):
                 self.log("info", "QQ 音乐签到开关关着，跳过")
@@ -1116,6 +1092,29 @@ class Task:
                     self.log("error", f"QQ 音乐：{exc}")
                     result["music"] = {"ok": False, "msg": str(exc), "at": int(time.time())}
                     fail += 1
+
+            if not mc.get("moneytree_enable", True):
+                self.log("info", "摇钱树普通签到开关关闭，跳过")
+                skipped += 1
+            elif not cookie:
+                self.log("warn", "QQ 音乐还没登录，摇钱树普通签到跳过")
+                skipped += 1
+            else:
+                tree = self._run_moneytree(cookie)
+                result["moneytree"] = tree
+                if tree.get("state") == "claimed" and tree.get("verified") is True:
+                    self.log("success", "摇钱树：普通免费签到到账已核实")
+                    done += 1
+                elif tree.get("state") == "unconfirmed" and tree.get("changed") is True:
+                    self.log("warn", "摇钱树：签到请求已提交但结果未核实；不会重试")
+                    fail += 1
+                elif tree.get("state") == "error":
+                    self.log("warn", f"摇钱树：{tree.get('msg') or '读取或签到失败'}")
+                    fail += 1
+                else:
+                    reason = tree.get("reason") or tree.get("state") or "状态未确认"
+                    self.log("info", f"摇钱树：{reason}，本次未提交签到")
+                    skipped += 1
 
             # 乐迷勋章：逐枚签到，单枚失败不影响其他勋章
             discovered_pools, pool_errors = [], []
@@ -1239,6 +1238,19 @@ class Task:
         return {"ok": fail == 0, "rows": rows, "played": played,
                 "done": done, "fail": fail, "skipped": skipped,
                 "at": int(time.time())}
+
+    def _run_moneytree(self, cookie: str) -> dict:
+        """Run the isolated, verified ordinary money-tree sign-in once."""
+        from modules.qq_tasks.moneytree_actions import (MoneyTreeError,
+                                                         perform_free_sign_in)
+        try:
+            result = perform_free_sign_in(MusicClient(cookie))
+            if not isinstance(result, dict):
+                raise MoneyTreeError("摇钱树返回状态无效")
+            return {**result, "at": int(time.time())}
+        except (QQError, MoneyTreeError) as exc:
+            return {"state": "error", "changed": getattr(exc, "changed", False) is True,
+                    "verified": False, "msg": str(exc), "at": int(time.time())}
 
     def _run_redpack(self, cookie: str, medal_ids: list[str]) -> dict:
         """荣誉榜抢红包：只在有剩余次数时抢可抢红包。"""

@@ -34,11 +34,11 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
   <header>
     <div>
       <h1><span class="dot"></span>AI 工具签到</h1>
-      <div class="sub">Trae CN · Qoder · WorkBuddy · 豆包 · MiniMax · DuMate · LobsterAI · 星驰 API　通过 HTTP 签到，使用本机登录态或保存的网页登录令牌</div>
+      <div class="sub">Trae CN · Qoder · WorkBuddy · 豆包 · MiniMax · DuMate · LobsterAI · 星驰 API　账号在“AI 账号与反代”中添加和管理，签到会处理已启用的账号</div>
     </div>
     <div class="actions">
       <button class="btn-ghost" id="btnKeepalive">续期登录态</button>
-      <a class="btn-ghost" href="/ai-gateway/">反代集合（统一 API Key）</a>
+      <a class="btn-ghost" href="/ai-gateway/">AI 账号与反代</a>
       <button class="btn-ghost" id="btnSave">保存</button>
       <button class="btn-ghost" id="btnDry">预览（不领取）</button>
       <button class="btn-main" id="btnAll">全部签到</button>
@@ -64,8 +64,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
     </div>
     <div class="logs" id="logs"><div class="empty">点上面的「签到」开始</div></div>
     <div class="note">
-      凭据与配置存在 <code id="cfgPath">data/ai_checkin/config.json</code>，星驰多账号凭据在 <code>data/ai_checkin/xingchi_accounts.json</code>，其他客户端账号在 <code>data/ai_checkin/auths</code>，
-      凭据保存在本机，请勿将令牌发送到聊天中；签到日志不记录令牌。
+      AI 平台账号请在“AI 账号与反代”中添加、导入和启停；一键签到只执行已启用账号。旧版签到设置会继续沿用。登录凭据保存在本机，日志不会记录令牌。
     </div>
   </div>
 </div>

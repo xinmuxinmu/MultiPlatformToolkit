@@ -404,14 +404,28 @@ class WorkBuddyProvider:
         reference = Path(os.environ.get("WB_REFERENCE_ACCOUNTS_DIR") or "D:/PythonApps/wb/accounts")
         if reference.is_dir():
             paths.extend(sorted(reference.glob("*.json")))
+        legacy_uids = {}
+        try:
+            from modules.ai_checkin.vendor.platforms import wb_auth
+            for legacy_path in wb_auth.list_account_files():
+                legacy_path = Path(legacy_path)
+                paths.append(legacy_path)
+                stem = legacy_path.stem
+                if stem.startswith("workbuddy-"):
+                    legacy_uids[legacy_path.resolve()] = stem[len("workbuddy-"):].strip()
+        except (ImportError, OSError, ValueError) as exc:
+            # Keep desktop/reference imports usable if the optional legacy
+            # check-in account directory cannot be enumerated.
+            failures = [exc]
+        else:
+            failures = []
         results = {}
-        failures = []
         for path in paths:
             if not path.is_file():
                 continue
             try:
                 body = json.loads(path.read_text(encoding="utf-8-sig"))
-                if not isinstance(body, dict) or body.get("disabled"):
+                if not isinstance(body, dict):
                     continue
                 auth = body.get("auth") if isinstance(body.get("auth"), dict) else body
                 account = body.get("account") if isinstance(body.get("account"), dict) else body
@@ -421,7 +435,8 @@ class WorkBuddyProvider:
                 domain = str(auth.get("domain") or "").lower()
                 if domain and (("workbuddy.ai" in domain) != (self.realm == "intl")):
                     continue
-                uid = _pick(account, "uid", "userId", "user_id")
+                uid = (_pick(account, "uid", "userId", "user_id") or
+                       legacy_uids.get(path.resolve(), ""))
                 if not uid or not auth.get("accessToken"):
                     continue
                 access = self._field(auth.get("accessToken"), path, "auth.accessToken")
@@ -436,8 +451,14 @@ class WorkBuddyProvider:
                               "expires_at": _expiry(auth, access), "uid": uid, "nickname": nickname,
                               "enterprise_id": _pick(account, "enterpriseId", "enterprise_id"), "realm": self.realm}
                 previous = results.get(uid)
+                disabled = bool(body.get("disabled")) or bool(previous and previous.get("enabled") is False)
                 if not previous or credential["expires_at"] > previous["credential"].get("expires_at", 0):
-                    results[uid] = self._account(credential)
+                    imported = self._account(credential)
+                    if disabled:
+                        imported["enabled"] = False
+                    results[uid] = imported
+                elif disabled:
+                    previous["enabled"] = False
             except (OSError, ValueError, GatewayError) as exc:
                 failures.append(exc)
         if not results and failures:

@@ -755,7 +755,26 @@ def read_client_cookies() -> tuple[list[dict], str]:
     return [], reason
 
 
-def _read_client_cookies_live() -> tuple[list[dict], str]:
+def read_client_profiles() -> tuple[list[tuple[str, list[dict]]], str]:
+    """读取所有有有效登录态的桌面 Profile，供账号管理逐个导入。
+
+    加密缓存没有 Profile 身份，只能作为一个旧版账号回退；指定
+    DOUBAO_PROFILE 时绝不回落到其他 Profile 的缓存。
+    """
+    profiles, reason = _read_client_cookies_live(all_profiles=True)
+    if profiles:
+        return profiles, reason
+    if os.environ.get("DOUBAO_PROFILE", "").strip():
+        return [], reason
+    cached, cache_note = _load_cookie_cache()
+    cached = _usable_client_cookies(cached)
+    if _has_auth_session(cached):
+        return [("本机登录态", cached)], cache_note
+    return [], reason
+
+
+def _read_client_cookies_live(*, profile: str | None = None,
+                              all_profiles: bool = False):
     """读取豆包电脑版客户端的登录 Cookie (macOS / Windows 均已实测)。
 
     返回 (cookies, reason): cookies 为空列表时 reason 说明原因。
@@ -773,9 +792,8 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
         return [], "缺少 pycryptodome, 安装: python -m pip install pycryptodome"
 
     # 收集 (Profile 标识, Cookie 库路径, 解密函数) 任务列表。
-    # 多账号机器上各 Profile 各有一个账号, 同名 Cookie 合并注入会互相覆盖、签错账号——
-    # 因此只取「第一个有未过期登录态的 Profile」，跳过仍有跟踪 Cookie 的过期账号；
-    # 可用环境变量 DOUBAO_PROFILE 强制指定。
+    # 多账号机器上各 Profile 各有一个账号，同名 Cookie 合并注入会互相覆盖、签错账号。
+    # 默认签到保持旧行为，只取第一个有效 Profile；账号导入会逐 Profile 读取。
     jobs: list[tuple[str, pathlib.Path, object]] = []
     notes: list[str] = []
     if sys.platform == "darwin":
@@ -807,7 +825,7 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
             return [], ("Windows 客户端凭据不可用: " + ("; ".join(notes) or "无可读 Cookie 库")
                         + " (若客户端为 v20/App-Bound 加密则暂不支持, 请用 login 模式)")
 
-    forced = os.environ.get("DOUBAO_PROFILE", "").strip()
+    forced = str(profile if profile is not None else os.environ.get("DOUBAO_PROFILE", "")).strip()
     if forced:
         matched = [j for j in jobs if j[0].lower() == forced.lower()]
         if matched:
@@ -817,11 +835,10 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
             names = ", ".join(sorted({j[0] for j in jobs}))
             return [], f"DOUBAO_PROFILE={forced} 未匹配 (可用: {names})，未选择其他账号"
 
-    cookies: list[dict] = []
-    used_profile: str | None = None
+    found_profiles: list[tuple[str, list[dict]]] = []
     for label, db, decrypt in jobs:
-        if used_profile is not None:
-            break  # 单账号模式: 第一个有登录态的 Profile 生效, 其余一律不碰
+        if found_profiles and not all_profiles:
+            break  # 兼容旧单账号模式：只取第一个有登录态的 Profile。
         work = None
         try:
             work = pathlib.Path(tempfile.mkdtemp(prefix="doubao-ck-"))
@@ -858,17 +875,19 @@ def _read_client_cookies_live() -> tuple[list[dict], str]:
             })
         profile_cookies = _usable_client_cookies(profile_cookies)
         if _has_auth_session(profile_cookies):
-            cookies = profile_cookies
-            used_profile = label
+            found_profiles.append((label, profile_cookies))
         else:
             notes.append(f"{label}: 没有未过期的登录会话")
-    if not cookies:
+    if not found_profiles:
         base = "客户端没有未过期的登录会话 (客户端可能未登录或登录已过期)"
         if notes:
             base += "; " + "; ".join(notes)
-        return [], base
-    prof = f"; 单账号 Profile「{used_profile}」" if used_profile else ""
-    return cookies, f"解密成功 {len(cookies)} 条{prof}"
+        return ([], base)
+    if all_profiles:
+        names = "、".join(name for name, _cookies in found_profiles)
+        return found_profiles, f"已读取 {len(found_profiles)} 个独立 Profile：{names}"
+    label, cookies = found_profiles[0]
+    return cookies, f"解密成功 {len(cookies)} 条; 单账号 Profile「{label}」"
 
 
 def _usable_client_cookies(cookies: list[dict], *, request_path: str | None = None) -> list[dict]:
@@ -1228,18 +1247,24 @@ def _claim_completed_v3_tasks(tasks: object, campaign_group_code: str, cookie: s
     return {"attempted": len(attempts), **counts, "items": items}
 
 
-def checkin_http(dry: bool = False) -> dict:
-    """Sign in through Doubao HTTP APIs using locally decrypted desktop cookies.
+def checkin_http(dry: bool = False, credential: dict | None = None) -> dict:
+    """Sign in with a selected saved cookie, or use the legacy local profile.
 
     Basic launch supplies the campaign group. V3 detail confirms the daily_signin
     task's checked_in_today state before submission; legacy groups use landing
     info. DailyCheckIn sends that group's scene and requires data.checked_in.
     """
     try:
-        cookies, credential_note = read_client_cookies()
+        if credential is None:
+            cookies, credential_note = read_client_cookies()
+            cookie = _cookie_header(cookies)
+        else:
+            cookie = credential.get("cookies") if isinstance(credential, dict) else ""
+            if not isinstance(cookie, str) or any(char in cookie for char in "\r\n"):
+                cookie = ""
+            credential_note = "使用已保存的豆包账号"
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status": "failed", "message": f"读取豆包客户端凭据失败：{type(exc).__name__}：{exc}"}
-    cookie = _cookie_header(cookies)
     if not cookie:
         return {
             "ok": False,
@@ -1247,7 +1272,7 @@ def checkin_http(dry: bool = False) -> dict:
             "message": f"没有可用于 HTTP 签到的豆包客户端 Cookie：{credential_note}",
         }
     if dry:
-        return {"ok": True, "status": "skipped", "message": "预览：读取本机凭据并通过豆包 HTTP 接口查询签到活动后领取"}
+        return {"ok": True, "status": "skipped", "message": "预览：使用所选登录态通过豆包 HTTP 接口查询签到活动后领取"}
 
     status, basic = _doubao_post("/alice/basic/launch", None, cookie)
     if status == 401 or status == 403:

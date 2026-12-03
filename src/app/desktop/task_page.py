@@ -5,14 +5,15 @@ from copy import deepcopy
 import json
 from urllib.parse import quote
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QEvent, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QMessageBox, QPlainTextEdit, QPushButton,
+    QCheckBox, QComboBox, QHBoxLayout, QMessageBox, QPushButton,
     QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .widgets import JsonTree, secret
+from .log_view import RuntimeLog, chronological_entries
 from .task_components import (
     Card, Fold, KugouLoginDialog, MissionView, NAMES, TaskPicker,
     TaskSettingsEditor, label, overview_data,
@@ -20,10 +21,15 @@ from .task_components import (
 
 
 class TaskPage(QWidget):
+    credentials_refreshed = Signal()
+
     def __init__(self, api, prefix, title, parent=None):
         super().__init__(parent)
         self.api, self.prefix, self.title = api, prefix, title
         self.initialized = self.busy = self.config_loaded = False
+        self._state_request = 0
+        self._account_refresh_pending = False
+        self._pending_account_operations = 0
         self.seq, self._revision = 0, 0
         self.state, self._summary = {}, {}
         self._dirty = self._was_running = False
@@ -75,6 +81,9 @@ class TaskPage(QWidget):
         overview_layout = QVBoxLayout(overview)
         overview_layout.setContentsMargins(0, 12, 0, 0)
         overview_layout.setSpacing(12)
+        self._overview = overview
+        self._overview_layout = overview_layout
+        self._compact_overview = False
         self.account_card = Card()
         self.account_name = label("账号状态", section=True)
         self.account_login = label("读取中…", muted=True)
@@ -86,6 +95,7 @@ class TaskPage(QWidget):
         self.account_card.content.addWidget(self.metrics)
         overview_layout.addWidget(self.account_card)
         split = QSplitter(Qt.Orientation.Horizontal)
+        self.log_splitter = split
         split.setHandleWidth(12)
         self.mission_card = Card("今日任务")
         self.missions = MissionView()
@@ -93,19 +103,28 @@ class TaskPage(QWidget):
         self.overview_notice = label("状态以最近一次平台返回为准。", muted=True)
         self.mission_card.content.addWidget(self.overview_notice)
         log_card = Card("运行日志")
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
+        self.log = RuntimeLog()
         self.log.setPlaceholderText("执行任务后，过程和结果会显示在这里。")
-        self.log.document().setMaximumBlockCount(5000)
         self.log.setMinimumWidth(230)
         log_card.content.addWidget(self.log, 1)
-        split.addWidget(self.mission_card)
+        mission_column = QWidget()
+        self._mission_column_layout = QVBoxLayout(mission_column)
+        self._mission_column_layout.setContentsMargins(0, 0, 0, 0)
+        self._mission_column_layout.setSpacing(12)
+        self._mission_column_layout.addWidget(self.mission_card, 1)
+        self.overview_scroll = QScrollArea()
+        self.overview_scroll.setObjectName("taskOverviewScroll")
+        self.overview_scroll.setWidgetResizable(True)
+        self.overview_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.overview_scroll.setWidget(mission_column)
+        split.addWidget(self.overview_scroll)
         split.addWidget(log_card)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
         split.setSizes([580, 360])
         overview_layout.addWidget(split, 1)
         self.tabs.addTab(overview, "概览")
+        overview.installEventFilter(self)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -123,7 +142,7 @@ class TaskPage(QWidget):
             self.bili_account_selector.setObjectName("biliVipAccountSelector")
             self.bili_account_selector.setMinimumWidth(260)
             self.bili_account_selector.setToolTip(
-                "选择大会员任务使用的 B站登录账号；账号可在 B站聊天记录页添加。")
+                "选择大会员任务使用的 B站登录账号；可在账号与 Cookie 管理中添加，也可复用 B站聊天账号。")
             self.bili_account_selector.currentIndexChanged.connect(self._mark_dirty)
             account_row.addWidget(self.bili_account_selector, 1)
             self.account_settings.content.addLayout(account_row)
@@ -204,6 +223,23 @@ class TaskPage(QWidget):
         self.tabs.addTab(scroll, "设置")
         self.tabs.setCurrentIndex(0)
 
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "_overview", None) and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            # A whole-overview scroll area can hide the log's latest line below
+            # the fold. Keep the log fixed on the right; only the left side
+            # scrolls when nested tabs or a small window reduce available space.
+            compact = watched.width() < 740 or watched.height() < 440
+            if compact != self._compact_overview:
+                self._compact_overview = compact
+                if compact:
+                    self._overview_layout.removeWidget(self.account_card)
+                    self._mission_column_layout.insertWidget(0, self.account_card)
+                else:
+                    self._mission_column_layout.removeWidget(self.account_card)
+                    self._overview_layout.insertWidget(0, self.account_card)
+                self.account_card.show()
+        return super().eventFilter(watched, event)
+
     @staticmethod
     def add_button(layout, text, callback):
         button = QPushButton(text)
@@ -213,8 +249,8 @@ class TaskPage(QWidget):
         return button
 
     def _login_hint(self):
-        if self.prefix == "/ai-checkin": return "推荐点击“常用浏览器登录”，完成官网验证后用“导入登录账号”添加账号；也可尝试“独立窗口登录”自动读取登录态。每次添加一个账号，一键签到处理所有启用账号。未添加账号时可使用下方手动 Token；添加后以账号列表为准。其他桌面平台读取本机登录态。"
-        if self.prefix == "/bili-vip": return "大会员任务可复用 B站聊天页中的登录账号，也可在设置中使用手动 Cookie。多个 B站账号可在 B站聊天记录页登录添加。"
+        if self.prefix == "/ai-checkin": return "在“AI 账号与反代”中扫码添加账号，或导入桌面客户端登录态；一键签到会处理各平台已启用的账号。已有账号时，签到以账号管理中的启用状态为准；旧版登录配置仍可继续使用。"
+        if self.prefix == "/bili-vip": return "在“账号与 Cookie 管理”中添加或切换 B站账号，也可复用 B站聊天账号。多个账号可分别保存和选择；手动粘贴的 Cookie 会保存到当前账号。"
         if self.prefix == "/kugou": return "App 扫码用于听歌与广告任务；勋章需另存网页登录态。两种登录态分别保留。"
         if self.prefix == "/signin": return "选择本次要签到的平台。微博和吾爱支持浏览器登录，贴吧可在下方手动填写 Cookie。"
         if self.prefix == "/heybox": return "直接输入手机号接收短信并登录。仅遇到人机验证时打开验证页，通过后自动继续。"
@@ -239,10 +275,60 @@ class TaskPage(QWidget):
         self.refresh()
 
     def refresh(self, *, merge_login=False):
-        self.api.get(self.prefix + "/api/state", lambda state: self.loaded(state, merge_login=merge_login))
+        self._state_request += 1
+        request = self._state_request
+        merge_login = merge_login or self._account_refresh_pending
+        received = [False]
+
+        def loaded(state):
+            if request != self._state_request:
+                return
+            received[0] = True
+            account_refresh = self._account_refresh_pending
+            self._account_refresh_pending = False
+            self.loaded(state, merge_login=merge_login)
+            if account_refresh:
+                self.save_button.setEnabled(True)
+            if merge_login:
+                self.credentials_refreshed.emit()
+
+        def finished():
+            if request == self._state_request and not received[0] and self._account_refresh_pending:
+                self.status.setText("当前账号读取失败，请点“刷新”后再保存或执行任务。")
+
+        self.api.get(self.prefix + "/api/state", loaded, done=finished)
+
+    def refresh_accounts(self):
+        if self.prefix not in ("/qq", "/netease-fans", "/kugou", "/bili-vip", "/signin", "/heybox"):
+            return
+        self._account_refresh_pending = True
+        self.status.setText("正在读取当前账号，其他任务设置会保留…")
+        self.save_button.setEnabled(False)
+        self.run_button.setEnabled(False)
+        self._update_concept_sign_controls()
+        self.refresh(merge_login=True)
+
+    def has_pending_account_operation(self):
+        return self._pending_account_operations > 0
+
+    def _begin_account_operation(self):
+        tracked = self.prefix in ("/qq", "/netease-fans", "/kugou", "/bili-vip", "/signin", "/heybox")
+        if tracked:
+            self._pending_account_operations += 1
+        finished = False
+
+        def finish():
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            if tracked:
+                self._pending_account_operations -= 1
+
+        return finish
 
     def refresh_platform(self):
-        if not self.config_loaded or self.prefix in ("/signin", "/ai-checkin"):
+        if not self.config_loaded or self._account_refresh_pending or self.prefix in ("/signin", "/ai-checkin"):
             self.refresh()
             return
         self.status.setText("正在刷新平台状态…")
@@ -346,7 +432,7 @@ class TaskPage(QWidget):
                 elif self._bili_accounts:
                     data["login"] = "所选 B站账号暂不可用，请重新选择。"
                 else:
-                    data["login"] = "请先到 B站聊天记录页登录 B站账号。"
+                    data["login"] = "请在“账号与 Cookie 管理”中添加 B站账号，或先登录 B站聊天账号。"
         if self.prefix == "/bili-vip":
             self._update_bili_account_source_controls()
         self.account_name.setText(str(data["account"]))
@@ -398,9 +484,11 @@ class TaskPage(QWidget):
             if chat_selected else
             "当前使用账号管理中的 B站账号；要改用聊天页登录态，请在上方切换登录态来源。"
             if source == "account_center" else
-            "当前使用手动填写的 Cookie；B站聊天账号选择会保留，切回对应来源时可继续使用。")
+            "手动粘贴的 Cookie 会保存到账号管理中的当前 B站账号；切换账号后任务会使用新账号。")
 
     def current_config(self):
+        if self._account_refresh_pending:
+            raise ValueError("当前账号仍在读取，请稍候；读取失败时请点“刷新”重试。")
         if not self.config_loaded:
             raise ValueError("设置仍在读取，请稍候。")
         config = self.settings.value()
@@ -415,7 +503,7 @@ class TaskPage(QWidget):
             config = self.current_config()
         except ValueError as exc:
             QMessageBox.warning(self, "设置需要检查", str(exc))
-            return
+            return False
         revision = self._revision
         body = {"music": config} if self.prefix == "/qq" else config
         if self.prefix == "/ai-checkin":
@@ -425,6 +513,7 @@ class TaskPage(QWidget):
                 if str(config.get(key) or "").strip() == str(self.settings.config.get(key) or "").strip():
                     body.pop(key, None)
         succeeded = [False]
+        finish_account_operation = self._begin_account_operation()
         self.status.setText("正在保存…")
         self.save_button.setEnabled(False)
         def saved(result):
@@ -441,22 +530,30 @@ class TaskPage(QWidget):
             self.status.setText("设置已保存。" if not self._dirty else "已保存提交时的设置，后续改动仍待保存。")
             if callable(after): after(config)
         def finished():
-            self.save_button.setEnabled(True)
+            finish_account_operation()
+            self.save_button.setEnabled(not self._account_refresh_pending)
             if not succeeded[0]: self.status.setText("保存未完成，改动已保留，请重试。")
         self.api.post(self.prefix + "/api/save", saved, body=body, done=finished)
+        return True
 
     def run(self, dry=False):
+        if self.has_pending_account_operation():
+            self.status.setText("正在保存设置或启动任务，请稍候。")
+            return False
+        if self.state.get("running"):
+            self.status.setText("任务正在执行中，请等待本轮结束。")
+            return False
         if self._concept_sign_pending:
             self.status.setText("概念版签到正在执行，请稍候。")
-            return
+            return False
         if self.prefix == "/ai-checkin" and self._login_pending:
             self.status.setText("星驰正在登录，请完成或取消登录后再执行签到。")
-            return
+            return False
         if self.prefix == "/heybox" and not self.state.get("app_logged_in"):
             self.tabs.setCurrentIndex(1)
             self.heybox_login_form.phone.setFocus()
             self.status.setText("请先在下方输入手机号和短信验证码，登录并验证任务后再执行。")
-            return
+            return False
         def saved(config):
             body = {}
             if self.prefix == "/ai-checkin":
@@ -471,15 +568,18 @@ class TaskPage(QWidget):
                     return
             self.run_button.setEnabled(False)
             started = [False]
+            finish_account_operation = self._begin_account_operation()
             def accepted(data):
+                finish_account_operation()
                 started[0] = True
                 self._run_started(data)
             def finished():
+                finish_account_operation()
                 if not started[0]:
                     self.run_button.setEnabled(self.config_loaded)
                     self.status.setText("任务未启动，请检查登录状态后重试。")
             self.api.post(self.prefix + "/api/run", accepted, body=body, done=finished)
-        self.save(after=saved)
+        return self.save(after=saved)
 
     def _run_started(self, data):
         self.seq = 0
@@ -495,7 +595,7 @@ class TaskPage(QWidget):
     def concept_sign(self):
         if self.prefix != "/kugou" or self._concept_sign_pending:
             return
-        if not self.config_loaded:
+        if not self.config_loaded or self._account_refresh_pending:
             self.status.setText("请先等待设置读取完成。")
             return
         if self.state.get("running"):
@@ -538,10 +638,10 @@ class TaskPage(QWidget):
             return
         running = bool(self.state.get("running"))
         self.concept_login_button.setEnabled(
-            self.config_loaded and not running and not self._concept_sign_pending)
+            self.config_loaded and not self._account_refresh_pending and not running and not self._concept_sign_pending)
         self.concept_sign_button.setEnabled(
-            self.config_loaded and not running and not self._concept_sign_pending)
-        if self._concept_sign_pending:
+            self.config_loaded and not self._account_refresh_pending and not running and not self._concept_sign_pending)
+        if self._concept_sign_pending or self._account_refresh_pending:
             self.run_button.setEnabled(False)
         elif not running:
             self.run_button.setEnabled(self.config_loaded)
@@ -750,10 +850,9 @@ class TaskPage(QWidget):
                                 if self.config_loaded else "standard")
         dialog = KugouLoginDialog(self.api, platform, self)
         def login_saved():
+            self.refresh_accounts()
             if platform in {"concept_sign", "concept"}:
                 self.status.setText("概念版签到接口验证通过，专用登录态已保存，可以重试签到。")
-            else:
-                self.refresh(merge_login=True)
         dialog.saved.connect(login_saved)
         dialog.unverified.connect(lambda message: self.status.setText(message))
         self._dialogs.append(dialog)
@@ -809,18 +908,25 @@ class TaskPage(QWidget):
         if restarted:
             self.seq = 0
             self.log.clear()
-        for line in data.get("logs", []):
+        previous_seq = self.seq
+        entries = chronological_entries(data.get("logs", []))
+        for line in entries:
             if isinstance(line, str):
                 self.log.appendPlainText(line)
             else:
+                line_seq = int(line.get("id") or line.get("seq") or 0)
+                if line_seq and line_seq <= previous_seq:
+                    continue
                 stamp = line.get("time") or line.get("at") or line.get("t") or ""
                 message = line.get("text") or line.get("message") or line.get("msg") or line.get("m") or json.dumps(line, ensure_ascii=False)
                 self.log.appendPlainText(f"{stamp} {message}".strip())
-                self.seq = max(self.seq, int(line.get("id") or line.get("seq") or 0))
-        self.seq = 0 if restarted else max(self.seq, new_seq)
+                self.seq = max(self.seq, line_seq)
+        # An old cursor sent to a restarted service can yield no rows despite
+        # the new service already having logs. Fetch that history from zero.
+        self.seq = 0 if restarted and not entries else max(self.seq, new_seq)
         running = bool(data.get("running", False))
         self.state["running"] = running
-        self.run_button.setEnabled(not running and self.config_loaded)
+        self.run_button.setEnabled(not running and self.config_loaded and not self._account_refresh_pending)
         self._update_concept_sign_controls()
         if running:
             self._was_running = True

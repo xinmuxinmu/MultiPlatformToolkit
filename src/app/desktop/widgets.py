@@ -16,6 +16,7 @@ LABELS = {
     "auto_all_free": "自动执行全部已支持的免费任务", "schedule_enabled": "启用每日定时执行",
     "schedule_time": "执行时间（北京时间）",
     "card_draw_enable": "允许使用已有普通抽卡次数",
+    "moneytree_enable": "摇钱树普通免费签到",
     "lottery_enable": "乐迷抽抽乐（用已有抽奖球）",
     "family_enable": "家族周荣誉值奖励",
     "family_id": "家族 ID（家族页链接里的 family_id）",

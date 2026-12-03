@@ -182,15 +182,87 @@ class TraeProvider:
         user_id = str(adapter.user_id or claims.get("user_id") or claims.get("uid") or "").strip()
         return {"access_token": token, "device_id": str(adapter.device_id or ""),
                 "machine_id": str(getattr(adapter, "machine_id", "") or ""),
-                "user_id": user_id, "api_host": str(adapter.host or ORIGIN)}
+                "user_id": user_id, "api_host": str(adapter.host or ORIGIN),
+                "refresh_token": str(getattr(adapter, "refresh_token", "") or ""),
+                "private_key_pem": str(getattr(adapter, "device_key_pem", "") or ""),
+                "public_key_pem": str(getattr(adapter, "device_pub_pem", "") or "")}
+
+    @staticmethod
+    def _credential_from_auth_file(path, label="Trae CN 账号"):
+        import importlib
+        _checkin_adapter()
+        auth_store = importlib.import_module("platforms.trae_auth")
+        data = auth_store.load_account(str(path))
+        auth = data.get("auth") or {}
+        account = data.get("account") or {}
+        token = str(auth.get("accessToken") or "").strip()
+        if not token:
+            raise GatewayError("Trae CN 账号缺少访问令牌", 401, "invalid_credential")
+        credential = {
+            "access_token": token,
+            "refresh_token": str(auth.get("refreshToken") or ""),
+            "expires_at": auth.get("expiresAt") or 0,
+            "device_id": str(auth.get("deviceId") or ""),
+            "machine_id": str(auth.get("machineId") or ""),
+            "private_key_pem": str(auth.get("privateKeyPem") or ""),
+            "public_key_pem": str(auth.get("publicKeyPem") or ""),
+            "user_id": str(account.get("uid") or ""),
+            "api_host": str(auth.get("apiHost") or ORIGIN),
+        }
+        external_id = credential["user_id"] or _token_payload(token).get("sub")
+        if not external_id:
+            raise GatewayError("Trae CN 登录态缺少账号标识，无法导入", 502, "invalid_identity")
+        display = str(account.get("nickname") or label)
+        return {"credential": credential, "external_id": str(external_id), "label": display}
 
     def import_local(self):
+        # Existing Trae account files are already independent sessions. Import
+        # them into the encrypted account manager so its enable/delete controls
+        # also govern scheduled check-ins.
+        try:
+            import importlib
+            auth_store = importlib.import_module("platforms.trae_auth")
+            rows = []
+            stored = auth_store.list_accounts()
+            for item in stored:
+                try:
+                    row = self._credential_from_auth_file(item["path"], item.get("label") or "Trae CN 账号")
+                    row["enabled"] = not bool(item.get("disabled"))
+                    rows.append(row)
+                except Exception:
+                    continue
+            if rows:
+                return rows
+            # Existing auth files are authoritative even when all are disabled
+            # or unreadable; never replace them with whichever desktop session
+            # happens to be active.
+            if stored:
+                return []
+        except Exception:
+            pass
         credential = self._credential_from_desktop()
         external_id = credential.get("user_id") or _token_payload(credential["access_token"]).get("sub")
         if not external_id:
             raise GatewayError("Trae CN 登录态缺少账号标识，无法导入", 502, "invalid_identity")
         return [{"credential": credential, "external_id": str(external_id),
                  "label": "Trae CN 账号"}]
+
+    @staticmethod
+    def checkin(credential, dry=False):
+        adapter_cls = _checkin_adapter()
+        label = str((credential or {}).get("label") or "Trae CN 账号")
+        adapter = adapter_cls(dry=dry, account={"label": label, "credential": credential})
+        result = adapter.run()
+        # Trae rotates the refresh token after a successful device-proof renewal.
+        refreshed = {
+            "access_token": adapter.token, "refresh_token": adapter.refresh_token,
+            "device_id": adapter.device_id, "machine_id": adapter.machine_id,
+            "private_key_pem": adapter.device_key_pem,
+            "public_key_pem": adapter.device_pub_pem, "api_host": adapter.host,
+        }
+        credential.update({key: value for key, value in refreshed.items() if value})
+        return {"status": result.get("status", "failed"),
+                "message": str(result.get("message") or "未知结果")}
 
     def models(self, credential):
         return [{"id": row["id"]} for row in self._fetch_models(credential)]

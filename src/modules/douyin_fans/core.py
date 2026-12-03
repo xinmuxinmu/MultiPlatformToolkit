@@ -149,6 +149,7 @@ def save_config(value):
         if _BUSY:
             raise ValueError("正在执行任务，请结束后再保存配置")
         config = load_config()
+        previous_qishui_session_file = config.get("qishui_session_file", "")
         if "qishui_execution_enabled" in value:
             config["qishui_execution_enabled"] = value["qishui_execution_enabled"]
         if "provider" in value:
@@ -180,6 +181,12 @@ def save_config(value):
                     raise ValueError("汽水目标 ID 只能包含数字")
                 config[field] = item
         _write_json(HOME / "config.json", config)
+        if config.get("provider") == "qishui":
+            from .qishui_accounts import sync_active_session
+
+            sync_active_session(HOME, config.get("qishui_session_file", ""),
+                                legacy=(config.get("qishui_session_file", "")
+                                        == previous_qishui_session_file))
         return config
 
 
@@ -515,8 +522,14 @@ def state():
                 if task.get("source") == "official_http_snapshot":
                     task.update(status="服务端日期未确认 · " + str(task.get("status") or "待复查"),
                                 can_auto_checkin=False)
+    if config.get("provider") == "qishui":
+        from .qishui_accounts import list_accounts as qishui_accounts
+
+        account_state = qishui_accounts(HOME, config.get("qishui_session_file", ""))
+    else:
+        account_state = shared_accounts()
     return {"ok": True, "config": config,
-            "accounts": {"active": "", "accounts": []} if config.get("provider") == "qishui" else shared_accounts(),
+            "accounts": account_state,
             "running": busy,
             "effective_account_id": effective["account_id"],
             "reference": {"source": "user_screenshot", "circle": "封茗囧菌的圈子", "fans_at_capture": 1095,

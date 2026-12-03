@@ -65,6 +65,17 @@ def message_key(message: dict):
     return (message.get("ts") or 0, str(message.get("id") or ""))
 
 
+def message_direction(sender_uid, me_uid) -> str:
+    """Resolve direction only when both platform identities are known.
+
+    An empty value keeps system messages and incomplete identity data neutral.
+    """
+    sender, owner = str(sender_uid or "").strip(), str(me_uid or "").strip()
+    if not sender or not owner:
+        return ""
+    return "outgoing" if sender == owner else "incoming"
+
+
 def merge_messages(new: list[dict], old: list[dict] | None = None) -> list[dict]:
     by_id = {str(item.get("id")): dict(item) for item in (old or [])}
     by_id.update({str(item.get("id")): item for item in new})

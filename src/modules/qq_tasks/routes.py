@@ -5,7 +5,7 @@ import time
 from fastapi import APIRouter, Body
 from fastapi.responses import FileResponse, JSONResponse
 
-from modules.qq_tasks import core, scheduler
+from modules.qq_tasks import core, music_promotion, scheduler
 
 UI_PATH = Path(__file__).resolve().parents[2] / "web_ui" / "modules" / "qq_tasks" / "ui.html"
 
@@ -72,14 +72,28 @@ def refresh():
                             status_code=409)
     try:
         medal = core.refresh_medals(cfg["cookie"])
+        client = None
         try:
-            sign = core.MusicClient(cfg["cookie"]).sign_status()
+            client = core.MusicClient(cfg["cookie"])
+            sign = client.sign_status()
         except core.QQError as exc:
             sign = {"error": str(exc)}
+        if client is None:
+            promotion = {"error": "音乐推历史查询未进行：登录参数无效",
+                         "request_succeeded": False, "reward_verified": False}
+        else:
+            try:
+                promotion = music_promotion.get_user_free_light_history(client)
+            except music_promotion.MusicPromotionError as exc:
+                promotion = {"error": str(exc), "request_succeeded": False,
+                             "reward_verified": False}
+        promotion["at"] = int(time.time())
         sign["at"] = int(time.time())
         core.save_state({**core.load_state(), "medal": medal, "sign": sign,
+                         "music_promotion": promotion,
                          "fetched_at": int(time.time())})
-        return {"ok": True, "medal": medal, "sign": sign}
+        return {"ok": True, "medal": medal, "sign": sign,
+                "music_promotion": promotion}
     except core.QQError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001

@@ -16,7 +16,9 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from modules.ai_gateway.base import GatewayError
+from modules.ai_gateway.core import Gateway
 from modules.ai_gateway.providers.workbuddy import WorkBuddyProvider, WorkBuddyAIProvider
+from modules.ai_gateway.store import AccountStore
 
 
 class WorkBuddyGatewayTests(unittest.TestCase):
@@ -227,6 +229,71 @@ class WorkBuddyGatewayTests(unittest.TestCase):
             self.assertEqual([x["external_id"] for x in cn], ["cn-user"])
             self.assertEqual([x["external_id"] for x in intl], ["intl-user"])
             self.assertEqual(before, {p.name: p.read_bytes() for p in reference.iterdir()})
+
+    def test_legacy_checkin_accounts_migrate_with_disabled_status_and_realm_filter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / "auths"
+            legacy.mkdir()
+            reference = root / "reference"
+            reference.mkdir()
+            records = {
+                "workbuddy-cn-disabled.json": {
+                    "auth": {"accessToken": "cn-private-token",
+                             "refreshToken": "cn-refresh",
+                             "expiresAt": 2_000_000_000,
+                             "domain": "www.workbuddy.cn"},
+                    "account": {"uid": "legacy-cn", "nickname": "CN User"},
+                    "disabled": True,
+                },
+                "workbuddy-intl-enabled.json": {
+                    "auth": {"accessToken": "intl-private-token",
+                             "refreshToken": "intl-refresh",
+                             "expiresAt": 2_000_000_000,
+                             "domain": "www.workbuddy.ai"},
+                    "account": {"uid": "legacy-intl", "nickname": "Intl User"},
+                    "disabled": False,
+                },
+            }
+            for name, payload in records.items():
+                (legacy / name).write_text(json.dumps(payload), encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"LOCALAPPDATA": folder,
+                                        "WB_REFERENCE_ACCOUNTS_DIR": str(reference),
+                                        "WB_AUTHS_DIR": str(legacy)}),
+                patch.object(Path, "home", return_value=root),
+            ):
+                cn = self.provider(lambda r: self.fail("unexpected network")).import_local()
+                intl = self.provider(lambda r: self.fail("unexpected network"),
+                                     WorkBuddyAIProvider).import_local()
+
+        self.assertEqual([row["external_id"] for row in cn], ["legacy-cn"])
+        self.assertFalse(cn[0]["enabled"])
+        self.assertEqual(cn[0]["credential"]["access_token"], "cn-private-token")
+        self.assertEqual([row["external_id"] for row in intl], ["legacy-intl"])
+        self.assertNotIn("cn-private-token", cn[0]["label"])
+        self.assertNotIn("intl-private-token", intl[0]["label"])
+
+    def test_gateway_import_preserves_legacy_disabled_status_in_vault(self):
+        class LegacyProvider:
+            id = "workbuddy"
+            name = "WorkBuddy"
+            capabilities = {"local_import": True}
+
+            def import_local(self):
+                return [{"credential": {"access_token": "private-token"},
+                         "external_id": "legacy-user", "label": "Legacy User",
+                         "enabled": False}]
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = AccountStore(Path(folder) / "accounts.json")
+            gateway = Gateway(store=store, providers={"workbuddy": LegacyProvider()}, usage=object())
+            with patch("modules.ai_gateway.store.seal", return_value="sealed"):
+                imported = gateway.import_local("workbuddy")
+            self.assertTrue(store.was_managed("workbuddy"))
+
+        self.assertEqual(imported["count"], 1)
+        self.assertFalse(imported["accounts"][0]["enabled"])
 
     def test_already_signed_skips_claim_and_business_idempotency_is_success(self):
         paths = []

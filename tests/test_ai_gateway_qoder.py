@@ -33,6 +33,16 @@ class FakeHttp:
 
 
 class QoderGatewayTests(unittest.TestCase):
+    def test_qoder_imported_account_uses_existing_signin_flow(self):
+        provider = QoderProvider()
+        self.assertTrue(provider.capabilities["checkin"])
+        expected = {"ok": True, "status": "already", "message": "今日已签到"}
+        with patch("modules.ai_checkin.core._qoder_flow", return_value=expected) as flow:
+            result = provider.checkin({"access_token": "account-token",
+                                       "base_url": "https://openapi.qoder.sh"})
+        flow.assert_called_once_with("https://openapi.qoder.sh", "account-token", "", False)
+        self.assertEqual(result, {"status": "already", "message": "今日已签到"})
+
     def test_import_local_resolves_userinfo_and_keeps_device_headers(self):
         http = FakeHttp(Response({"id": "u-1", "name": "Alice", "email": "a@example.com"}))
         provider = QoderProvider(http=http)

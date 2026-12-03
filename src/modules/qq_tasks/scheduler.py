@@ -130,7 +130,8 @@ class DailyScheduler:
             validate_config(config)
             if not config.get("schedule_enabled", False) or not config.get("cookie"):
                 return False
-            if not any(config.get(key, True) for key in ("sign_enable", "medal_enable", "card_pool_enable")):
+            if not any(config.get(key, True) for key in
+                       ("sign_enable", "medal_enable", "card_pool_enable", "moneytree_enable")):
                 return False
             current = _beijing(now or self._clock())
             hhmm = config.get("schedule_time", DEFAULT_TIME)

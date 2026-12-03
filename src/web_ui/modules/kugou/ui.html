@@ -73,6 +73,15 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       <div id="medalBody"><div class="empty">刷新后显示守护值和任务</div></div>
     </div>
 
+    <div class="card" id="activityCard">
+      <div class="panel-head">
+        <span class="t">福利活动</span>
+        <span class="s" id="activityStat">—</span>
+      </div>
+      <div id="activityBody"><div class="empty">刷新后显示刮刮乐和福利盲盒状态</div></div>
+      <div class="note">刮刮乐随“自动执行全部免费任务”运行，每次最多刮 1 次；福利盲盒目前只有进度读取接口，广告完成与开盒需酷狗客户端的真实流程。</div>
+    </div>
+
     <div class="card">
       <div class="panel-head">
         <span class="t">运行日志</span>
@@ -151,8 +160,8 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
         <label class="switch"><input type="checkbox" id="medal_tasks_enable"><span></span></label>
       </div>
       <div class="field">
-        <label>全自动非付费</label>
-        <input type="text" class="grow" value="自动尝试全部非购买/付费任务" disabled
+        <label>自动执行全部免费任务</label>
+        <input type="text" class="grow" value="含勋章页免费任务和刮刮乐；不含付费任务" disabled
                style="border:0;background:transparent;color:#94a3b8;padding-left:0">
         <label class="switch"><input type="checkbox" id="auto_all_nonpaid"><span></span></label>
       </div>
@@ -177,8 +186,8 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
           <button class="btn-ghost btn-sm" id="btnLoadTasks">刷新任务列表</button>
         </div>
       </div>
-      <div class="note">默认「全自动非付费」会完成所有非购买任务（看视频、播放、答题、刮刮乐、下载等走真实上报接口）；
-        购买、付费、金币兑换类永不自动执行。接口变更时会跳过并记录日志，不影响其他任务。</div>
+      <div class="note">开启后自动执行已支持的免费勋章任务和刮刮乐；购买、付费、金币兑换任务不会执行。
+        福利盲盒广告仍需酷狗客户端的真实广告回调，当前只显示进度，不伪造完成。</div>
       <div id="taskPick"><div class="empty">先登录并刷新状态，拿到任务列表后在这里勾选</div></div>
     </div>
 
@@ -393,6 +402,40 @@ function renderMedal(s){
     ${rows}`;
 }
 
+function renderActivities(s){
+  const box = $('activityBody'), stat = $('activityStat');
+  const activities = (s && s.activities) || {};
+  const scratch = activities.scratch_card || {};
+  const welfare = activities.welfare_box || {};
+  const rows = [];
+  if (scratch.error){
+    rows.push('<div class="mission"><div class="m-body"><div class="m-title">刮刮乐</div><div class="m-desc">' + esc(scratch.error) + '</div></div><span class="badge wait">不可用</span></div>');
+  } else {
+    const chances = Number(scratch.chance_num || 0);
+    rows.push('<div class="mission"><div class="m-body"><div class="m-title">刮刮乐</div><div class="m-desc">剩余免费次数：' + chances + '</div></div><span class="badge ' + (chances > 0 ? 'wait' : 'ok') + '">' + (chances > 0 ? '可刮' : '暂无次数') + '</span></div>');
+    (scratch.tasks || []).forEach(t => {
+      const pending = t.task_id === 'fans_task_finish' && Number(t.task_status) === 2;
+      const title = t.task_id === 'fans_task_finish' && pending ? '完成乐迷任务（可领取）' : (t.name || t.task_id);
+      const badge = pending ? '待领取' : Number(t.task_status) === 1 ? '已领取' : '进行中';
+      const css = pending || Number(t.task_status) === 1 ? 'ok' : 'wait';
+      rows.push('<div class="mission"><div class="m-body"><div class="m-title">' + esc(title) + '</div><div class="m-desc">' + Number(t.finish || 0) + '/' + Number(t.need || 0) + '</div></div><span class="badge ' + css + '">' + badge + '</span></div>');
+    });
+  }
+  if (welfare.error){
+    rows.push('<div class="mission"><div class="m-body"><div class="m-title">福利盲盒</div><div class="m-desc">' + esc(welfare.error) + '</div></div><span class="badge wait">不可用</span></div>');
+  } else if ((welfare.tasks || []).length){
+    welfare.tasks.forEach(t => {
+      const done = Number(t.need || 0) > 0 && Number(t.finish || 0) >= Number(t.need || 0);
+      rows.push('<div class="mission"><div class="m-body"><div class="m-title">福利盲盒 · ' + esc(t.name || t.task_id) + '</div><div class="m-desc">' + Number(t.finish || 0) + '/' + Number(t.need || 0) + '；自动化当前仅能读取进度，需酷狗客户端完成真实广告流程</div></div><span class="badge ' + (done ? 'ok' : 'wait') + '">' + (done ? '已完成' : '需客户端') + '</span></div>');
+    });
+  } else {
+    rows.push('<div class="mission"><div class="m-body"><div class="m-title">福利盲盒</div><div class="m-desc">接口没有返回可执行任务；当前仅支持读取状态</div></div><span class="badge wait">仅查看</span></div>');
+  }
+  const chances = Number(scratch.chance_num || 0);
+  stat.textContent = scratch.error ? '状态读取失败' : '刮奖次数 ' + chances;
+  box.innerHTML = rows.join('');
+}
+
 function renderTaskPick(tasks){
   const box = $('taskPick');
   if (!box) return;
@@ -459,6 +502,7 @@ function applyState(s){
   renderHero(s);
   renderMissions(s);
   renderMedal(s);
+  renderActivities(s);
   renderTaskPick((s.medal || {}).tasks || []);
   renderTeam(s);
   if ((state.config || {}).auto_all_nonpaid !== false){

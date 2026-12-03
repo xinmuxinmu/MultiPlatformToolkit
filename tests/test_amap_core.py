@@ -133,6 +133,10 @@ class AmapRouteTests(unittest.TestCase):
         self.service = Mock()
         self.service.state.return_value = {"ok": True, "activity": {}}
         self.service.refresh.return_value = {"ok": True, "activity": {"name": "活动"}}
+        for name in ("run", "login_start", "login_poll", "login_cancel", "check_login",
+                     "logout", "configure_automation", "list_accounts",
+                     "activate_account", "remove_account"):
+            getattr(self.service, name).return_value = {"ok": True}
         self.patcher = patch.object(core, "SERVICE", self.service)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
@@ -146,7 +150,55 @@ class AmapRouteTests(unittest.TestCase):
         self.service.refresh.assert_not_called()
         self.assertEqual(self.client.post("/amap/api/refresh", json={}).status_code, 200)
         self.service.refresh.assert_called_once_with()
-        self.assertEqual(self.client.post("/amap/api/run", json={}).status_code, 404)
+        self.assertEqual(self.client.post("/amap/api/run", json={}).status_code, 200)
+        self.service.run.assert_called_once_with()
+
+    def test_empty_body_login_and_run_routes_reject_identity_injection(self):
+        names = {"login/start": "login_start", "login/check": "check_login",
+                 "logout": "logout", "run": "run"}
+        for path, name in names.items():
+            operation = getattr(self.service, name)
+            for body in ({"uid": SECRET}, {"cookies": []}, [], "text", False):
+                response = self.client.post("/amap/api/" + path, json=body)
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn(SECRET, response.text)
+            operation.assert_not_called()
+            self.assertEqual(self.client.post("/amap/api/" + path, json={}).status_code, 200)
+            operation.assert_called_once_with()
+
+    def test_attempt_routes_accept_only_local_opaque_id(self):
+        for path, name in (("poll", "login_poll"), ("cancel", "login_cancel")):
+            operation = getattr(self.service, name)
+            for body in ({}, {"login_id": SECRET}, {"login_id": "a" * 32, "uid": SECRET},
+                         {"login_id": None}, []):
+                self.assertEqual(self.client.post("/amap/api/login/" + path, json=body).status_code, 400)
+            operation.assert_not_called()
+            self.assertEqual(self.client.post("/amap/api/login/" + path, json={"login_id": "a" * 32}).status_code, 200)
+            operation.assert_called_once_with("a" * 32)
+
+    def test_automation_route_does_not_translate_or_add_caller_fields(self):
+        body = {"enabled": True, "time": "09:45"}
+        self.assertEqual(self.client.post("/amap/api/automation", json=body).status_code, 200)
+        self.service.configure_automation.assert_called_once_with(body)
+
+    def test_account_routes_only_accept_opaque_ids_and_empty_switch_body(self):
+        account_id = "a" * 64
+        self.service.list_accounts.return_value = {"ok": True, "active_id": account_id,
+                                                   "accounts": [{"id": account_id,
+                                                                   "masked_id": "****4321"}]}
+        self.assertEqual(self.client.get("/amap/api/accounts").json(),
+                         self.service.list_accounts.return_value)
+        self.service.list_accounts.assert_called_once_with()
+        for body in ({"uid": SECRET}, [], "text"):
+            response = self.client.post(f"/amap/api/accounts/{account_id}/active", json=body)
+            self.assertEqual(response.status_code, 400)
+        self.service.activate_account.assert_not_called()
+        self.assertEqual(self.client.post(f"/amap/api/accounts/{account_id}/active", json={}).status_code, 200)
+        self.service.activate_account.assert_called_once_with(account_id)
+        self.assertEqual(self.client.delete("/amap/api/accounts/not-an-id").status_code, 400)
+        self.service.remove_account.assert_not_called()
+        self.assertEqual(self.client.delete(f"/amap/api/accounts/{account_id}").status_code, 200)
+        self.service.remove_account.assert_called_once_with(account_id)
 
     def test_non_object_or_missing_body_never_refreshes(self):
         for body in ([], None, "text", 7, False):

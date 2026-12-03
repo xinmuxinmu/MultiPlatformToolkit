@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -18,19 +19,45 @@ ERROR_MESSAGES = {
 }
 
 
-def run_checkin(executable: Path, timeout: int = 30) -> dict:
-    """桥接只返回签到结果；凭据不经命令行、不回传 Python、不落盘。"""
+def run_checkin(executable: Path, timeout: int = 30, config_blob: str | None = None) -> dict:
+    """Run the bridge; an optional encrypted client blob travels over stdin only."""
+    payload = {"client_config_blob": config_blob} if config_blob else None
+    return _run_bridge(executable, operation="checkin", timeout=timeout, payload=payload)
+
+
+def import_current_account(executable: Path, timeout: int = 30) -> dict:
+    """Read the current client's opaque config blob for encrypted local storage."""
+    result = _run_bridge(executable, operation="import", timeout=timeout)
+    if not result.get("ok"):
+        return result
+    blob = result.get("config_blob")
+    fingerprint = result.get("fingerprint")
+    if (not isinstance(blob, str) or not blob or len(blob) > 128 * 1024
+            or not isinstance(fingerprint, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)):
+        return {"ok": False, "message": "StarSky 返回的登录态无法识别，未保存"}
+    # This return value is consumed only by the route, which seals it with
+    # current-user DPAPI before writing. It must never be returned to a client.
+    return {"ok": True, "config_blob": blob, "fingerprint": fingerprint}
+
+
+def _run_bridge(executable: Path, *, operation: str, timeout: int = 30, payload=None) -> dict:
     windows_dir = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     powershell = windows_dir / "SysWOW64" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     if not powershell.is_file() or not BRIDGE.is_file():
         return {"ok": False, "message": "后台签到不可用：缺少 Windows 32 位 .NET 桥接环境"}
+    if operation not in ("checkin", "import"):
+        return {"ok": False, "message": "不支持的 StarSky 后台操作"}
     try:
         proc = subprocess.run(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-File", str(BRIDGE),
-             "-ExePath", str(executable)],
+             "-ExePath", str(executable), "-Operation", operation],
             cwd=str(executable.parent), capture_output=True,
             timeout=max(5, min(300, timeout)) + 10,
+            # Default json.dumps escapes non-ASCII, keeping stdin compatible
+            # with Windows PowerShell's active console code page.
+            input=json.dumps(payload).encode("ascii") if payload else b"",
             creationflags=0x08000000 if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
@@ -51,6 +78,14 @@ def run_checkin(executable: Path, timeout: int = 30) -> dict:
         return {"ok": False, "message": "后台签到返回无效结果，请检查客户端版本或改用窗口点击"}
     if proc.returncode != 0:
         result["ok"] = False
+    if operation == "import":
+        if not result["ok"]:
+            prefix = ERROR_MESSAGES.get(result.get("error"), "无法读取 StarSky 当前登录态")
+            return {"ok": False, "message": prefix}
+        # The import payload is intentionally retained only for the calling
+        # route, which encrypts it before persistence and returns metadata only.
+        return {"ok": True, "config_blob": result.get("config_blob"),
+                "fingerprint": result.get("fingerprint")}
     if result["ok"]:
         prefix = "今日已签到（后台确认）" if result.get("already_signed") is True else "后台签到成功"
     else:

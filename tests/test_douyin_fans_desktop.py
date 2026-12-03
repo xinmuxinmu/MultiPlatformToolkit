@@ -29,7 +29,13 @@ def state(provider="qishui", *, session=True, capture=True):
             "qishui_execution_enabled": True,
         },
         "running": False,
-        "accounts": {"accounts": [{"id": "test-douyin", "name": "测试抖音账号"}]},
+        "accounts": ({"active": "qishui-one", "current_id": "qishui-one",
+                       "accounts": [{"id": "qishui-one", "name": "汽水个人号",
+                                      "active": True, "identity_verified": False},
+                                     {"id": "qishui-two", "name": "汽水备用号",
+                                      "active": False, "identity_verified": False}]}
+                      if provider == "qishui" else
+                      {"accounts": [{"id": "test-douyin", "name": "测试抖音账号"}]}),
         "tasks": [], "last_observed_at": None, "http_probe": {},
         "qishui": {"session_configured": session, "session_label": "测试本地会话",
                     "execution_enabled": True,
@@ -660,6 +666,19 @@ class DouyinFansDesktopTests(unittest.TestCase):
         self.load(state("douyin"))
         self.assertFalse(self.page.tabs.isTabVisible(self.page.qishui_execution_tab))
         self.assertTrue(self.page.qishui_share_card.isHidden())
+
+    def test_qishui_accounts_are_selectable_and_added_from_execution_page(self):
+        self.assertEqual(self.page.qishui_account_selector.count(), 2)
+        self.assertEqual(self.page.qishui_account_selector.currentData(), "qishui-one")
+        self.assertEqual(self.page.qishui_account_selector.currentText(), "汽水个人号（当前）")
+        self.assertTrue(self.page.qishui_account_add.isEnabled())
+        self.page.qishui_account_selector.setCurrentIndex(1)
+        self.assertTrue(self.page.qishui_account_activate.isEnabled())
+        self.page.activate_qishui_account()
+        self.assertEqual(self.posts(), [("POST", "/douyin-fans/api/qishui-accounts/select",
+                                         {"id": "qishui-two"})])
+        self.load(state("douyin"))
+        self.assertTrue(self.page.qishui_accounts_card.isHidden())
 
     def test_share_refresh_only_reads_state_and_has_no_recipient_field(self):
         value = share_state()

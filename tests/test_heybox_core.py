@@ -59,7 +59,7 @@ class HeyboxAuthTests(unittest.TestCase):
         with self.assertRaises(core.HeyboxError):
             core.captcha_query({"ticket": "trerror_123", "randstr": "x"})
 
-    def test_success_only_saves_after_task_snapshot_and_preserves_web_cookie(self):
+    def test_app_login_saves_separate_account_and_preserves_web_cookie(self):
         from modules.account_center import cookies as cookie_accounts
 
         with tempfile.TemporaryDirectory() as temp:
@@ -71,14 +71,23 @@ class HeyboxAuthTests(unittest.TestCase):
             core._APP_LOGIN.update(stage="code", phone="+8613800138000",
                                    session=session, expires_at=core.time.time() + 60)
             with patch.object(core, "CONFIG_PATH", config_path), \
+                    patch.object(core, "HOME", root / "heybox-home"), \
                     patch.object(cookie_accounts, "STORE_PATH", root / "accounts.json"), \
                     patch.object(core, "AppClient", _FakeAppClient):
                 result = core.app_login_verify("13800138000", "123456")
                 saved = json.loads(config_path.read_text(encoding="utf-8"))
+                credentials = [cookie_accounts.get_credentials(
+                    "heybox", item["id"]) for item in
+                    cookie_accounts.list_accounts("heybox")["accounts"]]
             self.assertEqual(result["stage"], "success")
-            self.assertEqual(saved["cookie"], "pkey=web-old")
+            web_account = next(item for item in credentials
+                               if item.get("cookie") == "pkey=web-old")
+            app_account = next(item for item in credentials
+                               if item.get("app_pkey") == "new-pkey")
+            self.assertEqual(web_account["heybox_id"], "777")
+            self.assertEqual(app_account["app_heybox_id"], "12345")
+            self.assertEqual(app_account["app_x_xhh_tokenid"], "token-1")
             self.assertEqual(saved["app_session"]["pkey"], "new-pkey")
-            self.assertEqual(saved["app_session"]["heybox_id"], "12345")
 
     def test_saving_settings_with_blank_secret_fields_keeps_account_credentials(self):
         from modules.account_center import cookies as cookie_accounts

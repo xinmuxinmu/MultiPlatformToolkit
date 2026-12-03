@@ -144,41 +144,35 @@ class TaskRoutingTests(unittest.TestCase):
                 self.assertEqual(result["auto"], 0)
                 self.assertEqual(len(result["manual"]), 1)
 
-    def test_share_tasks_report_once_per_confirmed_progress(self):
+    def test_share_tasks_stay_manual_without_a_real_share_action(self):
         for kind in ("share_song", "share_medal"):
             with self.subTest(kind=kind):
                 before = task(kind, BtnJumpURL="", TotalTimes=3, NeedReportCondition=0)
-                self.assertEqual(core._task_capability(before)[0], "auto")
-                steps = [[deepcopy(before)]]
-                for n in (1, 2):
-                    steps.append([{**deepcopy(before), "AchievedTimes": n}])
-                steps.append([{**deepcopy(before), "AchievedTimes": 3, "Status": 2}])
+                self.assertEqual(core._task_capability(before)[0], "manual")
                 client = client_for([before])
-                client.task_list.side_effect = steps
                 out = core.complete_medal_tasks(client, "1")
-                self.assertEqual(client.report_share.call_count, 3)
+                client.report_share.assert_not_called()
                 client.visit_task.assert_not_called()
                 client.report_task.assert_not_called()
-                self.assertEqual(out["auto"], 1)
-                self.assertTrue(out["tasks"][0]["done"])
+                self.assertEqual(out["auto"], 0)
+                self.assertEqual(len(out["manual"]), 1)
 
-    def test_share_report_stops_when_progress_does_not_move(self):
+    def test_share_progress_is_not_modified_without_sharing(self):
         before = task("share_song", BtnJumpURL="", TotalTimes=3, NeedReportCondition=0)
         client = client_for([before])
-        client.task_list.side_effect = [[deepcopy(before)] for _ in range(4)]
         out = core.complete_medal_tasks(client, "1")
-        self.assertEqual(client.report_share.call_count, 1)
+        client.report_share.assert_not_called()
         self.assertEqual(out["auto"], 0)
-        self.assertEqual(len(out["failed"]), 1)
+        self.assertEqual(len(out["manual"]), 1)
 
-    def test_rejected_share_report_is_not_retried(self):
+    def test_share_is_not_reported_without_a_real_share_action(self):
         before = task("share_medal", BtnJumpURL="", TotalTimes=3, NeedReportCondition=0)
         client = client_for([before])
         client.report_share.return_value = (False, 20555)
         out = core.complete_medal_tasks(client, "1")
-        self.assertEqual(client.report_share.call_count, 1)
+        client.report_share.assert_not_called()
         self.assertEqual(out["auto"], 0)
-        self.assertEqual(len(out["failed"]), 1)
+        self.assertEqual(len(out["manual"]), 1)
 
     def test_super_box_only_task_is_paid_not_manual(self):
         task_row = task("watch_ads_spbox_singer", SuperBoxOnly=True)
@@ -186,33 +180,29 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(capability, "paid")
         self.assertIn("超级会员", reason)
 
-    def test_extra_task_from_get_task_info_is_reported(self):
+    def test_extra_ad_task_from_get_task_info_is_not_reported_without_playback(self):
         extra = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=2)
         client = Mock()
         client.task_list.return_value = [task("sign_in")]
-        client.report_task.return_value = (True, 0)
         client.report_share.return_value = (True, 0)
-        client.extra_tasks.side_effect = [
-            [deepcopy(extra)],
-            [{**deepcopy(extra), "AchievedTimes": 1}],
-        ]
+        client.extra_tasks.return_value = [deepcopy(extra)]
         out = core.complete_medal_tasks(client, "1")
-        self.assertEqual(client.report_share.call_count, 2)
-        self.assertEqual(out["auto"], 1)
-        self.assertTrue(any("已上报" in m for m in out["action_messages"]))
+        client.report_share.assert_not_called()
+        self.assertEqual(out["auto"], 0)
+        self.assertEqual(out["done"], 0)
 
-    def test_extra_task_progress_stall_stops(self):
+    def test_extra_ad_task_progress_is_not_modified_without_playback(self):
         extra = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=3)
         client = Mock()
         client.task_list.return_value = [task("sign_in")]
         client.report_share.return_value = (True, 0)
         client.extra_tasks.return_value = [deepcopy(extra)]
         out = core.complete_medal_tasks(client, "1")
-        self.assertEqual(client.report_share.call_count, 1)
+        client.report_share.assert_not_called()
         self.assertEqual(out["auto"], 0)
-        self.assertEqual(len(out["failed"]), 1)
+        self.assertEqual(len(out["failed"]), 0)
 
-    def test_extra_task_only_reports_known_report_only_types(self):
+    def test_extra_ad_tasks_are_never_reported_as_completed(self):
         for kind in ("second_click_ads_singer", "npickone_task_extra_watch_ad",
                      "blind_task_extra_watch_ad", "watch_ads_blind_box_singer"):
             with self.subTest(kind=kind):
@@ -237,6 +227,7 @@ class TaskRoutingTests(unittest.TestCase):
 
     def test_manual_and_paid_tasks_cannot_be_promoted_by_report_flag(self):
         kinds = ["watch_ads_new", "watch_ads_spbox_singer", "watch_ads_blind_box_singer",
+                 "mp_reward_light",
                  "listen_song", "calendar_reminder",
                  "farm_game_plant_fan_flower", "mini_game_singer", "ai_sing_singer",
                  "buy_product_singer"]
@@ -255,23 +246,19 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(len(result["paid"]), 1)
         self.assertEqual(len(result["manual"]), len(before) - 1)
 
-    def test_watch_ads_reports_without_web_entry_or_ad_receipt(self):
+    def test_watch_ads_remains_manual_without_an_ad_receipt(self):
         before = task("watch_ads", BtnJumpURL="", TotalTimes=3)
-        self.assertEqual(core._task_capability(before)[0], "auto")
-        steps = [[deepcopy(before)]]
-        for n in (1, 2):
-            steps.append([{**deepcopy(before), "AchievedTimes": n}])
-        steps.append([{**deepcopy(before), "AchievedTimes": 3, "Status": 2}])
+        self.assertEqual(core._task_capability(before)[0], "manual")
         client = client_for([before])
-        client.task_list.side_effect = steps
         out = core.complete_medal_tasks(client, "1")
-        self.assertEqual(client.report_share.call_count, 3)
+        client.report_share.assert_not_called()
         client.visit_task.assert_not_called()
-        self.assertEqual(out["auto"], 1)
+        self.assertEqual(out["auto"], 0)
+        self.assertEqual(len(out["manual"]), 1)
 
-    def test_linkless_page_browsed_reports_but_paid_titles_stay_blocked(self):
+    def test_linkless_page_browsed_stays_manual_and_paid_titles_stay_blocked(self):
         free = task("page_browsed", BtnJumpURL="", NeedReportCondition=0)
-        self.assertEqual(core._task_capability(free)[0], "auto")
+        self.assertEqual(core._task_capability(free)[0], "manual")
         paid = task("page_browsed", BtnJumpURL="", Title="开通超级会员天卡！领取心动鱼你")
         self.assertEqual(core._task_capability(paid)[0], "paid")
         linked = task("page_browsed", BtnJumpURL="https://y.qq.com/", NeedReportCondition=0)
@@ -497,7 +484,8 @@ class ConfigAndDispatchTests(unittest.TestCase):
         with patch.object(core, "load_music", return_value=cfg), \
              patch.object(core, "load_state", return_value={"medal": {"existing": True}}), \
              patch.object(core, "save_state") as save, \
-             patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"):
+             patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"), \
+             patch.object(job, "_run_moneytree", return_value={"state": "not_available"}):
             job._run()
         client.task_list.assert_called_once_with("one")
         client.card_pool_signin.assert_called_once_with("123-1")
@@ -520,7 +508,8 @@ class ConfigAndDispatchTests(unittest.TestCase):
         job = core.Task()
         with patch.object(core, "load_music", return_value=cfg), \
              patch.object(core, "load_state", return_value={}), patch.object(core, "save_state"), \
-             patch.object(core, "MusicClient", return_value=client):
+             patch.object(core, "MusicClient", return_value=client), \
+             patch.object(job, "_run_moneytree", return_value={"state": "not_available"}):
             job._run()
         client.card_pool_signin.assert_not_called()
         self.assertEqual(job.summary["card_pool"]["fail"], 1)
@@ -639,7 +628,8 @@ class ConfigAndDispatchTests(unittest.TestCase):
             core.save_music(cfg)
             self.assertEqual(core.load_music(), cfg)
             for extra in ({"schedule_time": "25:00"}, {"auto_all_free": "false"},
-                          {"card_draw_enable": 1}, {"schedule_enabled": 1}):
+                          {"card_draw_enable": 1}, {"schedule_enabled": 1},
+                          {"moneytree_enable": 1}):
                 with self.subTest(extra=extra), self.assertRaises(ValueError):
                     core.save_music({**cfg, **extra})
             self.assertEqual(core.load_music(), cfg)
@@ -654,6 +644,7 @@ class ConfigAndDispatchTests(unittest.TestCase):
                  patch.object(core, "load_state", return_value={}), \
                  patch.object(core, "save_state"), \
                  patch.object(core.MusicClient, "sign_status", return_value={"signed": True, "continue_days": 1}), \
+                 patch.object(job, "_run_moneytree", return_value={"state": "not_available"}), \
                  patch.object(job, "_run_medals", return_value={}) as run:
                 job._run()
             self.assertTrue(job.done)

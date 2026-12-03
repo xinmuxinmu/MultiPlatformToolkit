@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
-from .common import MediaStore, convert_audio, finish, merge_messages, read_baseline, safe_name
+from .common import MediaStore, convert_audio, finish, merge_messages, message_direction, read_baseline, safe_name
 
 LOGIN_URL = "https://api.weibo.com/chat"
 HEADERS = {"Referer": LOGIN_URL}
@@ -40,12 +40,13 @@ def timestamp(value: str) -> int:
         return 0
 
 
-def normalize(message: dict, group: bool) -> dict:
+def normalize(message: dict, group: bool, me_uid: str = "") -> dict:
     sender = message.get("from_user") if group else message.get("sender")
     sender = sender or {}
+    sender_uid = str(message.get("from_uid" if group else "sender_id") or "")
     return {"id": str(message.get("id")), "text": (message.get("content") if group else message.get("text")) or "",
         "ts": (message.get("time") or 0) * 1000 if group else timestamp(message.get("created_at")),
-        "from": str(message.get("from_uid" if group else "sender_id") or ""),
+        "from": sender_uid, "direction": message_direction(sender_uid, me_uid),
         "fromName": (sender.get("screen_name") if group else (message.get("sender_screen_name") or sender.get("screen_name"))) or "",
         "avatar": sender.get("profile_image_url") or sender.get("avatar_large") or "",
         "media": message.get("media_type") or 0, "fids": message.get("att_ids") or [],
@@ -156,7 +157,7 @@ def export(session, args, tool: Path) -> dict:
                     break
                 if len(messages) >= limit:
                     break
-                messages.append(normalize(message, group))
+                messages.append(normalize(message, group, me["uid"]))
             next_cursor = str(items[-1].get("id") or "0")
             if hit or next_cursor == cursor or next_cursor == "0":
                 break

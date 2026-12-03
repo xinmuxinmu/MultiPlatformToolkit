@@ -13,6 +13,7 @@ import time
 import uuid
 
 from app.paths import DATA_ROOT
+from app.file_io import replace_file
 from .base import GatewayError
 
 
@@ -79,11 +80,20 @@ class AccountStore:
 
     def _read(self) -> dict:
         if not self.path.exists():
-            return {"version": 1, "accounts": []}
+            return {"version": 1, "accounts": [], "managed_providers": []}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
                 raise ValueError()
+            managed = data.get("managed_providers", [])
+            if not isinstance(managed, list) or any(not isinstance(item, str) for item in managed):
+                raise ValueError()
+            # Older stores have no provider history. Infer it from their accounts
+            # so deleting the last one can persist the user's managed state.
+            data["managed_providers"] = list(dict.fromkeys(
+                [*managed, *(str(account.get("provider") or "")
+                             for account in data["accounts"]
+                             if isinstance(account, dict) and account.get("provider"))]))
             return data
         except (OSError, ValueError):
             raise GatewayError("账号库无法读取，请检查 accounts.json", 503, "store_unavailable") from None
@@ -93,7 +103,7 @@ class AccountStore:
         temp = self.path.with_name(self.path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
             temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temp, self.path)
+            replace_file(temp, self.path)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -102,19 +112,31 @@ class AccountStore:
             return [public_account(a) for a in self._read()["accounts"]
                     if provider is None or a["provider"] == provider]
 
-    def upsert(self, provider: str, credential: dict, external_id: str, label: str = "") -> dict:
+    def was_managed(self, provider_id: str) -> bool:
+        """Whether this provider has ever had an account in the managed vault."""
+        with self.lock:
+            return str(provider_id) in self._read()["managed_providers"]
+
+    def upsert(self, provider: str, credential: dict, external_id: str, label: str = "",
+               *, enabled: bool | None = None) -> dict:
         if not credential or not external_id:
             raise GatewayError("平台未返回完整账号身份", 502, "invalid_identity")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise GatewayError("enabled 必须是布尔值")
         encrypted = seal(credential)
         with self.lock:
             data = self._read()
+            if provider not in data["managed_providers"]:
+                data["managed_providers"].append(provider)
             account = next((a for a in data["accounts"]
                             if a["provider"] == provider and a["external_id"] == str(external_id)), None)
             now = int(time.time())
             if account is None:
                 account = dict(id=uuid.uuid4().hex, provider=provider, external_id=str(external_id),
-                               enabled=True, created_at=now)
+                               enabled=True if enabled is None else enabled, created_at=now)
                 data["accounts"].append(account)
+            elif enabled is not None:
+                account["enabled"] = enabled
             account.update(label=str(label or external_id), credential=encrypted, updated_at=now)
             self._write(data)
             return public_account(account)
@@ -153,6 +175,9 @@ class AccountStore:
     def delete(self, account_id: str):
         with self.lock:
             data = self._read()
+            account = next((a for a in data["accounts"] if a["id"] == account_id), None)
+            if account is not None and account["provider"] not in data["managed_providers"]:
+                data["managed_providers"].append(account["provider"])
             data["accounts"] = [a for a in data["accounts"] if a["id"] != account_id]
             self._write(data)
 

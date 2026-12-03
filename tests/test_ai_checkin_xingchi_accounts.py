@@ -11,7 +11,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from modules.ai_checkin import core, xingchi_accounts as store  # noqa: E402
+from modules.ai_checkin import core, xingchi, xingchi_accounts as store  # noqa: E402
 
 
 class XingchiAccountStoreTests(unittest.TestCase):
@@ -114,6 +114,82 @@ class XingchiAccountStoreTests(unittest.TestCase):
                 action()
             self.assertNotIn(private_content, str(caught.exception))
             self.assertEqual(path.read_text(encoding="utf-8"), private_content)
+
+    def test_legacy_config_migrates_once_after_profile_identity_validation(self):
+        with patch.object(xingchi, "_request", return_value={"id": 22, "username": "Legacy user"}) as request:
+            migrated = store.migrate_legacy({"xingchi_token": "Bearer legacy-access",
+                                             "xingchi_refresh_token": "legacy-refresh"})
+            repeated = store.migrate_legacy({"xingchi_token": "legacy-access",
+                                             "xingchi_refresh_token": "legacy-refresh"})
+
+        self.assertEqual(request.call_args.args, ("/auth/me", "legacy-access"))
+        request.assert_called_once()
+        self.assertTrue(migrated)
+        self.assertFalse(repeated)
+        self.assertTrue(store.is_managed())
+        account = store.accounts()[0]
+        self.assertEqual((account["token"], account["refresh_token"]),
+                         ("legacy-access", "legacy-refresh"))
+
+    def test_unavailable_profile_validation_leaves_legacy_fallback_available(self):
+        with patch.object(xingchi, "_request", side_effect=xingchi._ApiError()):
+            migrated = store.migrate_legacy({"xingchi_token": "legacy-access",
+                                             "xingchi_refresh_token": "legacy-refresh"})
+
+        self.assertFalse(migrated)
+        self.assertEqual(store.accounts(), [])
+        self.assertFalse(store.is_managed())
+
+    def test_profile_without_identity_is_not_migrated(self):
+        with patch.object(xingchi, "_request", return_value={"username": "No ID"}):
+            migrated = store.migrate_legacy({"xingchi_token": "legacy-access"})
+
+        self.assertFalse(migrated)
+        self.assertEqual(store.accounts(), [])
+        self.assertFalse(store.is_managed())
+
+    def test_empty_managed_list_never_migrates_or_falls_back_to_legacy(self):
+        account = store.upsert({"id": 22, "username": "Managed user"},
+                               "managed-access")
+        self.assertTrue(store.remove(account["id"]))
+
+        with patch.object(xingchi, "_request") as request:
+            migrated = store.migrate_legacy({"xingchi_token": "legacy-access",
+                                             "xingchi_refresh_token": "legacy-refresh"})
+
+        self.assertFalse(migrated)
+        request.assert_not_called()
+        self.assertEqual(store.accounts(), [])
+        self.assertTrue(store.is_managed())
+
+    def test_login_imported_during_legacy_profile_check_is_not_overwritten(self):
+        def verify_profile(*args, **kwargs):
+            store.upsert({"id": 22, "username": "New login"},
+                         "new-login-access", "new-login-refresh")
+            return {"id": 22, "username": "Legacy login"}
+
+        with patch.object(xingchi, "_request", side_effect=verify_profile):
+            migrated = store.migrate_legacy({"xingchi_token": "legacy-access",
+                                             "xingchi_refresh_token": "legacy-refresh"})
+
+        self.assertFalse(migrated)
+        row = store.accounts()[0]
+        self.assertEqual((row["token"], row["refresh_token"]),
+                         ("new-login-access", "new-login-refresh"))
+
+    def test_legacy_refresh_cannot_restore_credentials_after_last_managed_account_is_removed(self):
+        account = store.upsert({"id": 22}, "managed-access", "managed-refresh")
+        self.assertTrue(store.remove(account["id"]))
+
+        with patch.object(core, "load_config") as load, \
+                patch.object(core, "save_config") as save:
+            with self.assertRaises(RuntimeError):
+                store.persist_legacy_tokens(("legacy-access", "legacy-refresh"),
+                                            "rotated-access", "rotated-refresh")
+
+        load.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(store.accounts(), [])
 
 
 if __name__ == "__main__":

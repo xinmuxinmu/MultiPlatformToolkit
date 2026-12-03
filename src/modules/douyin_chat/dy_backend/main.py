@@ -59,6 +59,25 @@ def _verify_api_token(token: str, path: str, method: str) -> bool:
     return bool(api_token) and hmac.compare_digest(token, api_token)
 
 
+def _mark_message_directions(items, me_uid: str):
+    """Add left/right direction when stored sender and active UID are known."""
+    owner = str(me_uid or "").strip()
+    marked = []
+    for item in items or []:
+        row = dict(item)
+        sender = str(row.get("sender_uid") or "").strip()
+        if owner and sender:
+            row["direction"] = "outgoing" if sender == owner else "incoming"
+        marked.append(row)
+    return marked
+
+
+def _active_message_directions(items):
+    from dy_common import accounts
+    active = accounts.get_active() or {}
+    return _mark_message_directions(items, active.get("uid") or "")
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     # 挂载到统一应用时 scope["path"] 仍含 /douyin-chat 前缀，get_route_path
@@ -203,6 +222,7 @@ def list_messages(
     if not conv:
         raise HTTPException(404, "会话不存在")
     items, total = database.get_messages(conv_id, page_size=page_size, before_seq=before_seq, after_seq=after_seq)
+    items = _active_message_directions(items)
     return {"items": items, "total": total, **database.get_message_page_bounds(conv_id, items)}
 
 
@@ -217,7 +237,7 @@ def list_messages_by_date(
     if not conv:
         raise HTTPException(404, "会话不存在")
     items = database.get_messages_by_date(conv_id, date, tz_hours=tz, limit=limit)
-    return {"items": items, "total": len(items), "date": date}
+    return {"items": _active_message_directions(items), "total": len(items), "date": date}
 
 
 @app.get("/api/conversations/{conv_id}/messages/range")
@@ -232,7 +252,7 @@ def list_messages_range(
     if not conv:
         raise HTTPException(404, "会话不存在")
     items = database.get_messages_range(conv_id, start_seq, end_seq)
-    return {"items": items, "total": len(items)}
+    return {"items": _active_message_directions(items), "total": len(items)}
 
 
 @app.get("/api/conversations/{conv_id}/stats/daily")
@@ -275,7 +295,7 @@ def search(
         q.strip(), page=page, page_size=page_size, conv_id=conv_id,
         start_time=start_time, end_time=end_time, media_type=media_type,
     )
-    return {"items": items, "total": total, "page": page, "page_size": page_size}
+    return {"items": _active_message_directions(items), "total": total, "page": page, "page_size": page_size}
 
 
 @app.get("/api/messages/{msg_id}")
@@ -283,7 +303,7 @@ def get_message(msg_id: str):
     msg = database.get_message(msg_id)
     if not msg:
         raise HTTPException(404, "消息不存在")
-    return msg
+    return _active_message_directions([msg])[0]
 
 
 @app.get("/api/messages/{msg_id}/forward")

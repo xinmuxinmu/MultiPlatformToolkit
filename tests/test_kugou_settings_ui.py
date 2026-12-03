@@ -158,6 +158,18 @@ class KugouSettingsUiTests(unittest.TestCase):
         self.assertEqual(api.calls[-1][0:2], ("POST", "/kugou/api/save"))
         self.assertTrue(api.calls[-1][2]["concept_sign_enable"])
 
+    def test_all_free_task_switch_includes_scratch_card_and_is_saved(self):
+        page, api = self.page()
+        toggle = page.settings.findChild(QCheckBox, "config_auto_all_nonpaid")
+        self.assertIsNotNone(toggle)
+        self.assertIn("含刮刮乐", toggle.text())
+        self.assertIsNone(page.settings.findChild(QCheckBox, "config_scratch_card_enable"))
+
+        toggle.setChecked(False)
+        self.assertFalse(page.current_config()["auto_all_nonpaid"])
+        page.save()
+        self.assertFalse(api.calls[-1][2]["auto_all_nonpaid"])
+
     def test_manual_concept_sign_updates_overview(self):
         page, api = self.page()
         self.assertIsNotNone(page.concept_sign_button)

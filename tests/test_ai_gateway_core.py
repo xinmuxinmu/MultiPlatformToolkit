@@ -193,14 +193,15 @@ class AccountStoreTests(unittest.TestCase):
 
 
 class GatewayCoreTests(unittest.TestCase):
-    def test_unimplemented_checkin_platforms_are_visible_without_gateway_capabilities(self):
+    def test_local_checkin_platforms_expose_only_import_and_checkin_capabilities(self):
         providers = default_providers()
         for provider_id in ("minimax", "dumate", "lobster"):
             with self.subTest(provider=provider_id):
                 provider = providers[provider_id]
-                for capability in ("chat", "login", "local_import", "checkin"):
-                    self.assertFalse(provider.capabilities[capability])
-                self.assertIn("AI 签到页", provider.capabilities["reason"])
+                self.assertTrue(provider.capabilities["local_import"])
+                self.assertTrue(provider.capabilities["checkin"])
+                self.assertFalse(provider.capabilities["chat"])
+                self.assertFalse(provider.capabilities["login"])
 
     def setUp(self):
         self.store = MemoryStore()

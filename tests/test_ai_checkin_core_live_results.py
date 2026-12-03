@@ -1,7 +1,9 @@
+import builtins
 import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 
@@ -86,6 +88,62 @@ class QoderResultClassificationTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertIn("HTTP 403", result["message"])
+
+
+class LegacyAIMultiAccountRunnerTests(unittest.TestCase):
+    @staticmethod
+    def _fake_module(specs, outcomes):
+        class Checkin:
+            @classmethod
+            def account_specs(cls):
+                return specs
+
+            def __init__(self, dry=False, account=None):
+                self.account = account or {}
+
+            def run(self):
+                label = self.account.get("label", "local")
+                outcome = outcomes[label]
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        return SimpleNamespace(Checkin=Checkin)
+
+    def _run_fake(self, specs, outcomes):
+        module = self._fake_module(specs, outcomes)
+        original_import = builtins.__import__
+
+        def import_fake(name, *args, **kwargs):
+            if name == "test_ai_checkin_multiaccount_adapter":
+                return module
+            return original_import(name, *args, **kwargs)
+
+        with patch.dict(core.AIAUTO_CLASSES, {"trae": ("test_ai_checkin_multiaccount_adapter", "Checkin")}), \
+                patch("builtins.__import__", side_effect=import_fake):
+            return core._run_aiauto("trae", dry=False)
+
+    def test_each_saved_account_runs_even_if_another_account_fails(self):
+        result = self._run_fake(
+            [{"account": {"label": "账号 A"}},
+             {"account": {"label": "账号 B"}},
+             {"account": {"label": "账号 C"}}],
+            {"账号 A": {"success": True, "status": "success", "message": "已签到"},
+             "账号 B": RuntimeError("凭据损坏"),
+             "账号 C": {"success": True, "status": "already", "message": "今日已签到"}})
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual([row["account"] for row in result["accounts"]],
+                         ["账号 A", "账号 B", "账号 C"])
+        self.assertIn("账号 B：账号初始化失败", result["message"])
+        self.assertIn("账号 C：今日已签到", result["message"])
+
+    def test_empty_account_list_keeps_single_local_account_fallback(self):
+        result = self._run_fake(
+            [], {"local": {"success": True, "status": "success", "message": "已签到"}})
+
+        self.assertEqual(result, {"ok": True, "status": "success", "message": "已签到"})
 
 
 if __name__ == "__main__":

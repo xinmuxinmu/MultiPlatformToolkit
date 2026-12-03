@@ -21,14 +21,15 @@ NAMES = {"workbuddy_ai": "WorkBuddy AI", "qwen": "千问办公", "zhipu": "智�
          "workbuddy": "WorkBuddy", "doubao": "豆包", "minimax": "MiniMax Code",
          "dumate": "百度搭子", "lobster": "LobsterAI", "xingchi": "星驰API公益站"}
 FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
+                "moneytree_enable": "摇钱树普通免费签到",
                 "medal_selected_ids": "勋章选择", "bili_chat_account": "复用的 B站账号",
                 "cookie_source": "登录账号来源",
                 "comment_texts": "评论文案", "repost_texts": "转发文案",
                 "concept_sign_enable": "启用概念版每日签到",
-                "auto_all_nonpaid": "自动识别全部免费任务"}
+                "auto_all_nonpaid": "自动执行全部已支持的免费任务（含刮刮乐）"}
 RESERVED = {"medal_selected_ids", "medal_task_types", "mission_ids", "medal_task_ids", "auto_all_free"}
 PRIMARY = {
-    "/qq": {"sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable", "card_draw_enable",
+    "/qq": {"sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable", "moneytree_enable", "card_draw_enable",
             "lottery_enable", "family_enable", "family_id", "redpack_enable",
             "schedule_enabled", "schedule_time"},
     "/kugou": {"platform", "concept_sign_enable", "listen_enable", "ad_enable", "medal_enable", "medal_tasks_enable", "auto_all_nonpaid"},
@@ -37,6 +38,12 @@ PRIMARY = {
     "/bili-vip": {"cookie_source", "sign_enable", "express_enable", "bonus_enable", "view_enable", "dress_enable", "ogv_enable"},
     "/heybox": {"sign_enable", "share_enable", "share_post", "share_game", "share_comment"},
     "/ai-checkin": {"platforms", "schedule", "keepalive"},
+}
+LOGIN_FIELDS = {
+    "/netease-fans": {"device_id"},
+    "/kugou": {"userid", "mid", "dfid", "concept_sign_userid", "concept_sign_thash", "platform"},
+    "/heybox": {"heybox_id", "device_id", "app_pkey", "app_heybox_id", "app_device_id",
+                "app_device_model", "app_os_version", "app_version", "app_build", "app_shader_version"},
 }
 
 
@@ -135,6 +142,9 @@ def overview_data(prefix, state, summary=None):
         out["detail"] = "App 扫码登录用于听歌 / 广告；概念版签到单独执行，网页登录用于勋章。"
         medal = cached.get("medal") or {}
         concept = cached.get("concept_sign") or {}
+        activities = cached.get("activities") or {}
+        scratch = activities.get("scratch_card") or {}
+        welfare = activities.get("welfare_box") or {}
         ad_done, ad_max = _num(cached.get("ad_done")), _num(cached.get("ad_max"), 8)
         out["metrics"] = [("概念版签到", "已签到" if concept.get("signed") else "待处理"),
                            ("广告次数", f"{ad_done}/{ad_max}"), ("会员到期", cached.get("vip_end", "—")), ("守护值", medal.get("integral", "—"))]
@@ -144,6 +154,21 @@ def overview_data(prefix, state, summary=None):
                         {"name": "广告领 VIP", "status": "已领满" if ad_done >= ad_max else "待完成", "progress": f"{ad_done}/{ad_max}"},
                         {"name": "乐迷勋章任务", "progress": f"{medal.get('task_done', 0)}/{medal.get('task_total', 0)}", "status": "展开查看",
                          "children": [_mission(task) for task in medal.get("tasks") or []]}]
+        out["tasks"].append({"name": "刮刮乐", "status": "状态读取失败" if scratch.get("error") else
+                             f"{_num(scratch.get('chance_num'))} 次免费机会",
+                             "reason": scratch.get("error") or "由“自动执行全部已支持的免费任务”控制；每次运行最多刮 1 次",
+                             "children": [{"name": task.get("name") or task.get("task_id") or "任务",
+                                           "progress": f"{_num(task.get('finish'))}/{_num(task.get('need'))}",
+                                           "status": "待领取" if task.get("task_status") == 2 else
+                                           "已领取" if task.get("task_status") == 1 else "进行中"}
+                                          for task in scratch.get("tasks") or []]})
+        out["tasks"].append({"name": "福利盲盒", "status": "状态读取失败" if welfare.get("error") else "仅读取任务进度",
+                             "reason": welfare.get("error") or "广告与开盒需客户端真实流程",
+                             "children": [{"name": task.get("name") or task.get("task_id") or "任务",
+                                           "progress": f"{_num(task.get('finish'))}/{_num(task.get('need'))}",
+                                           "status": "已完成" if _num(task.get("need")) > 0 and
+                                           _num(task.get("finish")) >= _num(task.get("need")) else "进行中"}
+                                          for task in welfare.get("tasks") or []]})
     elif prefix in ("/bili-vip", "/heybox"):
         out["account"] = cached.get("nickname") or ("B站账号" if prefix == "/bili-vip" else "小黑盒账号")
         out["tasks"] = [_mission(task) for task in cached.get("tasks") or []]
@@ -153,7 +178,7 @@ def overview_data(prefix, state, summary=None):
         if prefix == "/bili-vip" and config.get("cookie_source") == "bili_chat":
             accounts = state.get("accounts") or {}
             values = accounts.get("accounts") or [] if isinstance(accounts, dict) else accounts
-            out["login"] = "复用 B站聊天登录态" if values else "请先登录 B站聊天账号"
+            out["login"] = "复用 B站聊天登录态" if values else "请在账号与 Cookie 管理中添加 B站账号"
         if prefix == "/heybox":
             app_ready = bool(state.get("app_logged_in"))
             out["login"] = ("App 登录态已保存" if app_ready else
@@ -178,7 +203,7 @@ def overview_data(prefix, state, summary=None):
     elif prefix == "/ai-checkin":
         platforms = state.get("platforms") or [{"id": key, "name": NAMES.get(key, key)} for key in config.get("platforms", {})]
         results = (state.get("state") or {}).get("results") or {}
-        out["account"], out["login"], out["detail"] = "AI 平台登录态", "按平台读取登录凭据", "星驰支持添加多个网页账号，一键签到会处理全部启用账号；其他桌面平台读取本机登录态。"
+        out["account"], out["login"], out["detail"] = "AI 平台账号", "在 AI 账号与反代中管理", "一键签到会逐个平台处理已启用的账号；首次使用可导入本机登录态，旧版签到配置仍可继续使用。"
         enabled = config.get("platforms") or {}
         out["metrics"] = [("启用平台", sum(bool(v) for v in enabled.values())), ("每日定时", (config.get("schedule") or {}).get("time") if (config.get("schedule") or {}).get("enabled") else "关闭")]
         xingchi_accounts = state.get("xingchi_accounts") or []
@@ -303,7 +328,7 @@ class TaskSettingsEditor(QWidget):
                 choices = {"platform": [("酷狗音乐", "standard"), ("酷狗概念版", "lite")],
                            "cookie_source": [("账号管理中的当前 B站账号", "account_center"),
                                               ("复用 B站聊天账号", "bili_chat"),
-                                              ("手动填写 Cookie", "manual")],
+                                              ("手动粘贴 Cookie（保存到当前账号）", "manual")],
                            "pojie_mode": [("浏览器签到", "browser"), ("接口签到", "http")]}
                 for name, data in choices[key]: widget.addItem(name, data)
                 index = widget.findData(value)
@@ -397,6 +422,8 @@ class TaskSettingsEditor(QWidget):
         if self.prefix == "/kugou":
             common.content.addWidget(label("开启后，点击“执行任务”时会包含概念版签到；也可用页面顶部的“概念版签到”按钮单独执行。"
                                            "请使用酷狗概念版扫码登录态。", muted=True))
+            common.content.addWidget(label("“自动执行全部已支持的免费任务”也会运行免费刮刮乐（每次最多一次）。"
+                                           "福利盲盒广告目前仅能读取进度，仍需在酷狗客户端完成真实广告流程。", muted=True))
         if self.readers:
             self.layout.addWidget(common)
         else:
@@ -440,7 +467,7 @@ class TaskSettingsEditor(QWidget):
                 here = (*path, key)
                 if isinstance(value, dict):
                     update(value, here)
-                elif secret(key) or key in ("userid", "heybox_id", "platform"):
+                elif (secret(key) and key != "cookie_source") or key in LOGIN_FIELDS.get(self.prefix, set()):
                     try: _set(self.config, here, value)
                     except KeyError: continue
                     try:

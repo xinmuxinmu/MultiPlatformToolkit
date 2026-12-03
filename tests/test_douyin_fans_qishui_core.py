@@ -168,7 +168,10 @@ class QishuiCoreTests(unittest.TestCase):
         with (patch.object(core, "load_config", return_value=config()),
               patch.object(core, "shared_accounts", side_effect=AssertionError("Douyin read"))):
             state = core.state()
-        self.assertEqual(state["accounts"], {"active": "", "accounts": []})
+        self.assertEqual(state["accounts"]["active"], state["accounts"]["current_id"])
+        self.assertEqual(len(state["accounts"]["accounts"]), 1)
+        self.assertEqual(state["accounts"]["accounts"][0]["name"], "已有汽水会话")
+        self.assertFalse(state["accounts"]["accounts"][0]["identity_verified"])
         listen = next(t for t in state["tasks"] if t["id"] == "listen")
         self.assertIn("服务端日期未确认", listen["status"])
         self.assertIsNone(state["last_observed_at"])

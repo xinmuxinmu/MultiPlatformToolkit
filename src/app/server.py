@@ -61,17 +61,20 @@ async def lifespan(_app: FastAPI):
     from modules.ai_checkin import core as ai_core
     from modules.ai_checkin.xingchi_login import LOGIN as xingchi_login
     from modules.qq_tasks import scheduler as qq_scheduler
+    from modules.amap import scheduler as amap_scheduler
     schedules_enabled = os.environ.get("APP_DISABLE_SCHEDULES") != "1"
     if schedules_enabled:
         await restore_schedule_on_startup()
         ai_core.start_scheduler()
         qq_scheduler.start_scheduler()
+        amap_scheduler.start_scheduler()
     try:
         yield
     finally:
         ai_core.stop_scheduler()
         await asyncio.to_thread(xingchi_login.shutdown)
         qq_scheduler.stop_scheduler()
+        amap_scheduler.stop_scheduler()
         await shutdown_background_tasks()
 
 

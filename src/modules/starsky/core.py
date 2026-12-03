@@ -288,6 +288,7 @@ def run_checkin(quiet=False):
     config = read_config()
     if config["签到方式"] == "api":
         from .background import run_checkin as run_background
+        from .accounts import AccountStoreError, active_config_blob
 
         executable = resolve_exe(config.get("软件路径", ""))
         if executable is None:
@@ -298,7 +299,12 @@ def run_checkin(quiet=False):
         except ValueError:
             timeout = 30
         log("正在使用本地账户后台签到", quiet)
-        result = run_background(executable, timeout)
+        try:
+            config_blob = active_config_blob()
+        except AccountStoreError as exc:
+            log(f"失败：{exc}", quiet)
+            return 1
+        result = run_background(executable, timeout, config_blob=config_blob)
         log(result["message"], quiet)
         return 0 if result["ok"] else 1
     if config["签到方式"] != "desktop":

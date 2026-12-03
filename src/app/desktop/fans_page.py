@@ -10,11 +10,12 @@ import uuid
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLineEdit, QPlainTextEdit,
-    QMessageBox, QScrollArea, QSplitter, QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QInputDialog, QMessageBox, QScrollArea, QSplitter, QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .service_pages import _Card, _button, _empty_stack, _label, _menu_button, _page_layout
 from .client_login import open_douyin_qr_login
+from .log_view import RuntimeLog
 
 
 def open_qishui_login(api, parent, on_saved):
@@ -317,7 +318,7 @@ class _FansDetails(QPlainTextEdit):
             if circle_probe.get("message"):
                 lines.append(str(circle_probe["message"]))
             lines.append("圈子签到结果不代表汽水任务 9997 奖励已确认。")
-        self.setPlainText("\n\n".join(line for line in lines if line))
+        self.setPlainText("\n".join(line for line in lines if line))
 
 
 class FansPage(QWidget):
@@ -325,7 +326,12 @@ class FansPage(QWidget):
         super().__init__(parent)
         self.api = api
         self._loaded = False
+        self.config_loaded = False
+        self._account_refresh_pending = False
+        self._pending_account_operations = 0
         self._running = False
+        self._was_running = False
+        self._last_logged_status = ""
         self._polling = False
         self._last_poll = 0.0
         self._tasks = {}
@@ -334,6 +340,7 @@ class FansPage(QWidget):
         self._circle_checkin = {}
         self._saved_config = {}
         self._qishui = {}
+        self._qishui_accounts = {}
         self._execution_switch_pending = False
         self._last_observed_at = None
         self._comment_request_id = ""
@@ -355,29 +362,51 @@ class FansPage(QWidget):
         self._run_active_request_id = ""
         self._run_start_unconfirmed = False
         layout = _page_layout(self, 0)
+        self.runtime_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.runtime_splitter.setChildrenCollapsible(False)
+        layout.addWidget(self.runtime_splitter, 1)
         tabs = QTabWidget()
         self.tabs = tabs
-        layout.addWidget(tabs)
+        tabs.setMinimumWidth(0)
+        self.runtime_splitter.addWidget(tabs)
+        log_card = _Card("运行日志")
+        log_card.setMinimumWidth(0)
+        self.log_tabs = QTabWidget()
+        self.log = RuntimeLog()
+        self.log.setObjectName("fansRuntimeLog")
+        self.log.setPlaceholderText("任务执行与刷新结果会按顺序显示在这里，最新内容在底部。")
+        self.log_tabs.addTab(self.log, "最新记录")
+        self.details = _FansDetails()
+        self.log_tabs.addTab(self.details, "任务说明")
+        log_card.box.addWidget(self.log_tabs, 1)
+        self.runtime_splitter.addWidget(log_card)
+        self.runtime_splitter.setStretchFactor(0, 3)
+        self.runtime_splitter.setStretchFactor(1, 2)
+        self.runtime_splitter.setSizes([660, 380])
         task_page = QWidget()
         task_layout = _page_layout(task_page)
         circle_card = _Card("封茗囧菌的圈子")
         self.status = _label("任务来自截图，尚未同步。")
         circle_card.box.addWidget(self.status)
-        self.entry_note = _label("刷新任务和尝试签到会先发送 HTTP 请求，具体结果显示在下方诊断。", "caption")
+        self.entry_note = _label("刷新任务和尝试签到会先发送 HTTP 请求，具体结果显示在右侧日志。", "caption")
         circle_card.box.addWidget(self.entry_note)
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
         toolbar.addStretch()
-        self.more_button = _menu_button(toolbar, [("读取本地状态", self.refresh),
+        secondary_toolbar = QHBoxLayout()
+        secondary_toolbar.setSpacing(8)
+        secondary_toolbar.addStretch()
+        self.more_button = _menu_button(secondary_toolbar, [("读取本地状态", self.refresh),
             ("解析入口", lambda: self.action("resolve")), ("登录账号", lambda: self.action("login"))])
         self.qr_button = _button("扫码登录", self.qr_login, toolbar)
         self.checkin_button = _button("HTTP 免费签到", self.checkin, toolbar)
         self.refresh_button = _button("刷新任务", lambda: self.action("refresh"), toolbar)
-        self.open_button = _button("打开圈子", lambda: self.action("open"), toolbar, "primary")
+        self.open_button = _button("打开圈子", lambda: self.action("open"), secondary_toolbar, "primary")
         circle_card.box.addLayout(toolbar)
+        circle_card.box.addLayout(secondary_toolbar)
         task_layout.addWidget(circle_card)
-        splitter = QSplitter(Qt.Orientation.Vertical)
         self.tasks = QTreeWidget()
+        self.tasks.setMinimumWidth(0)
         self.tasks.setHeaderLabels(["任务", "来源与状态", "任务规则 / 奖励", "完成方式"])
         self.tasks.header().setStretchLastSection(False)
         self.tasks.header().setMinimumSectionSize(60)
@@ -386,13 +415,8 @@ class FansPage(QWidget):
         self.tasks.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.tasks.currentItemChanged.connect(self._selected)
         self.task_stack = _empty_stack(self.tasks, "还没有任务记录\n点「刷新任务」读取圈子状态，或在手机端确认圈子入口。")
-        splitter.addWidget(self.task_stack)
-        self.details = _FansDetails()
-        splitter.addWidget(self.details)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([360, 110])
-        task_layout.addWidget(splitter, 1)
+        self.task_stack.setMinimumHeight(200)
+        task_layout.addWidget(self.task_stack, 1)
         manual_row = QHBoxLayout()
         self.limitations = _label("截图仅供参考；付费任务需本人在客户端处理。", "caption")
         manual_row.addWidget(self.limitations, 1)
@@ -400,7 +424,11 @@ class FansPage(QWidget):
         self.manual_button.setToolTip("只打开圈子官方入口，不会直达或自动完成任务；请本人在抖音客户端操作后刷新核对。")
         self.manual_button.setEnabled(False)
         task_layout.addLayout(manual_row)
-        self.task_tab = tabs.addTab(task_page, "粉丝任务")
+        self.task_scroll = QScrollArea()
+        self.task_scroll.setWidgetResizable(True)
+        self.task_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.task_scroll.setWidget(task_page)
+        self.task_tab = tabs.addTab(self.task_scroll, "粉丝任务")
         self.qishui_execution_scroll = QScrollArea()
         self.qishui_execution_scroll.setWidgetResizable(True)
         execution_page = QWidget()
@@ -408,6 +436,23 @@ class FansPage(QWidget):
         self.execution_status = _label("选择歌曲与内容开始任务，结果会在下方更新。")
         self.execution_status.setTextFormat(Qt.TextFormat.PlainText)
         execution_layout.addWidget(self.execution_status)
+        qishui_accounts_card = _Card("汽水账号")
+        qishui_account_row = QHBoxLayout()
+        self.qishui_account_selector = QComboBox()
+        self.qishui_account_selector.setObjectName("qishuiAccountSelector")
+        self.qishui_account_selector.setMinimumContentsLength(14)
+        self.qishui_account_selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.qishui_account_selector.currentIndexChanged.connect(self._update_qishui_account_actions)
+        qishui_account_row.addWidget(self.qishui_account_selector, 1)
+        self.qishui_account_add = _button("添加账号", self.qr_login, qishui_account_row)
+        self.qishui_account_activate = _button("切换账号", self.activate_qishui_account, qishui_account_row)
+        self.qishui_account_rename = _button("重命名", self.rename_qishui_account, qishui_account_row)
+        self.qishui_account_delete = _button("删除", self.delete_qishui_account, qishui_account_row, "danger")
+        qishui_accounts_card.box.addLayout(qishui_account_row)
+        qishui_accounts_card.box.addWidget(_label(
+            "每份登录态分别保存。切换账号会停止当前执行开关；任务设置仍保留。", "caption"))
+        execution_layout.addWidget(qishui_accounts_card)
+        self.qishui_accounts_card = qishui_accounts_card
         execution_access = _Card("汽水默认任务")
         execution_access.box.addWidget(_label(
             "开始后优先使用所选歌曲，按今日剩余量轮换同歌手有效歌曲，补足评论（4条）、转发（2次）和静音听歌（20分钟）；已完成的任务自动跳过。单项操作只执行所选的一首。", "caption"))
@@ -704,6 +749,7 @@ class FansPage(QWidget):
         self.tabs.setTabText(self.qishui_execution_tab, "执行" if qishui else "汽水执行")
         self.tabs.setTabText(self.settings_tab, "设置" if qishui else "圈子设置")
         self.tabs.setTabVisible(self.qishui_execution_tab, qishui or bool(self._listening_active_id))
+        self._update_qishui_account_actions()
 
     def _qishui_execution_enabled(self):
         if "execution_enabled" in self._qishui:
@@ -737,6 +783,11 @@ class FansPage(QWidget):
     def _set_status(self, text):
         self.status.setText(text)
         self.execution_status.setText(text)
+        text = str(text or "").strip()
+        if text and text != self._last_logged_status:
+            stamp = datetime.now(_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+            self.log.appendPlainText(stamp + " " + text)
+            self._last_logged_status = text
 
     def _run_input_changed(self, *_):
         self._run_request_id = ""
@@ -1397,15 +1448,65 @@ class FansPage(QWidget):
             self._loaded = True
             self.refresh()
 
+    @property
+    def state(self):
+        return {"running": self._running}
+
+    def has_pending_account_operation(self):
+        return bool(self._pending_account_operations or self._run_start_pending
+                    or self._execution_switch_pending)
+
+    def _begin_account_operation(self):
+        self._pending_account_operations += 1
+        finished = False
+
+        def finish():
+            nonlocal finished
+            if not finished:
+                finished = True
+                self._pending_account_operations -= 1
+
+        return finish
+
+    def refresh_accounts(self):
+        self._account_refresh_pending = True
+        load_config = not self.config_loaded or self._configuration_saved()
+        self.api.get("/douyin-fans/api/state",
+                     lambda value: self._state_loaded(value, load_config),
+                     done=lambda: setattr(self, "_account_refresh_pending", False))
+
+    def refresh_platform(self):
+        # Refresh never discards settings the user has not saved yet.
+        if not self.config_loaded:
+            self.refresh()
+        elif self._configuration_saved():
+            self.action("refresh")
+        else:
+            self._set_status("设置有未保存修改，请先保存设置后刷新任务。")
+
+    def run(self):
+        """Use the existing free check-in flow from the combined task page."""
+        if not self.config_loaded or self._account_refresh_pending:
+            self._set_status("正在读取粉丝团设置，请稍候再执行。")
+            return False
+        if self.has_pending_account_operation():
+            self._set_status("正在保存或启动任务，请稍候再执行。")
+            return False
+        return self.checkin()
+
     def refresh(self):
         self.api.get("/douyin-fans/api/state", lambda value: self._state_loaded(value, True))
 
     def _state_loaded(self, value, load_config=False):
+        self.config_loaded = True
         self._run_start_unconfirmed = False
         self._running = bool(value.get("running"))
+        self._was_running = self._was_running or self._running
         self._http_probe = value.get("http_probe") or {}
         self._circle_checkin = value.get("circle_checkin") or {}
         self._qishui = value.get("qishui") or {}
+        self._qishui_accounts = value.get("accounts") or {}
+        self._refresh_qishui_accounts()
         self._last_observed_at = value.get("last_observed_at")
         self._saved_config = dict(value.get("config") or {})
         listening_scope = tuple(str(self._saved_config.get(key) or "") for key in
@@ -1555,7 +1656,31 @@ class FansPage(QWidget):
                                             "截图奖励不是实时规则，网页播放器时间不是累计任务完成证明。"})
 
     def save(self):
-        self.api.post("/douyin-fans/api/config", lambda _: self.refresh(), body=self._form_config())
+        finish = self._begin_account_operation()
+        received = False
+
+        def saved(_value):
+            nonlocal received
+            if received:
+                return
+            received = True
+            try:
+                self.api.get("/douyin-fans/api/state",
+                             lambda value: self._state_loaded(value, True), done=finish)
+            except Exception:
+                finish()
+                raise
+
+        def done():
+            if not received:
+                finish()
+
+        try:
+            self.api.post("/douyin-fans/api/config", saved,
+                          body=self._form_config(), done=done)
+        except Exception:
+            finish()
+            raise
 
     def qr_login(self):
         if self.provider.currentData() == "qishui":
@@ -1611,6 +1736,89 @@ class FansPage(QWidget):
             failed(None)
         self.tabs.setCurrentIndex(self.qishui_execution_tab)
 
+    def _refresh_qishui_accounts(self):
+        state = self._qishui_accounts
+        accounts = state.get("accounts") if isinstance(state, dict) else []
+        accounts = accounts if isinstance(accounts, list) else []
+        active_id = str((state.get("current_id") or state.get("active") or "")
+                        if isinstance(state, dict) else "")
+        self.qishui_account_selector.blockSignals(True)
+        self.qishui_account_selector.clear()
+        for account in accounts:
+            account_id = str(account.get("id") or "")
+            name = str(account.get("name") or "汽水账号")
+            if account_id == active_id:
+                name += "（当前）"
+            elif account.get("identity_verified") is not True:
+                name += "（待核验）"
+            self.qishui_account_selector.addItem(name, account_id)
+        if not accounts:
+            self.qishui_account_selector.addItem("尚无已保存账号", "")
+        index = self.qishui_account_selector.findData(active_id)
+        self.qishui_account_selector.setCurrentIndex(index if index >= 0 else 0)
+        self.qishui_account_selector.blockSignals(False)
+        self._update_qishui_account_actions()
+
+    def _selected_qishui_account(self):
+        account_id = self.qishui_account_selector.currentData() or ""
+        return next((item for item in self._qishui_accounts.get("accounts", [])
+                     if item.get("id") == account_id), {})
+
+    def _update_qishui_account_actions(self, *_):
+        state = self._qishui_accounts
+        active_id = (state.get("current_id") or state.get("active") or "") if isinstance(state, dict) else ""
+        selected_id = self.qishui_account_selector.currentData() or ""
+        available = not self._running
+        self.qishui_accounts_card.setVisible(self.provider.currentData() == "qishui")
+        self.qishui_account_selector.setEnabled(available and bool(selected_id))
+        self.qishui_account_add.setEnabled(available and self._configuration_saved())
+        self.qishui_account_activate.setEnabled(available and bool(selected_id) and selected_id != active_id)
+        self.qishui_account_rename.setEnabled(available and bool(selected_id))
+        self.qishui_account_delete.setEnabled(available and bool(selected_id))
+
+    def activate_qishui_account(self):
+        if self._running:
+            self._set_status("任务正在执行，请结束后再切换账号。")
+            return
+        account_id = self.qishui_account_selector.currentData() or ""
+        if not account_id:
+            return
+        self.api.post("/douyin-fans/api/qishui-accounts/select",
+                      lambda _: self._qishui_accounts_mutated("已切换汽水账号；执行开关已关闭。"),
+                      body={"id": account_id})
+
+    def rename_qishui_account(self):
+        account = self._selected_qishui_account()
+        if not account or self._running:
+            return
+        name, accepted = QInputDialog.getText(self, "重命名汽水账号", "账号名称",
+                                               text=str(account.get("name") or ""))
+        if not accepted:
+            return
+        self.api.post("/douyin-fans/api/qishui-accounts/rename",
+                      lambda _: self._qishui_accounts_mutated("汽水账号名称已更新。"),
+                      body={"id": account.get("id"), "name": name})
+
+    def delete_qishui_account(self):
+        account = self._selected_qishui_account()
+        if not account or self._running:
+            return
+        answer = QMessageBox.question(
+            self, "删除汽水账号",
+            f"删除“{account.get('name') or '汽水账号'}”的本机登录记录？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.api.post("/douyin-fans/api/qishui-accounts/delete",
+                      lambda _: self._qishui_accounts_mutated("汽水账号已删除。"),
+                      body={"id": account.get("id")})
+
+    def _qishui_accounts_mutated(self, message):
+        self._set_status(message)
+        self.api.get("/douyin-fans/api/state", lambda value: self._state_loaded(value, True),
+                     quiet=True)
+
     def _login_saved(self, account):
         self._set_status("登录态已保存：" + str(account.get("name") or account.get("id")))
         if not self._running:
@@ -1621,16 +1829,39 @@ class FansPage(QWidget):
 
     def action(self, action, body=None):
         if not self._guard_action(action):
-            return
+            return False
         self._running = True
+        self._was_running = True
         self._update_provider_ui()
         self._set_status("正在导入本地抓包…" if action == "import-capture" else "正在请求任务操作…")
-        self.api.post("/douyin-fans/api/" + action, lambda _: self.api.get("/douyin-fans/api/state", self._state_loaded),
-                      body=body, done=lambda: self.api.get("/douyin-fans/api/state", self._state_loaded, quiet=True))
+        finish = self._begin_account_operation()
+        completed = False
+
+        def done():
+            nonlocal completed
+            if completed:
+                return
+            completed = True
+            try:
+                self.api.get("/douyin-fans/api/state", self._state_loaded, quiet=True, done=finish)
+            except Exception:
+                finish()
+                raise
+
+        try:
+            self.api.post("/douyin-fans/api/" + action,
+                          lambda _: self.api.get("/douyin-fans/api/state", self._state_loaded),
+                          body=body, done=done)
+        except Exception:
+            finish()
+            raise
+        return True
 
     def checkin(self):
         if not self._guard_action("checkin"):
-            return
+            if self._running:
+                self._set_status("任务操作正在进行，请结束后再执行免费签到。")
+            return False
         qishui = self.provider.currentData() == "qishui"
         if qishui and self._circle_checkin.get("available") is not True:
             message = ("当前没有可用的原粉丝圈绑定会话。签到入口保持常开，点击后只核对今日条件并说明原因，"
@@ -1644,7 +1875,9 @@ class FansPage(QWidget):
         if QMessageBox.question(self, "免费签到确认", message,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            self.action("checkin")
+            return self.action("checkin")
+        self._set_status("已取消本次免费签到。")
+        return False
 
     def open_task(self):
         selected = self.tasks.currentItem()

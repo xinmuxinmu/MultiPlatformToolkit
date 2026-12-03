@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 
+from app.file_io import replace_file
 from modules.ai_checkin import core
 
 _LOCK = threading.RLock()
@@ -75,7 +76,7 @@ def _write(rows: list[dict]) -> None:
             json.dump({"version": 1, "accounts": rows}, handle, ensure_ascii=False, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, destination)
+        replace_file(temporary, destination)
     except (OSError, TypeError, ValueError):
         raise RuntimeError("星驰账号保存失败，请检查本机数据目录") from None
     finally:
@@ -89,6 +90,81 @@ def _write(rows: list[dict]) -> None:
 def accounts() -> list[dict]:
     with _LOCK:
         return _read()
+
+
+def is_managed() -> bool:
+    """Whether this account list has been managed, including after deletion.
+
+    The account file itself is the durable marker that the user has managed the
+    account list. Keep that marker after the last account is removed so a later
+    check-in cannot silently restore a legacy login. If the path cannot be
+    inspected, fail closed.
+    """
+    try:
+        _path().stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def migrate_legacy(cfg: dict) -> bool:
+    """Import a legacy config token once after confirming its profile.
+
+    Returns True only when a verified account was added. Validation or network
+    failures leave the account file absent so callers can keep using the legacy
+    config token as a fallback.
+    """
+    if not isinstance(cfg, dict):
+        return False
+    token = cfg.get("xingchi_token")
+    refresh_token = cfg.get("xingchi_refresh_token") or ""
+    if not isinstance(token, str) or not isinstance(refresh_token, str):
+        return False
+    token = token.strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    refresh_token = refresh_token.strip()
+    if (not token or any(char in token or char in refresh_token for char in ("\r", "\n"))):
+        return False
+
+    destination = _path()
+    with _LOCK:
+        try:
+            destination.stat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            # Existing account data, including an empty list left by deletion,
+            # means the user has taken control of account management.
+            return False
+
+    from modules.ai_checkin import xingchi
+    try:
+        profile = xingchi._request("/auth/me", token)
+        _user_id(profile)
+    except Exception:
+        # Preserve the legacy config pair as the fallback when the network or
+        # the official profile endpoint cannot verify the account.
+        return False
+
+    # Login or deletion can race the profile request. Recheck under the store
+    # lock, then persist before releasing it so an in-flight login is not
+    # overwritten and an emptied managed list is never resurrected.
+    with _LOCK:
+        try:
+            destination.stat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
+        upsert(profile, token, refresh_token)
+        return True
 
 
 def summaries() -> list[dict]:
@@ -148,6 +224,22 @@ def persist_tokens(account_id: str, original: tuple[str, str], access: str, refr
             raise RuntimeError("星驰账号登录态已更改，请重新运行")
         row.update(token=access, refresh_token=refresh)
         _write(rows)
+
+
+def persist_legacy_tokens(original: tuple[str, str], access: str, refresh: str) -> None:
+    """Save a legacy rotation only while its original login remains current."""
+    # Import/deletion writes take _LOCK. Hold it through the legacy config write
+    # so a newer managed login cannot race the ownership check below.
+    with core.CONFIG_LOCK, _LOCK:
+        if is_managed():
+            raise RuntimeError("星驰账号已由账号管理接管，请重新运行")
+        latest = core.load_config()
+        current = (str(latest.get("xingchi_token") or ""),
+                   str(latest.get("xingchi_refresh_token") or ""))
+        if current != original:
+            raise RuntimeError("星驰登录态已更改，请重新运行")
+        latest.update(xingchi_token=access, xingchi_refresh_token=refresh)
+        core.save_config(latest)
 
 
 def record_result(account_id: str, result: dict) -> None:

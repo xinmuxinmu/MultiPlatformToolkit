@@ -66,7 +66,8 @@ class DesktopStartupTests(unittest.TestCase):
         self.assertEqual(names[0], ("AI 账号与反代", "AI 接入"))
         self.assertEqual(names[1], ("火花续期", "AI 接入"))
         daily = [name for name, group in names if group == "每日任务"]
-        self.assertEqual(daily[:3], ["一键签到", "音乐平台签到", "B站大会员"])
+        self.assertEqual(daily[:3], ["一键签到", "音乐平台签到", "平台任务"])
+        self.assertFalse({"B站大会员", "小黑盒", "抖音粉丝团"} & set(daily))
         self.assertEqual(next(group for name, group in names if name == "StarSky"), "每日任务")
         self.assertIn(("高德地图", "每日任务"), names)
         self.assertEqual(self.window.settings_index,
@@ -139,6 +140,13 @@ class DesktopStartupTests(unittest.TestCase):
             self.window.poll()
         initial_poll.assert_not_called()
         current_poll.assert_called_once_with()
+
+    def test_search_finds_combined_page_by_original_platform_names(self):
+        for name in ("B站大会员", "小黑盒", "抖音粉丝团", "汽水音乐"):
+            with self.subTest(name=name):
+                self.window.side.filter(name)
+                visible = [button.text() for _, button in self.window.side.buttons if not button.isHidden()]
+                self.assertEqual(visible, ["平台任务"])
 
     def test_account_manager_is_reachable_from_the_sidebar(self):
         with patch("app.desktop.account_manager_dialog.AccountManagerDialog") as dialog_type:

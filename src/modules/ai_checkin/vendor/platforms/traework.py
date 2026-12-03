@@ -100,8 +100,12 @@ class TraeWorkCheckin(BaseCheckin):
 
     def __init__(self, dry: bool = False, account: dict | None = None):
         super().__init__(dry=dry)
-        # account: {"path": 凭据文件, "label": 展示名}；None = 桌面模式
+        # account: {"path": 凭据文件, "credential": 已加密账号库凭据, "label": 展示名}
+        # None = 桌面模式。内联凭据由 AI Gateway 的 DPAPI 账号库提供。
         self.account = account or None
+        self.inline_credential = (self.account.get("credential")
+                                  if self.account and isinstance(self.account.get("credential"), dict)
+                                  else None)
         self.auth_file = None
         self.host = self.HOST
         if self.account is not None:
@@ -228,6 +232,20 @@ class TraeWorkCheckin(BaseCheckin):
 
     def _load_credential_from_store(self):
         """从 auths/ 多账号凭据文件读取（trae_accounts.py 生成）"""
+        if self.inline_credential is not None:
+            auth = self.inline_credential
+            token = str(auth.get("access_token") or auth.get("accessToken") or "").strip()
+            if not token:
+                raise RuntimeError("已保存的 Trae 账号缺少访问令牌，请重新导入本机登录态")
+            self.token = token
+            self.device_id = str(auth.get("device_id") or auth.get("deviceId") or "")
+            self.machine_id = str(auth.get("machine_id") or auth.get("machineId") or "")
+            self.refresh_token = str(auth.get("refresh_token") or auth.get("refreshToken") or "")
+            self.device_key_pem = str(auth.get("private_key_pem") or auth.get("privateKeyPem") or "")
+            self.device_pub_pem = str(auth.get("public_key_pem") or auth.get("publicKeyPem") or "")
+            self.user_id = str(auth.get("user_id") or auth.get("uid") or "")
+            self.host = str(auth.get("api_host") or auth.get("apiHost") or self.HOST)
+            return self.token, self.device_id, self.user_id
         if trae_auth is None:
             raise RuntimeError("缺少 platforms/trae_auth.py，无法读取多账号凭据文件")
         data = trae_auth.load_account(self.auth_file)
@@ -306,7 +324,7 @@ class TraeWorkCheckin(BaseCheckin):
 
     def _exchange_token(self) -> bool:
         """用 refreshToken + 设备私钥续期 token。成功返回 True"""
-        if self.account is not None:
+        if self.account is not None and self.inline_credential is None:
             return self._exchange_token_from_store()
         if not (self.refresh_token and self.device_key_pem and self.device_pub_pem and self.device_id):
             return False

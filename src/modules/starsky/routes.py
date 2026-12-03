@@ -9,6 +9,10 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse
 
+from . import accounts as account_store
+from .background import import_current_account
+from .core import resolve_exe
+
 DATA_ROOT = Path(os.environ.get("APP_DATA_DIR") or Path(__file__).resolve().parents[3] / "data")
 HOME = Path(os.environ.get("STARSKY_HOME") or DATA_ROOT / "starsky")
 SCRIPTS = Path(__file__).resolve().parent / "scripts"
@@ -231,6 +235,11 @@ def status():
             "exit_code": _state["exit_code"],
         }
     lines = _log_tail(150)
+    try:
+        account_data = account_store.list_accounts()
+    except account_store.AccountStoreError as exc:
+        account_data = {"active_id": "", "accounts": [],
+                        "uses_client_login": True, "error": str(exc)}
     return {
         "ok": True,
         "admin": _is_admin(),
@@ -244,7 +253,65 @@ def status():
         "task": _task_info(),
         "task_name": TASK_NAME,
         "state": state,
+        "accounts": account_data,
     }
+
+
+@router.get("/api/accounts")
+def list_accounts():
+    try:
+        return {"ok": True, **account_store.list_accounts()}
+    except account_store.AccountStoreError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
+
+@router.post("/api/accounts/import")
+def import_account():
+    executable = resolve_exe((_read_ini().get("软件路径") or "").strip().strip('"'))
+    if executable is None:
+        return JSONResponse({"ok": False, "error": "找不到 StarSky.exe，请先安装客户端或设置软件路径"}, status_code=400)
+    result = import_current_account(executable)
+    if not result.get("ok"):
+        return JSONResponse({"ok": False, "error": result.get("message", "读取 StarSky 当前登录态失败")}, status_code=400)
+    try:
+        account = account_store.save_imported(result["config_blob"], result["fingerprint"])
+    except account_store.AccountStoreError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+    # The response contains only account metadata. The opaque client config and
+    # its fingerprint remain inside the encrypted local account store.
+    return {"ok": True, "account": account}
+
+
+@router.post("/api/accounts/client-login")
+def use_client_login():
+    try:
+        return {"ok": True, **account_store.use_client_login()}
+    except account_store.AccountStoreError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
+
+@router.post("/api/accounts/{account_id}/activate")
+def activate_account(account_id: str):
+    try:
+        return {"ok": True, "account": account_store.activate(account_id)}
+    except account_store.AccountStoreError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
+
+@router.patch("/api/accounts/{account_id}")
+def rename_account(account_id: str, body: dict):
+    try:
+        return {"ok": True, "account": account_store.rename(account_id, body.get("name", ""))}
+    except account_store.AccountStoreError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@router.delete("/api/accounts/{account_id}")
+def delete_account(account_id: str):
+    try:
+        return {"ok": True, **account_store.delete(account_id)}
+    except account_store.AccountStoreError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
 
 
 @router.post("/api/config")

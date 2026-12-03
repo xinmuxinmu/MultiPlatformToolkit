@@ -1,4 +1,5 @@
-param([Parameter(Mandatory = $true)][string]$ExePath)
+param([Parameter(Mandatory = $true)][string]$ExePath,
+      [ValidateSet('checkin', 'import')][string]$Operation = 'checkin')
 
 # Load the client's .NET API without invoking its entry point or creating a window.
 # Only a sanitized check-in result leaves this process; credentials stay in memory.
@@ -6,6 +7,12 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $bridgeOutput = [Console]::Out
+$requestText = [Console]::In.ReadToEnd()
+$request = @{}
+if ($requestText) {
+    try { $request = ConvertFrom-Json -InputObject $requestText -ErrorAction Stop }
+    catch { $request = @{} }
+}
 [Console]::SetOut([IO.TextWriter]::Null)
 [Console]::SetError([IO.TextWriter]::Null)
 $flags = [Reflection.BindingFlags]'Public,NonPublic,Static'
@@ -18,10 +25,42 @@ function Complete-Checkin([bool]$Ok, [string]$ErrorCode, [string]$Message = '') 
     exit 1
 }
 
+function Complete-Import([bool]$Ok, [string]$ErrorCode = '', $Value = $null) {
+    $result = @{ok = $Ok; error = $ErrorCode}
+    if ($Ok -and $null -ne $Value) { $result += $Value }
+    $bridgeOutput.WriteLine(($result | ConvertTo-Json -Compress -Depth 4))
+    $bridgeOutput.Flush()
+    if ($Ok) { exit 0 }
+    exit 1
+}
+
 function Convert-ApiObject($Value) {
     if ($Value -is [string]) { return ConvertFrom-Json -InputObject $Value }
     $json = [Newtonsoft.Json.JsonConvert]::SerializeObject($Value)
     return ConvertFrom-Json -InputObject $json
+}
+
+function Get-CurrentAccount($Decoder) {
+    $paths = @(
+        (Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'pin\g2'),
+        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'fpark\kf1'),
+        (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.uquan\po0')
+    )
+    $files = @($paths | Where-Object { [IO.File]::Exists($_) } |
+        ForEach-Object { Get-Item -LiteralPath $_ } | Sort-Object LastWriteTimeUtc -Descending)
+    foreach ($file in $files) {
+        try {
+            $raw = [IO.File]::ReadAllText($file.FullName)
+            if (-not $raw -or $raw.Length -gt 131072) { continue }
+            $candidate = $Decoder.Invoke($null, @($raw))
+            if ($null -ne $candidate -and $candidate.Token -and $candidate.DeviceID -and $candidate.ProductID) {
+                return @{account = $candidate; config_blob = $raw}
+            }
+        } catch {
+            # Try the next local copy. Never print encrypted or decrypted contents.
+        }
+    }
+    return $null
 }
 
 try {
@@ -36,26 +75,34 @@ try {
             $parameters[0].ParameterType -eq [string]
     })
     if ($decoders.Count -ne 1) { Complete-Checkin $false 'unsupported_client' }
-    $paths = @(
-        (Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'pin\g2'),
-        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'fpark\kf1'),
-        (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.uquan\po0')
-    )
-    $files = @($paths | Where-Object { [IO.File]::Exists($_) } |
-        ForEach-Object { Get-Item -LiteralPath $_ } | Sort-Object LastWriteTimeUtc -Descending)
     $account = $null
-    foreach ($file in $files) {
-        try {
-            $candidate = $decoders[0].Invoke($null, @([IO.File]::ReadAllText($file.FullName)))
-            if ($null -ne $candidate -and $candidate.Token -and $candidate.DeviceID -and $candidate.ProductID) {
-                $account = $candidate
-                break
-            }
-        } catch {
-            # Try the next local copy. Never print encrypted or decrypted contents.
+    $configBlob = $null
+    if ($Operation -eq 'checkin' -and $request.client_config_blob -is [string]) {
+        $configBlob = $request.client_config_blob
+        if (-not $configBlob -or $configBlob.Length -gt 131072) {
+            Complete-Checkin $false 'invalid_response'
         }
+        try { $account = $decoders[0].Invoke($null, @($configBlob)) } catch { $account = $null }
+        if ($null -eq $account -or -not $account.Token -or -not $account.DeviceID -or -not $account.ProductID) {
+            Complete-Checkin $false 'local_account_missing'
+        }
+    } else {
+        $current = Get-CurrentAccount $decoders[0]
+        if ($null -eq $current) {
+            if ($Operation -eq 'import') { Complete-Import $false 'local_account_missing' }
+            Complete-Checkin $false 'local_account_missing'
+        }
+        $account = $current.account
+        $configBlob = $current.config_blob
     }
-    if ($null -eq $account) { Complete-Checkin $false 'local_account_missing' }
+    if ($Operation -eq 'import') {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes([string]$account.Token)
+            $fingerprint = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
+        } finally { $sha.Dispose() }
+        Complete-Import $true '' @{config_blob = $configBlob; fingerprint = $fingerprint}
+    }
     $domainsType = $assembly.GetType('Pin.Handler.DomainHandler', $true)
     $domains = $domainsType.GetMethod('get_Instance', $flags).Invoke($null, @())
     # The GUI normally initializes the domain speed list. Populate it locally

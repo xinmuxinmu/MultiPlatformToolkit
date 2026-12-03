@@ -2123,7 +2123,7 @@ def load_config() -> dict:
         legacy = {field: cfg[signer].get(field, "") for field in fields}
         cookie_accounts.migrate_legacy(platform, legacy, name=account_name)
         account_id = cookie_accounts.active_account_id(platform)
-        if account_id:
+        if account_id or cookie_accounts.was_managed(platform):
             credentials = cookie_accounts.get_credentials(platform, account_id)
             for field in fields:
                 cfg[signer][field] = credentials.get(field, "")

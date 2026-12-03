@@ -131,11 +131,13 @@ def load_config() -> dict:
         "bili_vip", {"cookie": legacy_cookie}, name=legacy_name,
         identity=legacy_identity)
     account_id = cookie_accounts.active_account_id("bili_vip")
-    if account_id:
+    # The shared account manager supplies the Cookie for its current-account
+    # and manual-entry modes. Keep an explicit B站聊天 source pinned to the
+    # selected chat login, and preserve the source choice across reloads.
+    if ((account_id or cookie_accounts.was_managed("bili_vip"))
+            and cfg.get("cookie_source") in {"account_center", "manual"}):
         credentials = cookie_accounts.get_credentials("bili_vip", account_id)
-        if credentials.get("cookie"):
-            cfg["cookie"] = credentials["cookie"]
-            cfg["cookie_source"] = "account_center"
+        cfg["cookie"] = credentials.get("cookie", "")
     return cfg
 
 def save_config(cfg: dict):
@@ -243,7 +245,7 @@ def cookie_from_bili_chat(account_id: str = "") -> str:
         if name:
             cookies[name] = c.get("value") or ""
     if not cookies.get("SESSDATA"):
-        raise BiliError("登录态里没有 SESSDATA，去 B站聊天记录页重新登录一次")
+        raise BiliError("登录态里没有 SESSDATA，请在“账号与 Cookie 管理”中更新 B站账号，或重新登录 B站聊天")
     return "; ".join(f"{k}={v}" for k, v in cookies.items() if v)
 
 def parse_cookie(text: str) -> dict:
@@ -539,11 +541,11 @@ class VipBigPoint:
     def _check_vip(self, client):
         nav = client.nav()
         if nav.get("code") != 0:
-            raise BiliError("登录态失效了（nav 返回 %s），去 B站聊天记录页重新登录"
+            raise BiliError("登录态失效了（nav 返回 %s），请在“账号与 Cookie 管理”中更新 B站账号，或重新登录 B站聊天"
                             % nav.get("code"))
         data = nav.get("data") or {}
         if not data.get("isLogin"):
-            raise BiliError("Cookie 已过期，去 B站聊天记录页重新登录一次")
+            raise BiliError("Cookie 已过期，请在“账号与 Cookie 管理”中更新 B站账号，或重新登录 B站聊天")
         name = data.get("uname") or ""
         vip_status = data.get("vipStatus")
         vip_type = data.get("vipType")

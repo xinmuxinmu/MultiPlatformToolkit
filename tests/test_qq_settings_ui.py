@@ -97,6 +97,7 @@ class QQSettingsUiTests(unittest.TestCase):
     def test_schedule_controls_round_trip_and_do_not_expose_secrets(self):
         editor = TaskSettingsEditor("/qq")
         config = {**state()["music"], "cookie": "offline-secret", "sign_enable": True}
+        config["moneytree_enable"] = True
         editor.set_config(config)
         enabled = editor.findChild(QCheckBox, "config_schedule_enabled")
         at = editor.findChild(QTimeEdit, "config_schedule_time")
@@ -106,6 +107,9 @@ class QQSettingsUiTests(unittest.TestCase):
         self.assertIsNotNone(draw)
         self.assertFalse(draw.isChecked())
         self.assertIn("1 次", draw.toolTip())
+        moneytree = editor.findChild(QCheckBox, "config_moneytree_enable")
+        self.assertIsNotNone(moneytree)
+        self.assertTrue(moneytree.isChecked())
         enabled.setChecked(True)
         at.setTime(QTime(7, 5))
         result = editor.value()
@@ -137,17 +141,20 @@ class Element {
   checkValidity(){return this.valid;}
 }
 const elements={};const get=id=>elements[id]||(elements[id]=new Element());
-const requests=[];let rejectSave=false;
-const context=vm.createContext({location:{search:'',hash:''},document:{body:get('body'),
+const requests=[],timers=[];let rejectSave=false;
+const context=vm.createContext({location:{search:'',hash:''},document:{body:get('body'),visibilityState:'visible',
   getElementById:get,querySelectorAll(selector){const m=selector.match(/^#(\w+)/);return m?get(m[1]).querySelectorAll(selector):[];}},
-  setTimeout(){return 1;},clearTimeout(){},setInterval(){return 1;},clearInterval(){},
+  setTimeout(callback){timers.push(callback);return timers.length;},clearTimeout(){},setInterval(){return 1;},clearInterval(){},
   fetch:async(url,options)=>{requests.push({url,options});return {ok:!rejectSave,json:async()=>rejectSave?{ok:false,error:'配置未保存'}:{ok:true}};}});
+context.window=context;
 vm.runInContext(source,context);
-context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_selected_ids:['one'],schedule_time:'09:30'},
+context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_selected_ids:['one'],schedule_time:'09:30',moneytree_enable:true},
   cached:{medal:{medals:[{id:'one',name:'选择的歌手',tasks:[
     {type:'browse',name:'浏览',capability:'auto'},
     {type:'newly_supported',name:'新增任务',capability:'auto'},
     {type:'manual',name:'客户端任务',capability:'manual',auto:true},
+    {type:'mp_reward_light',name:'广告助力',capability:'manual',auto:false,need:1,finish:0,
+      url:'https://y.qq.com/tmead/promotion/h5/fans-medal'},
     {type:'paid',name:'消费',capability:'paid'}]},
     {id:'two',name:'未选歌手',tasks:[]}]}}};
 (async()=>{
@@ -158,6 +165,7 @@ context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_sel
   let saved=JSON.parse(requests.at(-1).options.body).music;
   assert.equal(saved.auto_all_free,true);assert.equal(saved.medal_task_types,null);
   assert.equal(saved.card_draw_enable,false);
+  assert.equal(saved.moneytree_enable,true);
   assert.deepEqual(saved.medal_selected_ids,['one']);
   vm.runInContext('setAutoTaskPicks()',context);
   assert.equal(await vm.runInContext('saveAll(true,false)',context),true);
@@ -165,8 +173,19 @@ context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_sel
   assert.equal(saved.auto_all_free,false);assert.deepEqual(saved.medal_task_types,['browse','newly_supported']);
   const before=requests.length;get('schedule_time').valid=false;
   await vm.runInContext('run()',context);assert.equal(requests.length,before);
+  assert.match(get('medalBody').innerHTML,/data-refresh-on-return="1"/);
+  const timerCount=timers.length;
+  get('medalBody').onclick({target:{closest(selector){
+    assert.equal(selector,'a[data-refresh-on-return="1"]');return {};}}});
+  context.window.onblur();context.document.visibilityState='hidden';context.document.onvisibilitychange();
+  context.document.visibilityState='visible';context.document.onvisibilitychange();
+  assert.equal(timers.length,timerCount+1);
+  await timers.at(-1)();
+  assert.equal(requests.slice(before).some(x=>x.url==='/qq/api/refresh'&&x.options.method==='POST'),true);
+  assert.equal(requests.slice(before).some(x=>x.url==='/qq/api/save'),false);
+  const beforeFailedSave=requests.length;
   get('schedule_time').valid=true;rejectSave=true;
-  await vm.runInContext('run()',context);assert.equal(requests.length,before+1);
+  await vm.runInContext('run()',context);assert.equal(requests.length,beforeFailedSave+1);
   assert.equal(requests.at(-1).url,'/qq/api/save');
   console.log('web UI mode, artist, capability and failed-save checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

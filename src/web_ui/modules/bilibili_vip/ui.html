@@ -91,7 +91,7 @@ html{--task-accent:var(--mp-accent);--task-accent-fg:var(--mp-on-accent)}
       <div class="src-row">
         <label class="radio-pill" data-src="account_center"><input type="radio" name="src" value="account_center">使用账号管理中的当前账号</label>
         <label class="radio-pill on" data-src="bili_chat"><input type="radio" name="src" value="bili_chat" checked>复用 B站聊天记录账号</label>
-        <label class="radio-pill" data-src="manual"><input type="radio" name="src" value="manual">手填 Cookie</label>
+        <label class="radio-pill" data-src="manual"><input type="radio" name="src" value="manual">手动粘贴 Cookie（保存到当前账号）</label>
       </div>
       <div id="accountCenterRow" class="note hide" style="margin-top:14px">请在“账号与 Cookie 管理”中添加或切换 B站大会员账号。</div>
       <div id="accountRow" style="margin-top:14px">
@@ -231,7 +231,7 @@ function fillAccounts(accounts){
   sel.value = cur;
   const box = $('accountNote');
   if (!accounts || !accounts.length){
-    box.innerHTML = '还没检测到 B 站登录态，先去左侧「B站聊天记录」页扫码登录。';
+    box.innerHTML = '还没有可用的 B 站登录态。请在“账号与 Cookie 管理”中添加账号，或先到“B站聊天记录”页登录。';
   }else{
     const act = accounts.find(a => a.id === (cur || '')) ||
                 accounts.find(a => a.active) || accounts[0];
