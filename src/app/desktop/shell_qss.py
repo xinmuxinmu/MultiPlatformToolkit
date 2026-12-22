@@ -20,9 +20,6 @@ QPushButton#workbenchNavButton:checked { background: palette(midlight); color: p
 QPushButton#workbenchNavButton:focus { border-color: palette(highlight); }
 QFrame#workbenchTopbar { background: palette(base); border: none; border-bottom: 1px solid palette(shadow); }
 QLabel#workbenchBreadcrumb { background: transparent; }
-QPushButton#workbenchDirectory { background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 0; }
-QPushButton#workbenchDirectory:hover { background: palette(alternate-base); border-color: palette(shadow); }
-QFrame#workbenchTopbarDivider { background: palette(shadow); border: none; }
 QPushButton#windowControl { background: transparent; border: none; border-radius: 8px; padding: 0; }
 QPushButton#windowControl:hover { background: palette(alternate-base); }
 QPushButton#windowControl:pressed { background: palette(midlight); }

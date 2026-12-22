@@ -218,17 +218,6 @@ class Topbar(TitleBar):
         self.breadcrumb.setObjectName("workbenchBreadcrumb")
         row.addWidget(self.breadcrumb)
         row.addStretch(1)
-        self.directory = QPushButton()
-        self.directory.setObjectName("workbenchDirectory")
-        self.directory.setFixedSize(32, 30)
-        self.directory.setToolTip("打开数据目录")
-        self.directory.setIconSize(QSize(16, 16))
-        self.directory.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_ROOT))))
-        row.addWidget(self.directory)
-        divider = QFrame()
-        divider.setObjectName("workbenchTopbarDivider")
-        divider.setFixedSize(1, 18)
-        row.addWidget(divider)
         self.controls = WindowControlBar(self)
         self.controls.minimize_requested.connect(lambda: self.window().showMinimized())
         self.controls.maximize_requested.connect(lambda: self.window().toggle_max_restore())
@@ -237,7 +226,6 @@ class Topbar(TitleBar):
 
     def refresh(self, group, name):
         self.breadcrumb.setText(f'<span style="color:{theme.color("muted")}">{html.escape(group)} / </span><span style="font-weight:600">{html.escape(name)}</span>')
-        self.directory.setIcon(line_icon("folder", "PlaceholderText", 16))
         self.controls.refresh_icons()
 
 

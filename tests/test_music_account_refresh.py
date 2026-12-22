@@ -98,7 +98,15 @@ class MusicAccountRefreshTests(unittest.TestCase):
         music_index = next(i for i, spec in enumerate(window.specs) if spec[0] == "音乐平台签到")
         window.select_page(welfare_index)
         welfare = window.pages.currentWidget()
-        welfare.tabs.setCurrentIndex(1)
+        # 先让左侧平台列表加载完成（末尾才会出现微博超话 / 吾爱破解 / 百度贴吧），再选中微博超话
+        DeferredApi.deliver(window.api.take_get("/welfare/api/state"), {
+            "platform": "kkidc",
+            "platforms": [{"id": "kkidc", "name": "白嫖服务器", "description": "kkidc 每日签到",
+                           "ads_removed": [], "notes": []}],
+            "fields": [], "config": {}, "cached": {}, "supports_status": True,
+            "running": False, "done": False, "summary": {}, "seq": 0, "config_path": "x",
+        })
+        welfare.platform_list.setCurrentRow(welfare.platform_list.count() - 3)
         self.assertEqual(window.api.gets[-1]["path"], "/signin/api/state")
         window.select_page(music_index)
         self.assertEqual(window.api.gets[-1]["path"], "/qq/api/state")

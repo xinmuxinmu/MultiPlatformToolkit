@@ -1534,7 +1534,8 @@ class DesktopPageTests(unittest.TestCase):
         page.on_activate()  # 重复激活不重复加载
         state_calls = [c for c in api.calls if c[1] == "/welfare/api/state"]
         self.assertEqual(len(state_calls), 1)
-        self.assertEqual(page.platform_list.count(), 2)
+        labels = [page.platform_list.item(i).text() for i in range(page.platform_list.count())]
+        self.assertEqual(labels, ["白嫖服务器", "GPT 中转站", "微博超话", "吾爱破解", "百度贴吧"])
         self.assertEqual(page.current, "kkidc")
         self.assertEqual(page.desc_label.text(), "kkidc 每日签到")
         self.assertIn("cookies", page._inputs)
@@ -1695,10 +1696,12 @@ class DesktopPageTests(unittest.TestCase):
         api.on_call = on_call
         with patch.object(task_switches, "SWITCHES_PATH", switch_path):
             page = WelfarePage(api)
-            tabs = [page.tabs.tabText(i) for i in range(page.tabs.count())]
-            self.assertEqual(tabs, ["福利签到", "微博超话", "吾爱破解", "百度贴吧"])
+            # 签到平台不再占用顶部页签，而是排在左侧平台列表末尾
+            self.assertFalse(hasattr(page, "tabs"))
             self.assertEqual(list(page.signin_pages), ["weibo", "pojie", "tieba"])
             page.on_activate()
+            labels = [page.platform_list.item(i).text() for i in range(page.platform_list.count())]
+            self.assertEqual(labels, ["白嫖服务器", "GPT 中转站", "微博超话", "吾爱破解", "百度贴吧"])
             # 福利平台详情页左上角有该平台的开关
             self.assertEqual(page.platform_switch.key, "kkidc")
             self.assertTrue(page.platform_switch.isChecked())
@@ -1714,7 +1717,7 @@ class DesktopPageTests(unittest.TestCase):
             self.assertEqual(page.platform_switch.key, "gpt456")
             self.assertTrue(page.platform_switch.isChecked())
 
-            # 关掉百度贴吧页签的开关
+            # 关掉百度贴吧（左侧列表末尾条目）的开关
             tieba = page.signin_pages["tieba"]
             self.assertIsNotNone(tieba.task_switch)
             tieba.task_switch.switch.setChecked(False)
@@ -1734,6 +1737,61 @@ class DesktopPageTests(unittest.TestCase):
             self.assertIn("已关闭开关，跳过：白嫖服务器", text)
             self.assertIn("签到任务已关闭开关，已跳过：百度贴吧", text)
             page.deleteLater()
+
+    def test_signin_platforms_switch_right_panel_from_bottom_of_platform_list(self):
+        from PySide6.QtWidgets import QTabWidget
+        from app.desktop.welfare_page import WelfarePage
+
+        api = self._make_api()
+
+        def on_call(method, path, body, params):
+            if path == "/welfare/api/state":
+                return self._state((params or {}).get("platform", "kkidc"))
+            if path == "/signin/api/state":
+                return {"config": {}, "running": False}
+            if path == "/signin/api/logs":
+                return {"logs": [], "summary": {}, "running": False}
+            return None
+
+        api.on_call = on_call
+        page = WelfarePage(api)
+        self.assertEqual(page.findChildren(QTabWidget), [])
+        # 构造时不发请求：签到页也还没有加载
+        self.assertEqual(api.calls, [])
+        page.on_activate()
+        labels = [page.platform_list.item(i).text() for i in range(page.platform_list.count())]
+        self.assertEqual(labels, ["白嫖服务器", "GPT 中转站", "微博超话", "吾爱破解", "百度贴吧"])
+        self.assertIs(page.content_stack.currentWidget(), page.right_splitter)
+        self.assertEqual([c[1] for c in api.calls if c[1].startswith("/signin")], [])
+
+        # 选中列表末尾的微博超话：右侧切换到对应签到页，并按需首次加载
+        page.platform_list.setCurrentRow(2)
+        self.assertIs(page.content_stack.currentWidget(), page.signin_pages["weibo"])
+        self.assertEqual([c[1] for c in api.calls if c[1].startswith("/signin")],
+                         ["/signin/api/state", "/signin/api/logs"])
+
+        # 选中吾爱破解：切换到它自己的签到页，也只加载它自己的状态
+        page.platform_list.setCurrentRow(3)
+        self.assertIs(page.content_stack.currentWidget(), page.signin_pages["pojie"])
+        self.assertEqual(len([c for c in api.calls if c[1] == "/signin/api/state"]), 2)
+
+        # 切回福利平台：右侧恢复福利平台详情，状态按新平台回填
+        page.platform_list.setCurrentRow(1)
+        self.assertIs(page.content_stack.currentWidget(), page.right_splitter)
+        self.assertEqual(page.current, "gpt456")
+        self.assertEqual(page.desc_label.text(), "GPT 中转站每日额度")
+
+        # 再点已加载过的微博超话：不重复请求，直接显示它自己的页面
+        api.calls.clear()
+        page.platform_list.setCurrentRow(2)
+        self.assertIs(page.content_stack.currentWidget(), page.signin_pages["weibo"])
+        self.assertEqual(api.calls, [])
+
+        # 从其他侧栏页面切回福利签到、且仍停在签到项上：刷新当前签到页
+        page.on_activate()
+        self.assertEqual([c[1] for c in api.calls if c[1].startswith("/signin")],
+                         ["/signin/api/state", "/signin/api/logs"])
+        page.deleteLater()
 
     def _login_state(self, platform="kugou_youth", has_accounts=False):
         return {

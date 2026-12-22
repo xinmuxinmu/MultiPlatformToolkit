@@ -1,4 +1,4 @@
-"""福利签到页面：左侧平台列表，右侧说明 / 配置 / 状态 / 日志。
+"""福利签到页面：左侧平台列表（福利平台 + 微博超话 / 吾爱破解 / 百度贴吧），右侧说明 / 配置 / 状态 / 日志。
 
 主窗口约定：构造页面时不发请求；服务就绪并切到本页时调用 on_activate() 首次加载，
 之后每 2 秒调用 poll() 增量拉取运行中任务的日志。
@@ -21,7 +21,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QFormLayout, QHBoxLayout, QLayout, QLineEdit, QListWidget, QListWidgetItem,
-    QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QTabWidget, QTreeWidget,
+    QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -49,6 +49,9 @@ _KEY_LABELS = {
     "phone_tail": "手机尾号", "awards": "奖励", "chances": "可领奖励",
     "song_done": "歌曲任务完成", "messages": "执行记录",
 }
+
+# 左侧平台列表里签到平台的条目标记（与福利平台 id 区分开）
+_SIGNIN_ITEM_PREFIX = "signin:"
 
 
 def _fmt(value) -> str:
@@ -103,7 +106,7 @@ class WelfarePage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
 
-        # 页面顶部工具栏：一键执行任务 + 当前平台状态刷新（两个标签页都可见）
+        # 页面顶部工具栏：一键执行任务 + 当前平台状态刷新
         top = QHBoxLayout()
         top.setSpacing(8)
         self.status_label = label("保存配置后即可执行；所有平台均已去掉广告类任务。", muted=True)
@@ -112,16 +115,15 @@ class WelfarePage(QWidget):
         self.run_all_button.setObjectName("welfareRunAll")
         self.run_all_button.setProperty("variant", "primary")
         self.run_all_button.setToolTip(
-            "启动开关处于开启状态且已配置凭据的福利平台任务，并执行三个签到页签中开关处于开启状态的任务；关闭的任务会被跳过。")
+            "启动开关处于开启状态且已配置凭据的福利平台任务，并执行左侧列表末尾三个签到平台（微博超话 / 吾爱破解 / 百度贴吧）中开关处于开启状态的任务；关闭的任务会被跳过。")
         self.refresh_button = self._button(top, "刷新状态", self.refresh_status)
         outer.addLayout(top)
 
-        self.tabs = QTabWidget()
-        self.welfare_tab = QWidget()
-        outer.addWidget(self.tabs, 1)
-        root = QVBoxLayout(self.welfare_tab)
+        page_body = QWidget()
+        root = QVBoxLayout(page_body)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
+        outer.addWidget(page_body, 1)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(10)
@@ -132,10 +134,14 @@ class WelfarePage(QWidget):
         self.platform_list.currentItemChanged.connect(self._platform_changed)
         splitter.addWidget(self.platform_list)
 
+        # 右侧内容区：福利平台详情，或微博超话 / 吾爱破解 / 百度贴吧各自的签到页
+        self.content_stack = QStackedWidget()
+        splitter.addWidget(self.content_stack)
+        splitter.setStretchFactor(1, 1)
+
         right = QSplitter(Qt.Orientation.Vertical)
         right.setHandleWidth(10)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(1, 1)
+        self.content_stack.addWidget(right)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -228,14 +234,13 @@ class WelfarePage(QWidget):
         self.cards.addWidget(self.state_card)
         self.cards.addStretch()
 
-        self.tabs.addTab(self.welfare_tab, "福利签到")
+        # 签到平台不再占用顶部页签，选中左侧列表末尾对应条目时切换到这里的页面
         self.signin_pages: dict[str, SigninSimplePage] = {}
         for key in SIGNIN_TARGETS:
             page = SigninSimplePage(api, target=key)
             page.attach_task_switch("signin", key)
             self.signin_pages[key] = page
-            self.tabs.addTab(page, SIGNIN_LABELS[key])
-        self.tabs.currentChanged.connect(self._tab_changed)
+            self.content_stack.addWidget(page)
 
         # 页面构造时不发请求：主窗口在服务就绪并切到本页时调用 on_activate()，
         # 之后每 2 秒调用一次 poll() 增量拉取运行中任务的日志。
@@ -248,29 +253,23 @@ class WelfarePage(QWidget):
         layout.addWidget(button)
         return button
 
-    def _tab_changed(self, index):
-        widget = self.tabs.widget(index)
-        for page in self.signin_pages.values():
-            if widget is page and not page._loaded:
-                page.on_activate()
-
     def on_activate(self):
         """主窗口在服务就绪、页面被选中时调用。只在首次进入时加载平台列表。"""
-        widget = self.tabs.currentWidget()
+        if not self._loaded and not self._loading:
+            self._load_initial()
+            return
+        widget = self.content_stack.currentWidget()
         if isinstance(widget, SigninSimplePage):
             if not widget._loaded:
                 widget.on_activate()
             else:
                 widget.refresh()
-            return
-        if not self._loaded and not self._loading:
-            self._load_initial()
 
     def poll(self):
         """主窗口定时调用：只在任务运行中增量拉取日志。"""
         if self.current and self._loaded and self._running:
             self._fetch_logs()
-        # 一键执行可能在未打开签到页签时已启动它们，因此这里无条件转发轮询（空闲时不发请求）。
+        # 一键执行可能在未打开签到页时已启动它们，因此这里无条件转发轮询（空闲时不发请求）。
         for page in self.signin_pages.values():
             page.poll()
 
@@ -379,17 +378,33 @@ class WelfarePage(QWidget):
             entry.setData(Qt.ItemDataRole.UserRole, item["id"])
             entry.setToolTip(item.get("description") or item["name"])
             self.platform_list.addItem(entry)
+        # 三个签到平台接在福利平台列表末尾，作为同一列表的条目
+        for key in SIGNIN_TARGETS:
+            entry = QListWidgetItem(SIGNIN_LABELS[key])
+            entry.setData(Qt.ItemDataRole.UserRole, _SIGNIN_ITEM_PREFIX + key)
+            entry.setToolTip(f"{SIGNIN_LABELS[key]}每日签到")
+            self.platform_list.addItem(entry)
         self.platform_list.setCurrentRow(0)
         self.platform_list.blockSignals(False)
         self._loaded = True
-        self.status_label.setText(f"已加载 {len(self.platforms)} 个平台：选择左侧平台后配置账号，执行结果会显示在下方日志区。")
+        self.status_label.setText(
+            f"已加载 {len(self.platforms)} 个福利平台和 {len(SIGNIN_TARGETS)} 个签到平台："
+            "选择左侧平台后配置账号，执行结果会显示在右侧。")
         self._apply_state(data, reset_log=True)
 
     def _platform_changed(self, *_args):
         item = self.platform_list.currentItem()
         if item is None or not self._loaded:
             return
-        pid = item.data(Qt.ItemDataRole.UserRole)
+        pid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if pid.startswith(_SIGNIN_ITEM_PREFIX):
+            page = self.signin_pages.get(pid[len(_SIGNIN_ITEM_PREFIX):])
+            if page is not None:
+                self.content_stack.setCurrentWidget(page)
+                if not page._loaded:
+                    page.on_activate()
+            return
+        self.content_stack.setCurrentWidget(self.right_splitter)
         if pid == self.current and self.state:
             return
         self._close_dialog()
@@ -605,7 +620,7 @@ class WelfarePage(QWidget):
         self.run_state.setText(f"启动失败：{message}")
 
     def run_all(self):
-        """一键执行：只启动开关处于开启状态的福利平台与三个签到页签对应的平台。"""
+        """一键执行：只启动开关处于开启状态的福利平台与左侧列表末尾三个签到平台对应的任务。"""
         if self._batch_pending:
             return False
         if not self._loaded:
@@ -681,7 +696,7 @@ class WelfarePage(QWidget):
         if started_signin:
             parts.append("已启动签到任务：" + "、".join(started_signin))
         if refused_signin:
-            parts.append("签到任务未启动：" + "、".join(refused_signin) + "，请到对应页签查看原因")
+            parts.append("签到任务未启动：" + "、".join(refused_signin) + "，请到左侧列表对应的签到平台查看原因")
         if disabled_signin:
             parts.append("签到任务已关闭开关，已跳过：" + "、".join(disabled_signin))
         self.status_label.setText("一键执行任务：" + "；".join(parts) + "。")

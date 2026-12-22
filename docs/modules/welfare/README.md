@@ -67,8 +67,8 @@
 
 ## 任务开关与「一键执行任务」
 
-- 「福利签到」页面现在有 4 个页签：**福利签到**（9 个福利平台列表）+ **微博超话**、**吾爱破解**、**百度贴吧**（原「一键签到」的三个平台拆成独立页签，各自只显示 / 只执行自己的平台；登录弹窗打开时默认定位到对应平台）。
-- 每个任务页左上角都有一个「一键执行」开关（`TaskSwitchBar`）：音乐平台签到的 QQ 音乐 / 网易云音乐 / 酷狗音乐、平台任务的 B站大会员 / 小黑盒 / 抖音粉丝团、福利签到里的每个福利平台详情页，以及三个签到页签。
+- 「福利签到」页面左侧是统一平台列表：9 个福利平台后面依次是 **微博超话**、**吾爱破解**、**百度贴吧**（原「一键签到」的三个平台，各自只显示 / 只执行自己的平台；登录弹窗打开时默认定位到对应平台）。选中列表末尾的签到条目时，右侧切换到它自己的签到页，不再占用顶部页签。
+- 每个任务页左上角都有一个「一键执行」开关（`TaskSwitchBar`）：音乐平台签到的 QQ 音乐 / 网易云音乐 / 酷狗音乐、平台任务的 B站大会员 / 小黑盒 / 抖音粉丝团、福利签到里的每个福利平台详情页，以及列表末尾的三个签到平台。
 - 开关状态持久化在 `data/task_switches.json`（默认全部开启）；关闭后点页面的「一键执行任务」会跳过该任务并在提示里列出「已关闭跳过」，单独点该任务的「启动 / 执行任务」仍可手动运行。福利平台的一键执行会把开关开启的平台 id 列表传给 `POST /welfare/api/run-all` 的 `platforms` 字段。
 
 ## 使用
@@ -110,7 +110,7 @@
 - `src/modules/welfare/routes.py`：FastAPI 路由（含 6 个快捷登录接口）。
 - `src/modules/welfare/login.py`：快捷登录。酷狗扫码协议（`qr_start` / `qr_poll`、写入账号配置、`login.json` 保存设备 mid；酷狗提现扫码后用 `kugou_withdraw.probe_token` 校验并保留已有 openid）、浏览器快捷登录（注册 `welfare_netease` / `welfare_bing` / `welfare_kkidc` 会话、校验接口、写入 Cookie 配置）与表单快捷登录（`form_submit` 校验并写入 GPT 中转站 / 雨云 / 中国移动配置）。
 - `src/modules/welfare/<平台 id>.py`：9 个适配器。每个适配器声明 `NAME`、`GROUP`、`DESCRIPTION`、`ADS_REMOVED`、`NOTES`、`FIELDS`，并实现 `run(config, log)` 与 `status(config, log)`。
-- `src/app/desktop/welfare_page.py`：自包含的 Qt 页面（平台列表、说明、动态表单、快捷登录按钮、执行与状态树、日志）。构造时不发任何请求；主窗口在服务就绪并切到本页时调用 `on_activate()` 首次加载平台列表，之后每 2 秒调用 `poll()` 在任务运行中增量拉取日志。页签为「福利签到 + 微博超话 + 吾爱破解 + 百度贴吧」。
+- `src/app/desktop/welfare_page.py`：自包含的 Qt 页面（平台列表、说明、动态表单、快捷登录按钮、执行与状态树、日志）。构造时不发任何请求；主窗口在服务就绪并切到本页时调用 `on_activate()` 首次加载平台列表，之后每 2 秒调用 `poll()` 在任务运行中增量拉取日志。左侧平台列表在 9 个福利平台之后追加「微博超话 / 吾爱破解 / 百度贴吧」三个签到条目，右侧用 `QStackedWidget` 在福利平台详情与对应签到页之间切换。
 - `src/app/desktop/welfare_login.py`：登录弹窗 `WelfareQrDialog`（扫码二维码 + 2 秒轮询）、`WelfareBrowserLoginDialog`（打开登录窗口 → 读取并保存）与 `WelfareFormLoginDialog`（填写凭据 → 提交校验）。
 - `src/app/task_switches.py` / `src/app/desktop/task_switch.py`：每个任务左上角「一键执行」开关的持久化与控件（`TaskSwitchBar`）；`src/app/desktop/task_run_bar.py` 的一键执行只启动开关开启的任务。
 - 接入点：`src/app/server.py` 注册 `welfare_router`；`src/app/desktop/window.py` 的侧栏 `specs` 增加「福利签到」。
@@ -136,4 +136,5 @@ $env:PYTHONPATH = "src"
 - 2026-12-22（雨云 403 修复与联网验证）：用户实际运行日志为登录成功、积分 200，但 `POST /user/reward/tasks` 报 403。抓包定位到两个问题：① 签到 POST 没有带 `X-CSRF-Token` 头（取到的 token 只给了提现），服务端返回 HTTP 403 `{"code":10012,"message":"CSRFToken 验证失败"}`；② `Session.post` 先 `raise_for_status()` 再解析 JSON，导致 HTTP 400 + `code=10004`「验证码校验失败」被当成普通 HTTP 异常，永远走不到求解验证码分支。已改为所有 POST 自动附带 `X-CSRF-Token`、按 JSON 业务码判定并透出服务端 message。真实账号联网复测：POST 通过 CSRF 校验，服务端要求人机验证，因配置里 `captcha_token` 为空，结果如实停在「需要验证码，自动求解失败」，未签到成功；`tests/test_welfare.py` 77 项离线测试通过（新增 6 项雨云 CSRF / 业务码用例）。
 - 2026-12-22（雨云 API 密钥模式）：雨云官方 Apifox 文档（当日更新）要求 `GET/POST /user/reward/tasks` 使用请求头 `x-api-key`；适配器新增可选 `api_key` 字段（密钥字段，留空保留），配置后优先走 `ApiKeySigner`（不登录、不请求 CSRF、不带验证码），`run` / `status` 均支持；未配置时仍走原账密 + 求解 API 流程。`tests/test_welfare.py` 的 `RainyunCheckinTests` 10 项通过（新增 5 项：登录 10004 提示、x-api-key 头与积分读取、API 密钥模式签到不触发登录、服务端验证码 message 如实返回）。
 - 2026-12-22（九平台快捷登录 + 页签迁移 + 任务开关）：`tests/test_welfare.py` 98 项、`tests/test_platform_tasks_page.py`、`tests/test_simple_task_pages.py`、`tests/test_desktop_startup.py` 全部通过（全量 `pytest tests` 2952 项通过、12 项跳过；连续 6 次重复运行稳定）。新增覆盖：kkidc 浏览器登录注册（端口 9364 / Cookie 去重 / 未登录识别）、酷狗提现扫码（appid 3114 取码、校验 token、保留旧 openid、校验失败不写配置）、GPT 中转站 / 雨云 / 中国移动表单登录校验与写回（含原地更新、留空沿用已保存字段、失败保留原配置）、`/welfare/api/login/submit` 路由、`/welfare/api/run-all` 的 `platforms` 过滤；福利页四页签与每平台开关绑定持久化、三个签到页签 + 音乐 + 平台任务开关对一键执行的拦截及「已关闭跳过」提示。联网冒烟：临时数据目录下经 FastAPI 调用 `kkidc/gpt456/rainyun/cmcc/kugou_withdraw` 的 `/welfare/api/state` 均返回对应登录模式和按钮文案；`kugou_withdraw` 的 `/welfare/api/login/qr-start` 返回真实二维码（36 位 key + base64 图片）；`gpt456` 空密码提交返回 400 提示。离屏 UI 走查确认：福利签到页签为「福利签到 / 微博超话 / 吾爱破解 / 百度贴吧」，任务左上角开关与配置卡片正常显示；顺手修复了右侧滚动区在较矮窗口下压缩配置卡片导致多行输入框压住保存按钮的问题（`cards` 布局改 `SetMinimumSize`，现在超出可滚动）。
+- 2026-12-22（签到平台从顶部页签移到左侧列表末尾）：「福利签到」页面去掉顶部 `QTabWidget`，微博超话 / 吾爱破解 / 百度贴吧作为左侧平台列表的最后三项（排在 9 个福利平台之后），右侧用 `QStackedWidget` 在福利平台详情与对应签到页之间切换；签到页仍在首次选中时才加载状态，切回已加载的签到项不重复请求，从侧栏重新进入页面且停在签到项时刷新当前签到页。`tests/test_welfare.py`、`tests/test_desktop_startup.py`、`tests/test_music_account_refresh.py`、`tests/test_simple_task_pages.py` 全部通过（含新增的列表顺序 / 右侧页面切换用例）；离屏渲染确认左侧 12 项（9 福利 + 3 签到）与右侧签到页显示正常。
 - **尚未完成**：新增的 5 类快捷登录（白嫖服务器浏览器登录、酷狗提现扫码、GPT 中转站 / 雨云 / 中国移动表单登录）没有用真实账号联网走完「登录 → 校验 → 写入配置」全流程（仅验证了接口协议、参数和失败分支）；酷狗提现扫码得到的登录态是否被提现接口接受、雨云登录是否触发验证码，以弹窗 / 页面提示为准。旧有网易云快捷登录也未在本次重新实测弹窗扫码；首次使用若遇到接口变更或风控提示，以页面弹窗 / 日志与「最近结果」里的原始报错为准。

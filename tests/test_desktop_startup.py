@@ -99,9 +99,11 @@ class DesktopStartupTests(unittest.TestCase):
         welfare_index = self.page_index("福利签到")
         self.window.select_page(welfare_index)
         page = self.window.pages.currentWidget()
-        self.assertEqual([page.tabs.tabText(i) for i in range(page.tabs.count())],
-                         ["福利签到", "微博超话", "吾爱破解", "百度贴吧"])
-        self.assertEqual([page.tabs.widget(i) for i in (1, 2, 3)],
+        self.assertEqual(page.content_stack.indexOf(page.right_splitter), 0)
+        # 三个签到平台不再是顶部页签：放在右侧内容区，由左侧平台列表末尾的条目切换
+        self.assertFalse(hasattr(page, "tabs"))
+        self.assertEqual(list(page.signin_pages), ["weibo", "pojie", "tieba"])
+        self.assertEqual([page.content_stack.widget(i) for i in (1, 2, 3)],
                          [page.signin_pages[key] for key in ("weibo", "pojie", "tieba")])
         self.assertFalse(hasattr(page, "signin_page"))
         self.assertNotIn("一键签到", [name for name, *_ in self.window.specs])
