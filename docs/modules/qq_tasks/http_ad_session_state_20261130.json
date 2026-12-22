@@ -1,0 +1,89 @@
+{
+  "started_at": "2026-11-30T16:25:18+08:00",
+  "scope": "anonymous_source_confirmed_response_session_state_diagnostic",
+  "host": "tmead.y.qq.com",
+  "path": "/maproxy/getAd",
+  "method": "POST",
+  "steps": [
+    {
+      "started_at": "2026-11-30T16:25:18+08:00",
+      "network_request_calls": 1,
+      "request_field_names": [
+        "msg_ad_req_info",
+        "msg_phone_info",
+        "seq",
+        "time"
+      ],
+      "ad_session_cookie_from_immediate_response_sent": false,
+      "last_pull_time_from_immediate_response_sent": false,
+      "seq_generated_for_this_request": true,
+      "seq_value_saved": false,
+      "request_body_values_saved": false,
+      "response_received": true,
+      "http_status": 200,
+      "response_media_type": "application/json",
+      "response_identity_encoded": true,
+      "response_bytes_read": 426,
+      "response_truncated": false,
+      "session_state_projection": {
+        "eligible_for_one_followup": false,
+        "reward_verified": false,
+        "cookie_present": true,
+        "cookie_type": "null",
+        "cookie_nonblank": false,
+        "time_present": true,
+        "time_type": "null",
+        "time_positive_signed_long": false,
+        "response_session_values_saved": false,
+        "stop_reason": "unconfirmed_response_root_fields"
+      },
+      "ad_projection": {
+        "http_status": 200,
+        "response_bytes": 426,
+        "json_object": true,
+        "reward_verified": false,
+        "root_type": "object",
+        "status_fields": {
+          "ret": {
+            "type": "null"
+          }
+        },
+        "message": {
+          "type": "null"
+        },
+        "positions_type": "array",
+        "position_count": 0,
+        "ad_count": 0,
+        "ad_structure_complete": true,
+        "verify_str_present": false,
+        "ad_list_types": {},
+        "invalid_position_count": 0,
+        "invalid_ad_count": 0,
+        "ad_object_count": 0
+      },
+      "finished_at": "2026-11-30T16:25:18+08:00",
+      "elapsed_seconds": 0.188
+    }
+  ],
+  "request_limit": 2,
+  "retries_enabled": false,
+  "redirects_enabled": false,
+  "cookie_jar_enabled": false,
+  "account_cookie_sent": false,
+  "authorization_sent": false,
+  "device_identity_sent": false,
+  "cid_sent": false,
+  "sdk_compatibility_claimed": false,
+  "client_capability_flags_sent": false,
+  "raw_response_saved": false,
+  "proof_values_saved": false,
+  "ad_session_values_saved": false,
+  "impression_events_sent": 0,
+  "watch_events_sent": 0,
+  "reward_reports_sent": 0,
+  "reward_claims_sent": 0,
+  "reward_verified": false,
+  "network_request_calls": 1,
+  "conditional_followup_sent": false,
+  "finished_at": "2026-11-30T16:25:18+08:00"
+}

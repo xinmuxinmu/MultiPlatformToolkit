@@ -1,0 +1,1739 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""QQ 音乐每日签到 + 乐迷勋章每日签到。
+
+- 日常签到：登录 y.qq.com 后拿 uin / qqmusic_key，请求
+  u6.y.qq.com/cgi-bin/musics.fcg 的 ActCenterSignNewSvr.SignIn。
+  当前活动 ID 是 Z25hHGi（积分中心页实际调用，ScenesID=2）。
+- 乐迷勋章：musicu.fcg 的 medalHall 系列接口。
+  GetUserAllMedalByModuleID 拿账号全部勋章，SignIn 逐枚签到。
+  MedalID 必须传字符串，传数字会返回 10006。
+
+签到接口只提交一次，不重试轰炸；重复签到按成功处理。
+
+（QQ 日签卡 / 晚安卡已移除：ti.qq.com 那套登录页是手机体验推广页，
+桌面扫码授权拿不到 p_skey，点「完成登录」也不会回填，留着只会误导。）
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import gzip
+import hashlib
+import json
+import random
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from app.paths import DATA_ROOT
+
+VERSION = "1.6.0"
+APP_ID = "qq-tasks"
+
+HOME = DATA_ROOT / "qq_tasks"
+HOME.mkdir(parents=True, exist_ok=True)
+MUSIC_CONFIG = HOME / "music.json"
+STATE_PATH = HOME / "state.json"
+
+MUSIC_ACT_ID = "Z25hHGi"
+MUSIC_SCENES_ID = "2"
+MUSIC_URL = "https://u6.y.qq.com/cgi-bin/musics.fcg"
+MEDAL_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+MEDAL_MODULE_ID = 2   # 乐迷勋章所在的勋章模块
+
+QQ_UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36 "
+         "QQJSSDK/1.3 /ANDROIDQQMUSIC/11050108 QQMusic/11.5.1.8 H5/1")
+
+DEFAULT_MUSIC = {"cookie": "", "sign_enable": True, "medal_enable": True,
+                 "medal_tasks_enable": True, "medal_task_types": None,
+                 "medal_selected_ids": None, "card_pool_enable": True,
+                 "moneytree_enable": True,
+                 "auto_all_free": True, "card_draw_enable": False,
+                 "lottery_enable": True, "family_enable": True, "family_id": "",
+                 "redpack_enable": True,
+                 "schedule_enabled": False, "schedule_time": "09:30"}
+
+# 与官方勋章 H5 的跳转逻辑一致：明确声明 NeedReportCondition 的浏览任务
+# 先真实访问再上报。2026-12-22 用户要求移除早期“不能空动作上报”的约束，
+# 以下非付费动作类型也直接尝试官方 CgiReportCondition，并以服务端回读为准。
+REPORT_TASK_TYPES = ("page_browsed", "homepage_browsed", "comm_jump",
+                     "jump_external_app_singer")
+SHARE_TASK_TYPES = ("share_song", "share_medal")
+REPORT_ONLY_TASK_TYPES = (
+    "watch_ads_new", "watch_ads", "watch_ads_blind_box_singer",
+    "watch_ads_lottery", "second_click_ads_singer",
+    "npickone_task_extra_watch_ad", "blind_task_extra_watch_ad",
+    "watch_ad_pick_one_reward",
+    "extra_download_watch_ads", "extra_download_active_user",
+    "extra_download_new_user",
+    "listen_song", "share_song", "share_medal",
+    "mp_reward_light", "ai_sing_singer", "calendar_reminder",
+)
+# 勋章详情页其余入口的单条任务：GetTaskInfo 用 From 区分入口。
+# From=12 是“好礼n选1-二次激励”，此前漏接。
+EXTRA_TASK_FROMS = (1, 2, 3, 5, 6, 7, 12)
+# 使用 MedalExtraTaskSrv / ExtraReportCondition 的额外任务。
+EXTRA_API_TASK_TYPES = (
+    "watch_ad_pick_one_reward",
+    "extra_download_watch_ads", "extra_download_active_user",
+    "extra_download_new_user",
+)
+# 单次执行里每个「直接上报」类任务最多上报几次，以及两次上报之间的间隔。
+REPORT_MAX_ROUNDS = 20
+SHARE_REPORT_INTERVAL = 1.6
+
+AUTO_MEDAL_TASK_TYPES = (*REPORT_TASK_TYPES, *REPORT_ONLY_TASK_TYPES, "medal_praised_singer")
+PAID_TYPE_RE = re.compile(
+    r"(?:^buy_|^open_.*vip|supvip|supersubscr|super_subscr|paid|payment|"
+    r"^mp_light_activity$|_light_activity_|^song_reward$|^gather_stars_|"
+    r"^fan_club_open_|^ai_dou_tao_consumption|^open_.*lightsign)", re.I)
+PAID_TITLE_RE = re.compile(r"购买|付费|付邮|充值|开通|续费|金币兑换|消耗金币|超级会员|开超会")
+
+_cfg_lock = threading.Lock()
+# 刷新与执行共享同一把锁，防止较早请求的旧进度晚返回后覆盖执行结果。
+OPERATION_LOCK = threading.Lock()
+
+
+class QQError(Exception):
+    pass
+
+# ---------------------------------------------------------------- 配置
+
+def _load(path: Path, default: dict) -> dict:
+    cfg = json.loads(json.dumps(default))
+    try:
+        if path.exists():
+            saved = json.loads(path.read_text("utf-8"))
+            if isinstance(saved, dict):
+                cfg.update({k: v for k, v in saved.items() if k in cfg})
+    except Exception:
+        pass
+    return cfg
+
+def _save(path: Path, cfg: dict):
+    with _cfg_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+        tmp.replace(path)
+
+def load_music() -> dict:
+    data = _load(MUSIC_CONFIG, DEFAULT_MUSIC)
+    from modules.account_center import cookies as cookie_accounts
+    cookie_accounts.migrate_legacy("qq_music", {"cookie": data.get("cookie", "")})
+    account_id = cookie_accounts.active_account_id("qq_music")
+    if account_id or cookie_accounts.was_managed("qq_music"):
+        data["cookie"] = cookie_accounts.get_credentials("qq_music", account_id).get("cookie", "")
+    return data
+
+def save_music(cfg: dict):
+    data = {k: cfg.get(k, v) for k, v in DEFAULT_MUSIC.items()}
+    if not isinstance(data["cookie"], str):
+        raise ValueError("Cookie 必须是文本")
+    data["cookie"] = norm_cookie(data["cookie"])
+    for key in ("sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable",
+                "moneytree_enable",
+                "auto_all_free", "card_draw_enable", "lottery_enable", "family_enable",
+                "redpack_enable", "schedule_enabled"):
+        if not isinstance(data[key], bool):
+            raise ValueError(f"{key} 必须是布尔值")
+    if not isinstance(data["family_id"], str):
+        raise ValueError("family_id 必须是文本")
+    data["family_id"] = data["family_id"].strip()
+    for key in ("medal_task_types", "medal_selected_ids"):
+        if data[key] is not None:
+            if not isinstance(data[key], list) or any(not isinstance(x, (str, int))
+                                                     for x in data[key]):
+                raise ValueError(f"{key} 必须是列表或 null")
+            data[key] = list(dict.fromkeys(str(x).strip() for x in data[key] if str(x).strip()))
+    from modules.qq_tasks import scheduler
+    scheduler.validate_config(data)
+    _save(MUSIC_CONFIG, data)
+    from modules.account_center import cookies as cookie_accounts
+    if data["cookie"] or cookie_accounts.active_account_id("qq_music"):
+        cookie_accounts.set_credentials("qq_music", {"cookie": data["cookie"]}, source="settings")
+
+def load_state() -> dict:
+    try:
+        data = json.loads(STATE_PATH.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def save_state(data: dict):
+    try:
+        _save(STATE_PATH, data)
+    except OSError:
+        pass
+
+# ---------------------------------------------------------------- Cookie
+
+def parse_cookie(text: str) -> dict:
+    out = {}
+    for part in (text or "").replace("\r", ";").replace("\n", ";").split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+def norm_cookie(text: str) -> str:
+    text = (text or "").strip()
+    if text.lower().startswith("cookie:"):
+        text = text[7:]
+    return "; ".join(f"{k}={v}" for k, v in parse_cookie(text).items())
+
+def _uin_of(ck: dict) -> str:
+    return str(ck.get("uin") or ck.get("wxuin") or "").strip().lstrip("o")
+
+def music_ready(cookie: str) -> bool:
+    ck = parse_cookie(cookie)
+    return bool((ck.get("qqmusic_key") or ck.get("qm_keyst")) and _uin_of(ck))
+
+def _g_tk(cookie: str) -> int:
+    ck = parse_cookie(cookie)
+    key = ck.get("qqmusic_key") or ck.get("qm_keyst") or ck.get("p_skey") or ck.get("skey") or ""
+    h = 5381
+    for ch in key:
+        h = ((h << 5) + h + ord(ch)) & 0x7FFFFFFF
+    return h
+
+# ---------------------------------------------------------------- HTTP
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # RPC endpoints are fixed. Never forward account headers to a redirect.
+        return None
+
+
+def _post_json(url: str, body: str, headers: dict, timeout=20) -> dict:
+    req = urllib.request.Request(url, data=body.encode("utf-8"), method="POST",
+                                 headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if "gzip" in (resp.headers.get("Content-Encoding") or "").lower():
+                raw = gzip.decompress(raw)
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise QQError(f"接口返回 HTTP {exc.code}，已阻止认证请求跳转") from None
+        raw = exc.read()
+        if not raw:
+            raise QQError(f"接口返回 HTTP {exc.code}")
+    except Exception:  # noqa: BLE001
+        raise QQError("接口请求失败，未重试") from None
+    text = raw.decode("utf-8", "ignore")
+    try:
+        payload = json.loads(text)
+    except Exception:
+        raise QQError("接口返回的不是 JSON") from None
+    if not isinstance(payload, dict):
+        raise QQError("接口返回结构异常")
+    return payload
+
+# ---------------------------------------------------------------- QQ 音乐
+
+def _number(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+def _enabled(value) -> bool:
+    return value is True or str(value).lower() in ("1", "true", "yes")
+
+def _service_result(payload: dict) -> tuple[int, object]:
+    """缺 req/code 不能按成功处理，否则限流/登录页会变成假完成。"""
+    if "code" not in payload or _number(payload["code"], -1) != 0:
+        raise QQError(f"QQ 音乐返回错误：{payload.get('code', '缺少状态码')}")
+    req = payload.get("req_0")
+    if not isinstance(req, dict) or "code" not in req:
+        raise QQError("QQ 音乐接口返回结构异常（缺少任务响应）")
+    code = _number(req["code"], -1)
+    if code in (1000, 500003):
+        raise QQError("QQ 音乐 Cookie 已失效，请重新快捷登录")
+    return code, req.get("data")
+
+def _task_identity(task: dict) -> str:
+    return str(task.get("TaskID") or hashlib.sha256(
+        json.dumps([task.get("TaskType"), task.get("Title"), task.get("ExtInfoStr"),
+                    task.get("BtnJumpURL")], ensure_ascii=False).encode()).hexdigest()[:20])
+
+def _flatten_tasks(data: dict) -> list[dict]:
+    """兼容旧 Detail[]、当前 Detail.TaskList 和顶层 TaskList。"""
+    tasks = []
+    seen = set()
+
+    def collect(node):
+        if isinstance(node, list):
+            for item in node:
+                collect(item)
+        elif isinstance(node, dict):
+            if "TaskType" in node or "TaskID" in node:
+                key = _task_identity(node)
+                if key not in seen:
+                    tasks.append(node)
+                    seen.add(key)
+                return
+            for key in ("Detail", "TaskList"):
+                collect(node.get(key))
+
+    collect(data)
+    return tasks
+
+class MusicClient:
+    def __init__(self, cookie: str):
+        self.cookie = norm_cookie(cookie)
+        ck = parse_cookie(self.cookie)
+        self.uin = _uin_of(ck)
+        if not music_ready(self.cookie):
+            raise QQError("QQ 音乐 Cookie 里缺少 uin 或 qqmusic_key，请重新登录")
+
+    def _comm(self) -> dict:
+        return {
+            "g_tk": _g_tk(self.cookie), "uin": self.uin, "format": "json",
+            "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
+            "platform": "h5", "needNewCode": 1,
+        }
+
+    def _medal_call(self, module: str, method: str, param: dict):
+        """勋章接口统一走 musicu.fcg，req_0 单个模块。"""
+        payload = {
+            "comm": self._comm(),
+            "req_0": {"module": module, "method": method, "param": param},
+        }
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
+                + hashlib.md5(("CJBPACrRuNy7" + body).encode()).hexdigest())
+        data = _post_json(f"{MEDAL_URL}?sign={sign}", body, {
+            "User-Agent": QQ_UA, "Content-Type": "application/json",
+            "Origin": "https://i.y.qq.com", "Referer": "https://y.qq.com/",
+            "Cookie": self.cookie,
+        })
+        return _service_result(data)
+
+    def medals(self) -> list[dict]:
+        code, data = self._medal_call(
+            "music.medalHall.MedalHallBaseDataSrv", "GetUserAllMedalByModuleID",
+            {"ModuleID": MEDAL_MODULE_ID, "SortType": 2,
+             "FirstDisplayPageSize": 20, "Limit": 0})
+        if code != 0 or not isinstance(data, dict):
+            raise QQError(f"拉取勋章列表失败（code={code}）")
+        shown = {str(x.get("MedalID")): x for x in (data.get("DisplayList") or [])}
+        out = []
+        for item in (data.get("InfoList") or []):
+            mid = str(item.get("MedalID") or "").strip()
+            if not mid:
+                continue
+            info = shown.get(mid) or {}
+            out.append({
+                "id": mid,
+                "name": str(info.get("Name") or ""),
+                "level": int(item.get("Level") or 0),
+                "pic": str(info.get("PicURL") or ""),
+            })
+        return out
+
+    def medal_status(self, medal_id: str) -> dict:
+        code, data = self._medal_call(
+            "music.medalHall.MedalSignInSrv", "GetSignInDetailPage",
+            {"MedalID": str(medal_id)})
+        if code != 0 or not isinstance(data, dict):
+            raise QQError(f"查询勋章状态失败（code={code}）")
+        return {
+            "signed": int(data.get("HasSignIn") or 0) == 1,
+            "continue_days": int(data.get("ContinueDays") or 0),
+            "sign_number": int(data.get("SignInNumber") or 0),
+        }
+
+    def medal_sign(self, medal_id: str) -> dict:
+        """单枚勋章签到；返回签到后的状态，失败抛 QQError。
+
+        SignInMode=1 / NeedMedalFanValue=1 是勋章详情页实际发的参数，
+        少了这两个会返回 10000。
+        """
+        code, _ = self._medal_call(
+            "music.medalHall.MedalSignInSrv", "SignIn",
+            {"MedalID": str(medal_id), "NeedMedalFanValue": 1, "SignInMode": 1})
+        if code in (30001, 40001):
+            return {"already": True, "signed": True,
+                    "continue_days": 0, "sign_number": 0,
+                    "msg": "今天已经签到过了"}
+        if code != 0:
+            raise QQError(f"签到失败（code={code}）")
+        try:
+            st = self.medal_status(medal_id)
+        except QQError as exc:
+            return {"signed": None, "already": False, "verified": False,
+                    "msg": "签到已提交，状态待核对", "verify_error": str(exc)}
+        if not st["signed"]:
+            return {**st, "already": False, "verified": True,
+                    "msg": "签到已提交，服务端尚未确认完成"}
+        st["already"] = False
+        extra = []
+        if st.get("continue_days"):
+            extra.append(f"连续 {st['continue_days']} 天")
+        if st.get("sign_number"):
+            extra.append(f"累计 {st['sign_number']} 次")
+        st["msg"] = "签到成功" + (f"（{'，'.join(extra)}）" if extra else "")
+        return st
+
+    def task_list(self, medal_id: str) -> list[dict]:
+        code, data = self._medal_call(
+            "music.medalHall.MedalTaskSrv", "GetTaskList",
+            {"From": 1, "MedalID": str(medal_id)})
+        if code != 0 or not isinstance(data, dict):
+            raise QQError(f"拉取勋章任务失败（code={code}）")
+        return _flatten_tasks(data)
+
+    def report_task(self, medal_id: str, task: dict) -> tuple[bool, int]:
+        code, _ = self._medal_call(
+            "music.medalHall.MedalTaskSrv", "CgiReportCondition",
+            {"TaskType": str(task.get("TaskType") or ""),
+             "MedalID": str(medal_id),
+             "ExtInfoStr": str(task.get("ExtInfoStr") or "")})
+        return code == 0, code
+
+    def report_share(self, medal_id: str, task: dict) -> tuple[bool, int]:
+        """上报一次分享完成。
+
+        分享类任务（share_song / share_medal）没有网页入口，官方客户端的
+        分享面板点完就是发一次 CgiReportCondition；服务端不校验分享渠道，
+        只按次累加，所以每次都单独上报并由调用方回读进度确认，不批量盲报。
+        """
+        return self.report_task(medal_id, task)
+
+    def report_extra_task(self, medal_id: str, task: dict) -> tuple[bool, int]:
+        """MedalExtraTaskSrv 入口任务的条件上报（限时惊喜、好礼N选1）。"""
+        code, _ = self._medal_call(
+            "music.medalHall.MedalExtraTaskSrv", "ExtraReportCondition",
+            {"TaskType": str(task.get("TaskType") or ""),
+             "MedalID": str(medal_id),
+             "Token": ""})
+        return code == 0, code
+
+    def extra_tasks(self, medal_id: str) -> list[dict]:
+        """勋章详情页其它入口的单条任务（抽奖球、二次激励、盲盒、N选1 等）。
+
+        GetTaskList 只给主任务列表；这些入口的任务靠 GetTaskInfo 按 From
+        读取，另有“限时惊喜任务”和“免费领礼物”走 MedalExtraTaskSrv。
+        单个入口失败不影响其它入口。
+        """
+        out = []
+        seen = set()
+
+        def add(task):
+            if not isinstance(task, dict):
+                return
+            if not str(task.get("TaskType") or "").strip():
+                return
+            key = _task_identity(task)
+            if key in seen:
+                return
+            seen.add(key)
+            out.append(task)
+
+        for frm in EXTRA_TASK_FROMS:
+            try:
+                code, data = self._medal_call(
+                    "music.medalHall.MedalTaskSrv", "GetTaskInfo",
+                    {"From": frm, "GroupKeyType": 1, "GroupKey": str(medal_id)})
+            except QQError:
+                continue
+            if code != 0 or not isinstance(data, dict):
+                continue
+            add(data.get("Info"))
+        try:
+            code, data = self._medal_call(
+                "music.medalHall.MedalExtraTaskSrv", "GetExtraTaskInfo",
+                {"MedalID": str(medal_id), "ModuleIDs": [1]})
+        except QQError:
+            pass
+        else:
+            if code == 0 and isinstance(data, dict):
+                for task in _flatten_tasks(data):
+                    add(task)
+        try:
+            code, data = self._medal_call(
+                "music.medalHall.MedalExtraTaskSrv", "GetWatchAdPickOneModule",
+                {"MedalID": str(medal_id)})
+        except QQError:
+            pass
+        else:
+            if code == 0 and isinstance(data, dict):
+                add(data.get("WatchAdTask"))
+        return out
+
+    def visit_task(self, task: dict) -> None:
+        """仅通过 HTTP 请求真实任务入口，不启动浏览器或本机客户端。"""
+        from modules.qq_tasks.http_tasks import TaskHTTPError, visit_task_url
+        try:
+            visit_task_url(_task_url(task), parse_cookie(self.cookie), QQ_UA)
+        except TaskHTTPError as exc:
+            raise QQError(str(exc)) from None
+
+    def play_http_game(self, task: dict) -> dict:
+        """只调已接入的 HTTP 游戏协议，完成情况由服务端回读确认。"""
+        from modules.qq_tasks.flip_games import FlipGameError, parse_flip_target
+        from modules.qq_tasks.merge_game import (MergeGameError, parse_merge_target,
+                                                  play_free_merge_game)
+        from modules.qq_tasks.tower_game import (TowerGameError, parse_tower_target,
+                                                 play_free_tower_game)
+        try:
+            issue, biz = parse_flip_target(_task_url(task))
+        except FlipGameError:
+            for parser, play, error in (
+                    (parse_merge_target, play_free_merge_game, MergeGameError),
+                    (parse_tower_target, play_free_tower_game, TowerGameError)):
+                try:
+                    target = parser(_task_url(task))
+                except error:
+                    continue
+                try:
+                    return play(self, target)
+                except error as exc:
+                    raise QQError(str(exc)) from None
+            raise QQError("此游戏尚未验证纯 HTTP 流程")
+        return self.flip_card_challenge(issue, biz)
+
+    def set_free_companion(self, task: dict) -> dict:
+        from modules.qq_tasks.free_actions import ActionError, select_free_companion
+        try:
+            return select_free_companion(self, task)
+        except ActionError as exc:
+            raise QQError(str(exc)) from exc
+
+    def grow_free_fan_flowers(self, task: dict) -> dict:
+        from modules.qq_tasks.farm_actions import FarmError, perform_free_farm
+        try:
+            return perform_free_farm(self, task)
+        except FarmError as exc:
+            raise QQError(str(exc)) from None
+
+    def praise_rank(self, medal_id: str, need: int) -> tuple[int, int]:
+        """给排行榜上未点赞的乐迷点赞，返回 (成功数, 失败数)。"""
+        code, data = self._medal_call(
+            "music.medalHall.MedalRankListSrv", "GetRankModule",
+            {"MedalID": str(medal_id), "FirstPageSize": 20,
+             "From": 1, "Target": ""})
+        if code != 0 or not isinstance(data, dict):
+            raise QQError(f"拉取勋章排行失败（code={code}）")
+        items = ((data.get("FirstTabDetail") or {}).get("ItemList")) or []
+        got = bad = 0
+        for item in items:
+            if got >= need:
+                break
+            if _enabled(item.get("IsPraised")):
+                continue
+            enc = str(item.get("ItemID") or "").strip()
+            if not enc:
+                continue
+            code, _ = self._medal_call(
+                "music.medalHall.MedalAppreciationSrv", "PraiseMedal",
+                {"From": 1, "Oper": 1, "MedalID": str(medal_id), "EncUin": enc})
+            if code == 0:
+                got += 1
+                time.sleep(random.uniform(0.6, 1.1))
+            else:
+                bad += 1
+        return got, bad
+
+    # ---------------------------------------------------------------- 歌词卡/抽卡页
+
+    def draw_card(self, pool_id: str, *, allow_existing_chances: bool = False) -> dict:
+        """显式启用后，普通卡池只使用一张已有抽卡次数，不购买或兑换。"""
+        if allow_existing_chances is not True:
+            raise QQError("使用已有抽卡次数的开关未开启")
+        pool = str(pool_id)
+        if not re.fullmatch(r"[0-9A-Za-z-]+", pool):
+            raise QQError("抽卡任务缺少有效卡池")
+        module = "music.medalCard.MedalCardSrv"
+        code, home = self._medal_call(module, "GetCardHomepage", {"PoolID": pool})
+        if code != 0 or not isinstance(home, dict):
+            raise QQError("无法确认普通卡池状态，未抽卡")
+        vip = home.get("SVipPoolInfo")
+        status = home.get("StatusInfo")
+        if (not isinstance(vip, dict) or vip.get("SVipPool") is not False
+                or not isinstance(status, dict) or _number(status.get("Status"), -1) != 0):
+            raise QQError("卡池付费属性或开放状态不明确，未抽卡")
+        if _number(vip.get("SinglePrice"), -1) != 0 or _number(vip.get("TenPrice"), -1) != 0:
+            raise QQError("卡池含付费抽取配置，未抽卡")
+        balance = _number(home.get("RemainDraws"))
+        if balance < 1:
+            raise QQError("没有可用的普通抽卡次数，不自动购买")
+        code, order = self._medal_call(module, "GenerateOrderID", {"PoolID": pool})
+        order_id = (order or {}).get("OrderID") if isinstance(order, dict) else None
+        if code != 0 or not isinstance(order_id, str) or not order_id or len(order_id) > 256:
+            raise QQError("无法生成单次抽卡流水，未抽卡")
+        code, data = self._medal_call(module, "DrawCard", {
+            "PoolID": pool, "Num": 1, "OrderID": order_id, "InviterEncUin": ""})
+        if code != 0:
+            raise QQError(f"单次抽卡未成功（code={code}），不重试或购买")
+        if not isinstance(data, dict) or not isinstance(data.get("Cards"), list) or not data["Cards"]:
+            raise QQError("抽卡已提交但响应缺少卡片，需刷新确认，不重复抽取")
+        remaining = _number(data.get("RemainDraws"), -1)
+        if remaining != balance - 1:
+            raise QQError("抽卡已提交但次数变化待核对，不重复抽取")
+        return {"ok": True, "drawn": 1, "remaining": remaining,
+                "msg": "已使用1次普通抽卡次数，等待勋章任务核对"}
+
+    def card_pool_signin(self, pool_id: str) -> dict:
+        """抽卡页每日签到。
+
+        GetDailySignInTask 只是读取阶梯；真正签到要按当前阶梯的
+        ExtInfoStr 调 MedalCardTaskSrv.CgiTaskReport（网页端同款）。
+        """
+        code, d = self._medal_call("music.medalCard.MedalCardTaskSrv",
+                                   "GetDailySignInTask", {"PoolID": str(pool_id)})
+        if code != 0:
+            raise QQError(f"抽卡页签到状态拉取失败（code={code}）")
+        if not isinstance(d, dict):
+            raise QQError("抽卡页签到状态结构异常")
+        data = d
+        if int(data.get("HasSignIn") or 0) == 1:
+            return {"ok": True, "signed": True, "already": True, "msg": "今天已经签到过了"}
+        tasks = data.get("SignInTask") or []
+        if not tasks:
+            raise QQError("抽卡页没有可签到的阶梯任务")
+        try:
+            idx = int(data.get("CurrLadderIndex") or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        if not isinstance(tasks, list) or not 0 <= idx < len(tasks):
+            raise QQError("抽卡页签到阶梯已变化，请在官方页面查看")
+        task = tasks[idx]
+        if not isinstance(task, dict) or not task.get("ExtInfoStr"):
+            raise QQError("抽卡页当前签到阶梯缺少上报凭证")
+        code, _ = self._medal_call(
+            "music.medalCard.MedalCardTaskSrv", "CgiTaskReport",
+            {"GroupKeyType": 1, "GroupKey": str(pool_id),
+             "ExtInfoStr": str(task.get("ExtInfoStr") or ""),
+             "CustomExt": {}})
+        if code != 0:
+            raise QQError(f"抽卡页签到上报被拒绝（code={code}）")
+        code, d = self._medal_call("music.medalCard.MedalCardTaskSrv",
+                                   "GetDailySignInTask", {"PoolID": str(pool_id)})
+        if code != 0 or int((d or {}).get("HasSignIn") or 0) != 1:
+            raise QQError("抽卡页签到上报后状态仍未生效")
+        return {"ok": True, "signed": True, "already": False, "msg": "签到完成"}
+
+    def complete_card_pool_visits(self, pool_id: str) -> dict:
+        """实际访问已核验的普通卡池免费页面，并尝试可推进的歌词卡任务。"""
+        from modules.qq_tasks.card_tasks import (
+            CardTaskError, complete_free_card_ad_reports,
+            complete_free_card_visits)
+        try:
+            visits = complete_free_card_visits(self, pool_id)
+        except CardTaskError as exc:
+            raise QQError(str(exc)) from None
+        try:
+            reports = complete_free_card_ad_reports(self, pool_id)
+        except CardTaskError as exc:
+            reports = {"ok": False, "attempted": 0, "done": 0,
+                       "pending": 0, "errors": [str(exc)],
+                       "verified": False, "changed": False,
+                       "msg": str(exc)}
+        except Exception:
+            raise QQError("歌词卡看视频任务状态读取失败") from None
+        merged = dict(visits)
+        merged["done"] = visits.get("done", 0) + reports.get("done", 0)
+        merged["pending"] = visits.get("pending", 0) + reports.get("pending", 0)
+        merged["attempted"] = visits.get("attempted", 0) + reports.get("attempted", 0)
+        merged["verified"] = bool(visits.get("verified")) and bool(reports.get("verified"))
+        merged["changed"] = bool(visits.get("changed")) or bool(reports.get("changed"))
+        merged["ok"] = bool(visits.get("ok")) and bool(reports.get("ok"))
+        merged["errors"] = list(visits.get("errors") or []) + list(reports.get("errors") or [])
+        if reports.get("balance_after") is not None:
+            merged["balance_after"] = reports.get("balance_after")
+        merged["ad_reports"] = reports
+        merged["msg"] = "；".join(x for x in (visits.get("msg"), reports.get("msg")) if x)
+        return merged
+
+    def match_card_challenge(self, pool_id: str) -> dict:
+        """使用一局现有免费机会，按真实牌局、计时和到账回读核对。"""
+        from modules.qq_tasks.match_card_game import MatchCardGameError, play_free_match_card_game
+        try:
+            return play_free_match_card_game(self, pool_id)
+        except MatchCardGameError as exc:
+            error = QQError(str(exc))
+            error.changed, error.readback = exc.changed, exc.readback
+            raise error from None
+
+    def flip_card_challenge(self, issue: str, biz: str = "medalcard",
+                            max_games: int = 3) -> dict:
+        """HTTP 开局、按实际规则配对及结算；逐局核对免费次数和奖励。"""
+        from modules.qq_tasks.flip_games import FlipGameError, play_free_flip_games
+        try:
+            return play_free_flip_games(self, issue, biz, max_games)
+        except FlipGameError as exc:
+            raise QQError(str(exc)) from None
+
+    def _act_call(self, method: str, param: dict):
+        payload = {
+            "comm": {**self._comm(), "ct": 23, "cv": 0, "mesh_devops": "DevopsBase"},
+            "req_0": {
+                "module": "music.actCenter.ActCenterSignNewSvr",
+                "method": method, "param": param,
+            },
+        }
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
+                + hashlib.md5(("CJBPACrRuNy7" + body).encode()).hexdigest())
+        url = (f"{MUSIC_URL}?_webcgikey={method}"
+               f"&_={int(time.time() * 1000)}&sign={sign}")
+        data = _post_json(url, body, {
+            "User-Agent": QQ_UA, "Content-Type": "application/json",
+            "Origin": "https://i.y.qq.com",
+            "Referer": "https://i2.y.qq.com/n3/client/pages/points_center/index.html",
+            "Cookie": self.cookie,
+        })
+        code, result = _service_result(data)
+        if code != 0:
+            raise QQError(f"QQ 音乐签到失败（code={code}）")
+        if not isinstance(result, dict):
+            raise QQError("QQ 音乐签到响应缺少数据")
+        ret = _number(result.get("retCode"), 0)
+        if ret != 0:
+            raise QQError(f"QQ 音乐签到失败：{result.get('retMsg') or ret}")
+        return result
+
+    def sign_status(self) -> dict:
+        result = self._act_call("GetSignInSummary", {"ActID": MUSIC_ACT_ID})
+        info = result.get("Info") or {}
+        return {
+            "signed": int(info.get("IsSignIn") or 0) == 1,
+            "continue_days": int(info.get("ContinueSignInCount") or 0),
+            "total_days": int(info.get("AccSignInCount") or 0),
+        }
+
+    def sign(self) -> tuple[bool, str]:
+        result = self._act_call(
+            "SignIn", {"ActID": MUSIC_ACT_ID, "ScenesID": MUSIC_SCENES_ID})
+        info = result.get("Info") or {}
+        if int(info.get("IsSignIn") or 0) != 1:
+            raise QQError("QQ 音乐签到接口没有返回已签到状态")
+        days = int(info.get("ContinueSignInCount") or 0)
+        total = int(info.get("AccSignInCount") or 0)
+        tail = []
+        if days:
+            tail.append(f"连续 {days} 天")
+        if total:
+            tail.append(f"累计 {total} 天")
+        return True, "签到成功" + (f"（{'，'.join(tail)}）" if tail else "")
+
+# ---------------------------------------------------------------- 乐迷勋章
+
+def refresh_medals(cookie: str) -> dict:
+    """只读拉取账号全部乐迷勋章的今日签到状态。"""
+    client = MusicClient(cookie)
+    allow_card_draw = load_music().get("card_draw_enable", False) is True
+    medals = client.medals()
+    for m in medals:
+        try:
+            m.update(client.medal_status(m["id"]))
+        except QQError as exc:
+            m.update({"signed": None, "error": str(exc)})
+        try:
+            tasks = client.task_list(m["id"])
+            views = [_task_view(t, allow_card_draw=allow_card_draw) for t in tasks]
+            m["task_total"] = len(views)
+            m["task_done"] = sum(1 for v in views if v["done"])
+            m["tasks"] = views
+        except QQError as exc:
+            m["task_error"] = str(exc)
+        if not m.get("name"):
+            m["name"] = f"勋章 {m['id']}"
+    signed = sum(1 for m in medals if m.get("signed"))
+    return {"ok": True, "signed": signed, "total": len(medals),
+            "medals": medals, "at": int(time.time())}
+
+def _task_done(t: dict) -> bool:
+    total = _number(t.get("TotalTimes"))
+    achieved = _number(t.get("AchievedTimes"))
+    return _number(t.get("Status")) == 2 or (total > 0 and achieved >= total)
+
+def _pool_id(task: dict) -> str:
+    # 先解析官方入口的嵌套网页地址；直接 unquote 整条应用链接会把
+    # 内层查询参数误作外层参数，也会漏掉位于内层首项的 pool_id。
+    url = _task_url(task)
+    value = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("pool_id", [""])[0]
+    return value if re.fullmatch(r"[0-9A-Za-z-]+", value) else ""
+
+def _task_url(task: dict) -> str:
+    """只允许官方活动网页；应用协议/本地文件交给用户手动处理。"""
+    typ = str(task.get("TaskType") or "").strip()
+    if typ == "jump_external_app_singer":
+        ext = task.get("Ext") or {}
+        if isinstance(ext, dict):
+            container = str(ext.get("containerID") or "")
+            if re.fullmatch(r"[A-Za-z0-9_-]+", container):
+                return "https://weibo.com/p/" + container
+    url = str(task.get("BtnJumpURL") or "").strip().replace("&amp;", "&")
+    if typ == "mini_game_singer" and url.lower() in ("", "none"):
+        try:
+            ext_info = json.loads(task.get("ExtInfoStr") or "{}")
+        except (TypeError, ValueError):
+            ext_info = {}
+        if isinstance(ext_info, dict):
+            url = str(ext_info.get("BtnJumpURL") or "").strip()
+    for _ in range(3):
+        if any(ord(c) < 32 or ord(c) == 127 for c in url):
+            return ""
+        try:
+            parsed = urllib.parse.urlparse(url)
+            port = parsed.port
+        except ValueError:
+            return ""
+        if parsed.scheme in ("http", "https"):
+            host = (parsed.hostname or "").lower()
+            if (parsed.username or parsed.password
+                    or port not in (None, 443 if parsed.scheme == "https" else 80)):
+                return ""
+            if any(host == d or host.endswith("." + d)
+                   for d in ("qq.com", "weibo.com", "weibo.cn")):
+                return urllib.parse.urlunparse(parsed._replace(scheme="https"))
+            return ""
+        query = urllib.parse.parse_qs(parsed.query)
+        nested = query.get("url") or query.get("weburl") or []
+        if not nested:
+            return ""
+        url = nested[0]
+    return ""
+
+
+def _linkless_browsed(task: dict) -> bool:
+    """没有网页入口，或仅提供 QQ 音乐客户端唤起链接的浏览任务。"""
+    raw = str(task.get("BtnJumpURL") or "").strip().replace("&amp;", "&")
+    if not raw:
+        return True
+    try:
+        scheme = urllib.parse.urlparse(raw).scheme.lower()
+    except ValueError:
+        return False
+    return scheme in ("qqmusic", "qqmusiclite")
+
+
+def _attempt_report_only(task: dict) -> bool:
+    typ = str(task.get("TaskType") or "").strip()
+    return bool(
+        typ in SHARE_TASK_TYPES or typ in REPORT_ONLY_TASK_TYPES
+        or (typ == "page_browsed" and not _task_url(task) and _linkless_browsed(task))
+        or typ.startswith("mp_reward_light")
+        or "watch_ad" in typ or typ.startswith("second_click_ads")
+        or "listen" in typ or typ.startswith("song_listening")
+        or "share" in typ or typ == "calendar_reminder"
+        or typ == "ai_sing_singer")
+
+
+def _payment_destination(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = urllib.parse.unquote(parsed.path).lower()
+    return (host.startswith(("pay.", "payment.", "paycenter."))
+            or bool(re.search(
+                r"(?:^|/)(?:pay|pay_ark_popup|payment|checkout|purchase|recharge|buysong|buy)(?:/|\.|$)",
+                path)))
+
+
+def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str, str]:
+    typ = str(task.get("TaskType") or "").strip()
+    title = str(task.get("Title") or task.get("TaskName") or "")
+    if (PAID_TYPE_RE.search(typ) or PAID_TITLE_RE.search(title)
+            or _payment_destination(_task_url(task))):
+        return "paid", "付费、购买或兑换类任务不自动执行"
+    if _enabled(task.get("SuperBoxOnly")):
+        # 例如 watch_ads_spbox_singer（福利任务得乐迷值）SuperBoxOnly=true，
+        # 上报一直返回 20555，实际是超级会员专享而非广告未完成。
+        return "paid", "超级会员专享任务，普通账号无法完成"
+    if _number(task.get("Status")) in (3, 4):
+        return "unavailable", "服务端已隐藏或结束此任务"
+    if _number(task.get("BtnState")) == 1 and not _task_done(task):
+        return "unavailable", "服务端暂未开放此任务，请查看官方页面的前置条件"
+    if typ == "sign_in":
+        return "auto", "由每日勋章签到处理"
+    if typ == "medal_praised_singer":
+        return "auto", "对排行榜中尚未点赞的乐迷实际点赞"
+    if typ == "medal_card_draw_card":
+        if allow_card_draw and _pool_id(task):
+            return "auto", "仅普通卡池使用1次已有抽卡次数；付费卡池或余额不明时跳过"
+        return "manual", "需开启“允许使用已有普通抽卡次数”，每任务最多1次，不自动购买"
+    if typ in SHARE_TASK_TYPES or typ in REPORT_ONLY_TASK_TYPES:
+        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if typ == "page_browsed" and not _task_url(task) and _linkless_browsed(task):
+        return "auto", "无网页入口或仅客户端唤醒链接，尝试官方条件上报，以服务端回读为准"
+    if typ.startswith("mp_reward_light"):
+        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if "watch_ad" in typ or typ.startswith("second_click_ads"):
+        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if "listen" in typ or typ.startswith("song_listening"):
+        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if "share" in typ or typ == "calendar_reminder":
+        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if typ == "ai_sing_singer":
+        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if typ == "set_medal_role_ai_player_singer":
+        from modules.qq_tasks.free_actions import ActionError, parse_companion_target
+        try:
+            parse_companion_target(task)
+        except ActionError:
+            return "manual", "播放器任务入口缺少有效的免费角色信息，请在官方客户端处理"
+        return "auto", "仅设置免费已解锁、未绑定其他艺人的播放器，随后核对任务进度"
+    if typ == "farm_game_plant_fan_flower":
+        from modules.qq_tasks.farm_actions import FarmError, parse_farm_target
+        try:
+            parse_farm_target(task)
+        except FarmError:
+            return "manual", "农场入口缺少可核对的守护歌手信息"
+        return "auto", "同歌手使用已有或每日免费领取的普通乐迷花种子，自然成熟并实际收获后核对进度"
+    if "game" in typ or "farm" in typ or typ in ("play_bounce", "play_guess"):
+        from modules.qq_tasks.flip_games import FlipGameError, parse_flip_target
+        try:
+            parse_flip_target(_task_url(task))
+        except FlipGameError:
+            from modules.qq_tasks.merge_game import MergeGameError, parse_merge_target
+            try:
+                parse_merge_target(_task_url(task))
+            except MergeGameError:
+                from modules.qq_tasks.tower_game import TowerGameError, parse_tower_target
+                try:
+                    parse_tower_target(_task_url(task))
+                except TowerGameError:
+                    return "manual", "此游戏尚未验证纯 HTTP 流程"
+                return "auto", "HTTP 免费开局，按实际时间计算盖楼轨迹并结算；不支持的规则停止提交"
+            return "auto", "HTTP 免费开局，运行官方合成物理规则后结算并核对任务；不购买或看广告"
+        return "auto", "HTTP 开局、按规则逐步配对及结算，核对免费次数和奖励"
+    # 活动页的推广标题可能提到分享；实际勋章任务仍可只是浏览。
+    # 与官方 handleCommonTask/handlePostTask 一致，仅放行服务端明确
+    # 声明需要上报的浏览类型，真实访问后再由任务列表确认进度。
+    declared_browse = (typ in REPORT_TASK_TYPES
+                       and _enabled(task.get("NeedReportCondition"))
+                       and bool(_task_url(task)))
+    if "skin_blind_box" in str(task.get("BtnJumpURL") or "") and not declared_browse:
+        return "manual", "盲盒页面还需实际参与活动，仅浏览不足以完成"
+    if typ == "jump_external_app_singer" and _task_url(task):
+        return "auto", "访问官方支持的微博网页入口后上报，再核对进度"
+    if declared_browse:
+        return "auto", "按服务端声明访问任务网页后上报，再核对进度"
+    if typ in REPORT_TASK_TYPES:
+        return "manual", "服务端未提供可上报的网页任务条件，请在官方客户端完成"
+    return "manual", "此任务尚无可验证的 HTTP 自动流程"
+
+
+def _task_view(task: dict, *, verified: bool = True, allow_card_draw: bool = False) -> dict:
+    typ = str(task.get("TaskType") or "").strip()
+    capability, reason = _task_capability(task, allow_card_draw=allow_card_draw)
+    finish, need = _number(task.get("AchievedTimes")), _number(task.get("TotalTimes"))
+    if typ == "mini_game_singer" and "starlight_game" in _task_url(task):
+        try:
+            progress = json.loads(task.get("ExtInfoStr") or "{}")
+        except (TypeError, ValueError):
+            progress = {}
+        if isinstance(progress, dict):
+            played = _number(progress.get("PlayedCount"), -1)
+            total = _number(progress.get("TotalPlayCount"), -1)
+            if 0 <= played <= total and total > 0:
+                finish, need = played, total
+    return {
+        "id": _task_identity(task),
+        "name": str(task.get("Title") or task.get("TaskName") or typ or "未命名任务"),
+        "type": typ,
+        "finish": finish,
+        "need": need,
+        "done": _task_done(task),
+        "auto": capability == "auto",
+        "capability": capability,
+        "reason": reason,
+        "url": _task_url(task),
+        "verified": verified,
+    }
+
+def _selected_task_types(selected) -> set[str] | None:
+    if not isinstance(selected, (list, tuple, set)):
+        return None  # 默认按当前服务端任务的能力动态选择，兼容新增免费浏览任务。
+    return {str(x).strip() for x in selected if str(x or "").strip()}
+
+
+def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
+                         allow_card_draw: bool = False) -> dict:
+    """执行真实动作并以服务端回读为准；写请求不盲目重试。"""
+    try:
+        tasks = client.task_list(medal_id)
+    except QQError:
+        time.sleep(1.0)
+        tasks = client.task_list(medal_id)
+    before = {_task_identity(t): _task_done(t) for t in tasks}
+    last_confirmed_tasks = tasks
+    picked = _selected_task_types(selected)
+    fail = 0
+    failures, manual, paid, unavailable, attempted = {}, [], [], [], set()
+    action_messages = []
+    card_pools = {_pool_id(t) for t in tasks if _pool_id(t)}
+    for task in tasks:
+        if _task_done(task):
+            continue
+        typ = str(task.get("TaskType") or "").strip()
+        if typ == "sign_in" or (picked is not None and typ not in picked):
+            continue
+        capability, reason = _task_capability(task, allow_card_draw=allow_card_draw)
+        title = str(task.get("Title") or task.get("TaskName") or typ)
+        if capability != "auto":
+            row = f"{title}（{reason}）"
+            if capability == "paid":
+                paid.append(row)
+            elif capability == "unavailable":
+                unavailable.append(row)
+            else:
+                manual.append(row)
+            continue
+        need = max(0, _number(task.get("TotalTimes"), 1)
+                   - _number(task.get("AchievedTimes")))
+        if not need:
+            continue
+        try:
+            attempted.add(_task_identity(task))
+            action = None
+            if typ == "medal_praised_singer":
+                got, _bad = client.praise_rank(medal_id, min(need, 20))
+                if got < min(need, 20):
+                    raise QQError(f"本次点赞 {got}/{need}，可能没有可点赞对象")
+            elif typ == "set_medal_role_ai_player_singer":
+                client.set_free_companion(task)
+            elif typ == "medal_card_draw_card":
+                client.draw_card(_pool_id(task), allow_existing_chances=allow_card_draw)
+            elif typ == "farm_game_plant_fan_flower":
+                action = client.grow_free_fan_flowers(task)
+            elif "game" in typ or "farm" in typ or typ in ("play_bounce", "play_guess"):
+                action = client.play_http_game(task)
+            else:
+                # 每次拿新 TaskID / ExtInfoStr；阶梯式任务完成一次后参数可能变化。
+                current = task
+                report_only = _attempt_report_only(task)
+                sent = 0
+                for n in range(min(need, 20)):
+                    if not report_only:
+                        client.visit_task(current)
+                    if typ in SHARE_TASK_TYPES or "share" in typ:
+                        ok, code = client.report_share(medal_id, current)
+                    else:
+                        ok, code = client.report_task(medal_id, current)
+                    if not ok:
+                        raise QQError(f"上报被拒绝（code={code}）")
+                    sent += 1
+                    if n + 1 < min(need, 20):
+                        time.sleep(1.0)
+                        refreshed = client.task_list(medal_id)
+                        last_confirmed_tasks = refreshed
+                        current = next((t for t in refreshed
+                                        if _task_identity(t) == _task_identity(task)), None)
+                        if current is None or _task_done(current):
+                            break
+                        # 新阶梯的能力/类型可能已变化，不能沿用上一阶梯的可执行判断。
+                        if (str(current.get("TaskType") or "").strip() != typ
+                                or _task_capability(current, allow_card_draw=allow_card_draw)[0] != "auto"):
+                            break
+                        # 没有确认进度增长时不重复提交同一条件。
+                        if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
+                            break
+                        task = current
+                if report_only and sent:
+                    action = {"msg": f"条件上报 {sent} 次，以服务端回读为准"}
+            if isinstance(action, dict):
+                message = action.get("msg") or action.get("message")
+                if isinstance(message, str) and message:
+                    action_messages.append(f"{title}：{message}")
+        except QQError as exc:
+            failures[_task_identity(task)] = f"{title}（{exc}）"
+
+    # 详情页其它入口的单条任务（如「看视频赠抽奖球」）：不在 GetTaskList 里，
+    # 需要按 From 单独读；它们同样可能「服务端只按客户端声明计数」。
+    extra_auto = 0
+    try:
+        extra_rows = list(client.extra_tasks(medal_id))
+    except Exception:  # noqa: BLE001 - 测试替身或接口异常都不能中断主流程
+        extra_rows = []
+    for task in extra_rows:
+        typ = str(task.get("TaskType") or "").strip()
+        if typ not in REPORT_ONLY_TASK_TYPES or _task_done(task):
+            continue
+        need = max(0, _number(task.get("TotalTimes"), 1)
+                   - _number(task.get("AchievedTimes")))
+        if not need:
+            continue
+        title = str(task.get("Title") or typ)
+        attempted.add(_task_identity(task))
+        sent = 0
+        original = task
+        try:
+            rounds = min(need, REPORT_MAX_ROUNDS)
+            for n in range(rounds):
+                if typ in EXTRA_API_TASK_TYPES:
+                    reporter = getattr(client, "report_extra_task", None)
+                    if not callable(reporter):
+                        raise QQError("客户端缺少额外任务上报入口")
+                    ok, code = reporter(medal_id, task)
+                else:
+                    ok, code = client.report_share(medal_id, task)
+                if not ok:
+                    if not sent:
+                        raise QQError(f"上报被拒绝（code={code}）")
+                    break
+                sent += 1
+                if n + 1 >= rounds:
+                    break
+                time.sleep(SHARE_REPORT_INTERVAL)
+                refreshed = list(client.extra_tasks(medal_id))
+                current = next((t for t in refreshed
+                                if _task_identity(t) == _task_identity(task)), None)
+                if current is None or _task_done(current):
+                    break
+                if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
+                    raise QQError("上报未计入任务进度，已停止继续上报")
+                task = current
+            refreshed = list(client.extra_tasks(medal_id))
+            verified = next((t for t in refreshed
+                             if _task_identity(t) == _task_identity(original)), None)
+            if verified is not None and _task_done(verified):
+                extra_auto += 1
+                action_messages.append(f"{title}：已上报 {sent} 次，服务端已确认完成")
+            elif (verified is not None
+                  and _number(verified.get("AchievedTimes"))
+                  > _number(original.get("AchievedTimes"))):
+                action_messages.append(
+                    f"{title}：已上报 {sent} 次，当前进度 "
+                    f"{_number(verified.get('AchievedTimes'))}/"
+                    f"{_number(verified.get('TotalTimes'))}")
+            else:
+                raise QQError("上报未被服务端计入任务进度")
+        except QQError as exc:
+            failures[_task_identity(task)] = f"{title}（{exc}）"
+
+    verify_error = ""
+    try:
+        after = client.task_list(medal_id)
+    except QQError:
+        time.sleep(1.0)
+        try:
+            after = client.task_list(medal_id)
+        except QQError as exc:
+            verify_error = str(exc)
+            after = last_confirmed_tasks  # 保留上次确认进度，绝不能补造 Status=2。
+    views = [_task_view(t, verified=not bool(verify_error), allow_card_draw=allow_card_draw)
+             for t in after]
+    if not verify_error:
+        for task in after:
+            if _task_done(task):
+                failures.pop(_task_identity(task), None)
+    failed = list(failures.values())
+    fail = len(failed)
+    auto_done = sum(1 for t in after if _task_identity(t) in attempted
+                    and not before.get(_task_identity(t), False) and _task_done(t)) if not verify_error else 0
+    selected_views = [v for v in views if v["type"] != "sign_in"
+                      and (picked is None or v["type"] in picked)]
+    pending = [v["name"] for v in views if v["id"] in attempted and not v["done"]]
+    unfinished = sum(1 for v in views if not v["done"])
+    # “跳过”只统计本次没有实际尝试的未完成任务。已执行但尚未被任务列表
+    # 确认的项目属于 pending，不能再重复算作跳过。
+    skipped = sum(1 for v in views if not v["done"] and v["id"] not in attempted
+                  and v["type"] != "sign_in")
+    return {
+        "total": len(views), "done": sum(1 for v in views if v["done"]),
+        "auto": auto_done + extra_auto, "fail": fail,
+        "skipped": skipped, "unfinished": unfinished,
+        "unselected": sum(1 for v in views if not v["done"] and v["type"] != "sign_in"
+                          and picked is not None and v["type"] not in picked),
+        "remaining": [v["name"] for v in selected_views if not v["done"] and v["auto"]],
+        "manual": manual, "paid": paid, "unavailable": unavailable,
+        "failed": failed, "pending": pending, "action_messages": action_messages,
+        "verify_error": verify_error, "tasks": views, "card_pools": sorted(card_pools),
+    }
+
+# ---------------------------------------------------------------- 日志任务
+
+class Task:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.logs = []
+        self.seq = 0
+        self.running = False
+        self.done = False
+        self.summary = {}
+
+    def log(self, level, msg):
+        with self.lock:
+            self.seq += 1
+            self.logs.append({"id": self.seq, "l": level, "m": msg,
+                              "t": time.strftime("%H:%M:%S")})
+
+    def start(self):
+        with self.lock:
+            if self.running:
+                return False
+            # Capture the selected account before acknowledging this run. The
+            # worker may wait for a refresh while the user switches accounts.
+            config = deepcopy(load_music())
+            self.running = True
+            self.done = False
+            self.logs = []
+            self.seq = 0
+            self.summary = {}
+        threading.Thread(target=self._run, args=(config,), daemon=True).start()
+        return True
+
+    def _run(self, config=None):
+        with OPERATION_LOCK:
+            self._run_locked(config)
+
+    def _run_locked(self, config=None):
+        result = {"music": {}}
+        done = fail = skipped = 0
+        try:
+            mc = load_music() if config is None else config
+            cookie = mc.get("cookie") or ""
+            if not mc.get("sign_enable", True):
+                self.log("info", "QQ 音乐签到开关关着，跳过")
+                skipped += 1
+            elif not cookie:
+                self.log("warn", "QQ 音乐还没登录，跳过")
+                skipped += 1
+            else:
+                try:
+                    client = MusicClient(cookie)
+                    st = client.sign_status()
+                    if st["signed"]:
+                        msg = f"今天已经签到过了（连续 {st['continue_days']} 天）"
+                        self.log("info", f"QQ 音乐：{msg}")
+                        result["music"] = {"ok": True, "msg": msg, **st,
+                                           "at": int(time.time())}
+                        skipped += 1
+                    else:
+                        ok, msg = client.sign()
+                        self.log("success" if ok else "warn", f"QQ 音乐：{msg}")
+                        result["music"] = {"ok": ok, "msg": msg, **st,
+                                           "signed": ok, "at": int(time.time())}
+                        done += 1 if ok else 0
+                        fail += 0 if ok else 1
+                except QQError as exc:
+                    self.log("error", f"QQ 音乐：{exc}")
+                    result["music"] = {"ok": False, "msg": str(exc), "at": int(time.time())}
+                    fail += 1
+
+            if not mc.get("moneytree_enable", True):
+                self.log("info", "摇钱树普通签到开关关闭，跳过")
+                skipped += 1
+            elif not cookie:
+                self.log("warn", "QQ 音乐还没登录，摇钱树普通签到跳过")
+                skipped += 1
+            else:
+                tree = self._run_moneytree(cookie)
+                result["moneytree"] = tree
+                if tree.get("state") == "claimed" and tree.get("verified") is True:
+                    self.log("success", "摇钱树：普通免费签到到账已核实")
+                    done += 1
+                elif tree.get("state") == "unconfirmed" and tree.get("changed") is True:
+                    self.log("warn", "摇钱树：签到请求已提交但结果未核实；不会重试")
+                    fail += 1
+                elif tree.get("state") == "error":
+                    self.log("warn", f"摇钱树：{tree.get('msg') or '读取或签到失败'}")
+                    fail += 1
+                else:
+                    reason = tree.get("reason") or tree.get("state") or "状态未确认"
+                    self.log("info", f"摇钱树：{reason}，本次未提交签到")
+                    skipped += 1
+
+            # 乐迷勋章：逐枚签到，单枚失败不影响其他勋章
+            discovered_pools, pool_errors = [], []
+            if not mc.get("medal_enable", True):
+                self.log("info", "乐迷勋章开关关着，跳过")
+                skipped += 1
+                if mc.get("card_pool_enable", True) and cookie:
+                    # 歌词卡开关独立于勋章签到；这里只读发现已选歌手的卡池。
+                    try:
+                        discovered_pools, pool_errors = self._discover_card_pools(
+                            cookie, mc.get("medal_selected_ids"))
+                    except QQError as exc:
+                        pool_errors.append(str(exc))
+            elif not cookie:
+                self.log("warn", "QQ 音乐还没登录，乐迷勋章跳过")
+                skipped += 1
+            else:
+                medal = self._run_medals(cookie, mc.get("medal_tasks_enable", True),
+                                         None if mc.get("auto_all_free", True) else mc.get("medal_task_types"),
+                                         mc.get("medal_selected_ids"),
+                                         allow_card_draw=mc.get("card_draw_enable", False) is True)
+                if medal:
+                    result["medal"] = medal
+                    done += medal.get("done", 0)
+                    fail += medal.get("fail", 0)
+                    skipped += medal.get("skipped", 0)
+
+            # 歌词卡签到独立运行；全部免费模式还会处理已验证的免费访问和卡牌游戏。
+            pools = sorted(set(((result.get("medal") or {}).get("card_pools") or [])
+                               + discovered_pools))
+            if not mc.get("card_pool_enable", True):
+                if pools:
+                    self.log("info", "抽卡页任务开关关着，跳过")
+                skipped += 1 if pools else 0
+            elif not cookie:
+                self.log("warn", "QQ 音乐还没登录，抽卡页跳过")
+                skipped += 1 if pools else 0
+            elif pools or pool_errors:
+                card = self._run_card_pools(
+                    cookie, pools, discovery_errors=pool_errors,
+                    play_free_games=(mc.get("auto_all_free", True)
+                                     and mc.get("medal_enable", True)
+                                     and mc.get("medal_tasks_enable", True)))
+                result["card_pool"] = card
+                done += card.get("done", 0)
+                fail += card.get("fail", 0)
+                skipped += card.get("skipped", 0)
+
+            # 抽奖球与家族周奖励：只消耗账号已有的免费额度，不购买也不换球。
+            targets = [str(x) for x in (mc.get("medal_selected_ids") or [])
+                       if str(x).strip()] if isinstance(mc.get("medal_selected_ids"), list) else []
+            if not cookie or not targets:
+                pass
+            else:
+                if mc.get("lottery_enable", True):
+                    lot = self._run_lottery(cookie, targets)
+                    result["lottery"] = lot
+                    done += lot.get("done", 0)
+                    fail += lot.get("fail", 0)
+                    skipped += lot.get("skipped", 0)
+                else:
+                    self.log("info", "乐迷抽抽乐开关关着，跳过")
+                if mc.get("redpack_enable", True):
+                    pack = self._run_redpack(cookie, targets)
+                    result["redpack"] = pack
+                    done += pack.get("done", 0)
+                    fail += pack.get("fail", 0)
+                    skipped += pack.get("skipped", 0)
+                else:
+                    self.log("info", "荣誉榜红包开关关着，跳过")
+                family_id = str(mc.get("family_id") or "").strip()
+                if mc.get("family_enable", True):
+                    if family_id:
+                        fam = self._run_family(cookie, targets, family_id)
+                        result["family"] = fam
+                        done += fam.get("done", 0)
+                        fail += fam.get("fail", 0)
+                        skipped += fam.get("skipped", 0)
+                    else:
+                        self.log("info", "家族奖励：还没填家族 ID（家族页分享链接里的 family_id），跳过")
+                else:
+                    self.log("info", "家族奖励开关关着，跳过")
+        except Exception as exc:  # noqa: BLE001
+            self.log("error", f"出了点意外：{exc}")
+            result["error"] = str(exc)
+        finally:
+            save_state({**load_state(), **result, "fetched_at": int(time.time())})
+            self.log("info", f"完成 {done} · 失败 {fail} · 未处理 {skipped}")
+            with self.lock:
+                self.summary = result
+                self.running = False
+                self.done = True
+
+    def _run_lottery(self, cookie: str, medal_ids: list[str]) -> dict:
+        """乐迷抽抽乐：只用已有抽奖球，逐次回读确认。"""
+        from modules.qq_tasks.medal_lottery import LotteryError, play_free_lottery
+        client = MusicClient(cookie)
+        done = fail = skipped = played = 0
+        rows = []
+        for mid in medal_ids:
+            try:
+                result = play_free_lottery(client, mid)
+            except QQError as exc:
+                self.log("warn", f"乐迷抽抽乐 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            except LotteryError as exc:
+                self.log("warn", f"乐迷抽抽乐 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            rows.append({"medal_id": mid, **result})
+            played += result.get("played", 0)
+            if result.get("played"):
+                self.log("success", f"乐迷抽抽乐 {mid}：{result['msg']}")
+                done += 1
+            else:
+                self.log("info", f"乐迷抽抽乐 {mid}：{result['msg']}")
+                skipped += 1
+        return {"ok": fail == 0, "rows": rows, "played": played,
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
+
+    def _run_moneytree(self, cookie: str) -> dict:
+        """Run the isolated, verified ordinary money-tree sign-in once."""
+        from modules.qq_tasks.moneytree_actions import (MoneyTreeError,
+                                                         perform_free_sign_in)
+        try:
+            result = perform_free_sign_in(MusicClient(cookie))
+            if not isinstance(result, dict):
+                raise MoneyTreeError("摇钱树返回状态无效")
+            return {**result, "at": int(time.time())}
+        except (QQError, MoneyTreeError) as exc:
+            return {"state": "error", "changed": getattr(exc, "changed", False) is True,
+                    "verified": False, "msg": str(exc), "at": int(time.time())}
+
+    def _run_redpack(self, cookie: str, medal_ids: list[str]) -> dict:
+        """荣誉榜抢红包：只在有剩余次数时抢可抢红包。"""
+        from modules.qq_tasks.red_pack import RedPackError, grab_red_packs
+        client = MusicClient(cookie)
+        done = fail = skipped = total = 0
+        rows = []
+        for mid in medal_ids:
+            try:
+                result = grab_red_packs(client, mid)
+            except (QQError, RedPackError) as exc:
+                self.log("warn", f"荣誉榜红包 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            rows.append({"medal_id": mid, **result})
+            total += len(result.get("grabbed") or [])
+            if result.get("grabbed"):
+                self.log("success", f"荣誉榜红包 {mid}：{result['msg']}")
+                done += 1
+            else:
+                self.log("info", f"荣誉榜红包 {mid}：{result['msg']}")
+                skipped += 1
+        return {"ok": fail == 0, "rows": rows, "grabbed": total,
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
+
+    def _run_family(self, cookie: str, medal_ids: list[str], family_id: str) -> dict:
+        """家族周荣誉值阶梯奖励：按从后往前（高档次优先）领取。"""
+        from modules.qq_tasks.family_rewards import FamilyError, claim_family_rewards
+        client = MusicClient(cookie)
+        done = fail = skipped = 0
+        rows = []
+        for mid in medal_ids:
+            try:
+                result = claim_family_rewards(client, mid, family_id=family_id)
+            except (QQError, FamilyError) as exc:
+                self.log("warn", f"家族奖励 {mid}：{exc}")
+                fail += 1
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                continue
+            rows.append({"medal_id": mid, **result})
+            if result.get("claimed"):
+                self.log("success", f"家族奖励 {mid}：{result['msg']}")
+                done += 1
+            else:
+                self.log("info", f"家族奖励 {mid}：{result['msg']}")
+                skipped += 1
+        return {"ok": fail == 0, "rows": rows, "family_id": family_id,
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
+
+    def _run_medals(self, cookie: str, tasks_enable: bool = True, selected=None,
+                    medal_ids=None, *, allow_card_draw: bool = False) -> dict:
+        try:
+            client = MusicClient(cookie)
+            medals = client.medals()
+        except QQError as exc:
+            self.log("error", f"乐迷勋章：{exc}")
+            return {"ok": False, "error": str(exc), "medals": [],
+                    "done": 0, "fail": 1, "skipped": 0, "at": int(time.time())}
+        if not medals:
+            self.log("warn", "乐迷勋章：账号下没有勋章")
+            return {"ok": True, "signed": 0, "total": 0, "medals": [],
+                    "done": 0, "fail": 0, "skipped": 1, "at": int(time.time())}
+
+        all_total = len(medals)
+        all_medals = list(medals)
+        prev_medals = {str(x.get("id")): x
+                       for x in ((load_state().get("medal") or {}).get("medals") or [])
+                       if x.get("id") is not None}
+
+        def unselected_view(m: dict) -> dict:
+            """未勾选的勋章：沿用上次刷新到的状态，只标记「未选」，不发任何请求。"""
+            row = dict(m)
+            old = prev_medals.get(str(row.get("id"))) or {}
+            for k in ("signed", "continue_days", "sign_number", "task_total",
+                      "task_done", "task_auto", "task_skipped", "tasks", "msg"):
+                if k in old:
+                    row[k] = old[k]
+            row["unselected"] = True
+            return row
+
+        wanted = None
+        if isinstance(medal_ids, (list, tuple, set)):
+            wanted = {str(x) for x in medal_ids if str(x or "").strip()}
+            picked = [m for m in all_medals if str(m.get("id")) in wanted]
+            if not picked:
+                self.log("info", "乐迷勋章：没有勾选任何勋章/歌手，跳过")
+                out = [unselected_view(m) for m in all_medals]
+                return {"ok": True, "signed": sum(1 for m in out if m.get("signed")),
+                        "total": len(out), "medals": out, "all_total": all_total,
+                        "done": 0, "fail": 0, "skipped": 1,
+                        "at": int(time.time())}
+            if len(picked) < all_total:
+                self.log("info", f"乐迷勋章：按选择只处理 {len(picked)}/{all_total} 枚")
+            medals = picked
+
+        done = fail = skipped = 0
+        card_pools = set()
+        for i, m in enumerate(medals):
+            mid = m["id"]
+            name = m.get("name") or f"勋章 {mid}"
+            try:
+                st = client.medal_status(mid)
+                m.update(st)
+                if st["signed"]:
+                    self.log("info", f"{name}：今天已经签到过了")
+                    skipped += 1
+                    m["msg"] = "今天已经签到过了"
+                else:
+                    st = client.medal_sign(mid)
+                    m.update(st)
+                    if st.get("already"):
+                        self.log("info", f"{name}：{st['msg']}")
+                        skipped += 1
+                    elif st.get("signed"):
+                        self.log("success", f"{name}：{st['msg']}")
+                        done += 1
+                    else:
+                        self.log("warn", f"{name}：{st['msg']}")
+                        skipped += 1
+                    if i < len(medals) - 1:
+                        time.sleep(random.uniform(1.2, 2.4))
+            except QQError as exc:
+                self.log("warn", f"{name}：{exc}")
+                m["msg"] = str(exc)
+                m["error"] = str(exc)
+                fail += 1
+
+            if tasks_enable:
+                try:
+                    tr = complete_medal_tasks(client, mid, selected,
+                                              allow_card_draw=allow_card_draw)
+                    m.update({"task_total": tr["total"], "task_done": tr["done"],
+                              "task_auto": tr["auto"], "task_skipped": tr["skipped"],
+                              "tasks": tr["tasks"], "task_verified": not bool(tr["verify_error"]),
+                              "task_pending": tr["pending"], "task_failed": tr["failed"],
+                              "task_error": tr["verify_error"]})
+                    done += tr["auto"]
+                    fail += tr["fail"]
+                    skipped += tr["skipped"]
+                    card_pools.update(tr.get("card_pools") or [])
+                    tail = f"，本次自动完成 {tr['auto']} 项" if tr["auto"] else ""
+                    rest = (f"（未完成 {tr['unfinished']} 项，其中本次未处理 {tr['skipped']} 项）"
+                            if tr["unfinished"] else "")
+                    self.log("info", f"{name}：任务 {tr['done']}/{tr['total']}{tail}{rest}")
+                    for message in tr.get("action_messages", []):
+                        self.log("info", f"{name}：{message}")
+                    for item in tr["tasks"]:
+                        if (item["type"] == "mini_game_singer"
+                                and "starlight_game" in item["url"] and item["need"] > 1):
+                            self.log("info", f"{name}：翻卡进度 {item['finish']}/{item['need']} 局"
+                                             "（按服务器实际记录，免费次数用完后不看广告）")
+                        elif item["type"] == "farm_game_plant_fan_flower":
+                            self.log("info", f"{name}：乐迷花进度 {item['finish']}/{item['need']} 朵"
+                                             "（按服务器实际记录，免费种子用完后等待补充）")
+                    if tr["remaining"]:
+                        names = "、".join(tr["remaining"][:6])
+                        more = " 等" if len(tr["remaining"]) > 6 else ""
+                        self.log("info", f"{name}：已选任务未完成 {names}{more}")
+                    if tr.get("failed"):
+                        self.log("warn", f"{name}：处理失败 {('、'.join(tr['failed'][:6]))}")
+                    if tr.get("verify_error"):
+                        self.log("warn", f"{name}：任务状态核对失败 {tr['verify_error']}"
+                                         f"（保留上次确认进度，不记为完成，请稍后刷新）")
+                    if tr.get("pending"):
+                        self.log("info", f"{name}：已处理但任务尚未完成 "
+                                         f"{('、'.join(tr['pending'][:6]))}")
+                    if tr.get("manual"):
+                        names = "、".join(tr["manual"][:6])
+                        more = " 等" if len(tr["manual"]) > 6 else ""
+                        self.log("info", f"{name}：需要手动完成 {names}{more}")
+                    if tr.get("paid"):
+                        names = "、".join(tr["paid"][:6])
+                        more = " 等" if len(tr["paid"]) > 6 else ""
+                        self.log("info", f"{name}：付费任务已跳过 {names}{more}")
+                    if tr.get("unavailable"):
+                        names = "、".join(tr["unavailable"][:6])
+                        more = " 等" if len(tr["unavailable"]) > 6 else ""
+                        self.log("info", f"{name}：任务暂未开放 {names}{more}")
+                    if tr["unselected"]:
+                        self.log("info", f"{name}：未勾选 {tr['unselected']} 项")
+                except QQError as exc:
+                    self.log("warn", f"{name}：任务处理失败 {exc}")
+                    fail += 1
+
+            elif load_music().get("card_pool_enable", True):
+                # 抽卡页签到开关独立于勋章任务开关，仍只读发现对应卡池。
+                try:
+                    card_pools.update(_pool_id(t) for t in client.task_list(mid) if _pool_id(t))
+                except QQError as exc:
+                    self.log("warn", f"{name}：卡池入口读取失败 {exc}")
+
+            if not m.get("name"):
+                m["name"] = f"勋章 {mid}"
+
+        picked_ids = {str(m.get("id")) for m in medals}
+        out = [m if str(m.get("id")) in picked_ids else unselected_view(m)
+               for m in all_medals]
+        signed = sum(1 for m in out if m.get("signed"))
+        total = len(out)
+        self.log("info", f"乐迷勋章：今天已签到 {signed}/{total} 枚"
+                         + (f"（本次处理 {len(medals)} 枚）" if wanted is not None else ""))
+        return {"ok": True, "signed": signed, "total": total, "medals": out,
+                "all_total": all_total, "card_pools": sorted(card_pools),
+                "done": done, "fail": fail, "skipped": skipped,
+                "at": int(time.time())}
+
+    def _discover_card_pools(self, cookie: str, medal_ids=None) -> tuple[list[str], list[str]]:
+        """勋章签到关闭时，只读发现所选歌手卡池，不发签到或任务写请求。"""
+        client = MusicClient(cookie)
+        medals = client.medals()
+        wanted = ({str(x) for x in medal_ids} if isinstance(medal_ids, (list, tuple, set))
+                  else None)
+        pools, errors = set(), []
+        for medal in medals:
+            mid = str(medal.get("id") or "")
+            if not mid or (wanted is not None and mid not in wanted):
+                continue
+            try:
+                pools.update(_pool_id(t) for t in client.task_list(mid) if _pool_id(t))
+            except QQError:
+                errors.append(f"{medal.get('name') or '所选歌手'}：歌词卡入口读取失败")
+        return sorted(pools), errors
+
+    def _run_card_pools(self, cookie: str, pools: list[str], *, discovery_errors=None,
+                        play_free_games: bool = False) -> dict:
+        """每日签到；全部免费模式通过 HTTP 处理已验证的访问和卡牌游戏。"""
+        client = MusicClient(cookie)
+        errors = list(discovery_errors or [])
+        result = {"pools": [], "done": 0, "fail": len(errors), "skipped": 0, "pending": 0,
+                  "discovery_errors": errors}
+        for error in errors:
+            self.log("warn", error)
+        for pool in pools:
+            row = {"pool": pool, "signin": None, "visits": None, "flip": None, "match": None}
+            try:
+                row["signin"] = client.card_pool_signin(pool)
+                if row["signin"].get("already"):
+                    self.log("info", f"抽卡页 {pool}：今天已签到")
+                    result["skipped"] += 1
+                else:
+                    self.log("success", f"抽卡页 {pool}："
+                                        f"{row['signin'].get('msg') or '签到完成'}")
+                    result["done"] += 1
+                time.sleep(random.uniform(1.0, 2.0))
+            except QQError as exc:
+                row["signin"] = {"ok": False, "error": str(exc)}
+                self.log("warn", f"抽卡页 {pool}：签到失败 {exc}")
+                result["fail"] += 1
+            if play_free_games:
+                try:
+                    row["visits"] = client.complete_card_pool_visits(pool)
+                    visits = row["visits"]
+                    confirmed = visits.get("done", 0)
+                    result["done"] += confirmed
+                    result["pending"] += visits.get("pending", 0)
+                    if visits.get("ok") is not True:
+                        result["fail"] += 1
+                    elif not confirmed and not visits.get("attempted") and not visits.get("pending"):
+                        result["skipped"] += 1
+                    level = ("warn" if not visits.get("ok") or visits.get("pending")
+                             else "success" if confirmed else "info")
+                    self.log(level, f"抽卡页 {pool}："
+                                    f"{visits.get('msg') or '免费访问任务状态已核对'}")
+                except QQError as exc:
+                    row["visits"] = {"ok": False, "error": str(exc)}
+                    self.log("warn", f"抽卡页 {pool}：{exc}")
+                    result["fail"] += 1
+                try:
+                    row["flip"] = client.flip_card_challenge(pool)
+                    flip = row["flip"]
+                    self.log("success" if flip.get("played") else "info",
+                             f"抽卡页 {pool}：{flip.get('msg') or '免费翻卡状态已核对'}")
+                    result["done"] += 1 if flip.get("played") else 0
+                    result["skipped"] += 0 if flip.get("played") else 1
+                except QQError as exc:
+                    row["flip"] = {"ok": False, "error": str(exc)}
+                    self.log("warn", f"抽卡页 {pool}：{exc}")
+                    result["fail"] += 1
+                try:
+                    row["match"] = client.match_card_challenge(pool)
+                    match = row["match"]
+                    confirmed = (match.get("played") and match.get("verified") is True
+                                 and match.get("cleared") is True and match.get("ok") is True)
+                    if confirmed:
+                        result["done"] += 1
+                    elif match.get("played"):
+                        result["pending"] += 1
+                    else:
+                        result["skipped"] += 1
+                    if match.get("ok") is not True:
+                        result["fail"] += 1
+                    level = ("success" if confirmed else "warn" if match.get("played")
+                             or match.get("ok") is not True else "info")
+                    self.log(level, f"抽卡页 {pool}："
+                                    f"{match.get('msg') or '卡了个卡免费状态已核对'}")
+                except QQError as exc:
+                    changed = getattr(exc, "changed", False) is True
+                    row["match"] = {"ok": False, "error": str(exc), "changed": changed,
+                                    "readback": getattr(exc, "readback", {})}
+                    self.log("warn", f"抽卡页 {pool}：{exc}")
+                    result["fail"] += 1
+                    result["pending"] += int(changed)
+            else:
+                row["flip"] = {"ok": False, "manual": True,
+                               "reason": "开启全部免费任务后可自动使用免费翻卡次数"}
+            result["pools"].append(row)
+        result["at"] = int(time.time())
+        return result
+
+TASK = Task()
+
+# ---------------------------------------------------------------- 快捷登录
+
+def _verify_music(cookie: str) -> tuple[bool, str]:
+    ck = parse_cookie(cookie)
+    if not music_ready(cookie):
+        return False, ""
+    try:
+        MusicClient(cookie).medals()  # 只读验证；字段齐全不代表登录态尚未过期。
+    except QQError:
+        return False, ""
+    return True, str(ck.get("uin") or ck.get("wxuin") or "")
+
+def _save_music_login(cookie: str, who: str):
+    from modules.account_center import cookies as cookie_accounts
+    identity = str(who or "").strip()
+    cookie_accounts.save_login_account(
+        "qq_music", {"cookie": norm_cookie(cookie)},
+        name=(f"QQ 音乐 {identity}" if identity else "QQ 音乐账号"),
+        identity=identity, source="login")
+
+def _bind_login():
+    from app import quick_login
+    ms = quick_login.PLATFORMS.get("qq_music")
+    if ms is not None:
+        ms["verify"] = _verify_music
+        ms["save"] = _save_music_login
+
+def _session(which: str = "music"):
+    _bind_login()
+    from app import quick_login
+    return quick_login.get("qq_music")
+
+def login_start(which: str) -> bool:
+    return _session(which).start()
+
+def login_grab(which: str) -> dict:
+    return _session(which).grab()
+
+def login_snapshot(which: str) -> dict:
+    return _session(which).snapshot()
+
+_bind_login()

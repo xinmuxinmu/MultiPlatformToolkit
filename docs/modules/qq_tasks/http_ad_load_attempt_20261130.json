@@ -1,0 +1,55 @@
+{
+  "started_at": "2026-11-30T12:12:41+08:00",
+  "scope": "incomplete_anonymous_ad_load_diagnostic",
+  "request": {
+    "host": "tmead.y.qq.com",
+    "path": "/maproxy/getAd",
+    "method": "POST",
+    "content_type": "application/json; charset=utf-8",
+    "body": {
+      "msg_ad_req_info": {
+        "ad_channel_id": 30215701
+      }
+    },
+    "user_agent": "MultiPlatformToolkit/anonymous-ad-load-diagnostic",
+    "cookie_sent": false,
+    "authorization_sent": false,
+    "device_identity_sent": false,
+    "cid_sent": false,
+    "redirects_enabled": false,
+    "retries_enabled": false,
+    "response_limit_bytes": 65536,
+    "timeout_seconds": 20,
+    "sdk_compatibility_claimed": false
+  },
+  "response_received": true,
+  "network_request_calls": 1,
+  "watch_events_sent": 0,
+  "impression_events_sent": 0,
+  "reward_reports_sent": 0,
+  "reward_claims_sent": 0,
+  "raw_response_saved": false,
+  "proof_values_saved": false,
+  "http_status": 200,
+  "response_media_type": "application/json",
+  "response_identity_encoded": true,
+  "response_bytes_read": 426,
+  "response_truncated": false,
+  "json_object": true,
+  "numeric_status_fields": {},
+  "known_field_presence": {
+    "ret": true,
+    "msg": true,
+    "rpt_msg_pos_ad_info": true,
+    "verify_str": false,
+    "data": false,
+    "error": false
+  },
+  "position_list_present": true,
+  "position_count": 0,
+  "ad_count": 0,
+  "verify_str_present": false,
+  "msg_string_present": false,
+  "elapsed_seconds": 0.125,
+  "finished_at": "2026-11-30T12:12:42+08:00"
+}

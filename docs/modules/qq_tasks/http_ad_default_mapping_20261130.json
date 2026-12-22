@@ -1,0 +1,32 @@
+{
+  "scope": "public_apk_embedded_default_config_only",
+  "asset": "assets/tme_ad_strategy_default.json",
+  "asset_sha256": "a50cd9a9a1a1c405d67e7d928faf833841ff6d1410ddcd6531329ecb9e6d4dfb",
+  "pos_id": "30215701",
+  "is_valid": true,
+  "ad_platforms": [
+    {
+      "name": "AMS",
+      "placementId": "1046491449534223",
+      "enable": false,
+      "priority": 0
+    },
+    {
+      "name": "MAD",
+      "placementId": "302157",
+      "enable": true,
+      "priority": 50
+    }
+  ],
+  "runtime_config_confirmed": false,
+  "position_config": {
+    "asset": "assets/tme_ad_pos_config_default.json",
+    "asset_sha256": "d3126d6d602e431d190a0de1771c230ff3d5ae8dc9d585e987f5ae0d3dafe645",
+    "id": 30215701,
+    "pid": "30215701",
+    "channelId": "302157",
+    "requestAd": true,
+    "requestAdByPb": 0,
+    "requestAdByQuic": 0
+  }
+}

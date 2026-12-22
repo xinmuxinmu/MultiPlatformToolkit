@@ -1,0 +1,793 @@
+"""福利签到页面：左侧平台列表，右侧说明 / 配置 / 状态 / 日志。
+
+主窗口约定：构造页面时不发请求；服务就绪并切到本页时调用 on_activate() 首次加载，
+之后每 2 秒调用 poll() 增量拉取运行中任务的日志。
+
+后端接口在 modules/welfare/routes.py：
+  GET  /welfare/api/state?platform=...
+  POST /welfare/api/save   {"platform", "config"}
+  POST /welfare/api/run    {"platform"}
+  POST /welfare/api/refresh{"platform"}
+  GET  /welfare/api/logs?platform=...&since=n
+  POST /welfare/api/login/qr-start {"platform"}         酷狗 App 扫码：取二维码
+  GET  /welfare/api/login/qr-poll?platform=...&key=...  酷狗 App 扫码：查状态 / 写入配置
+  POST /welfare/api/login/start {"platform"}            网易云快捷登录：打开专用登录窗口
+  POST /welfare/api/login/grab  {"platform"}            网易云快捷登录：读取并保存
+  GET  /welfare/api/login/status?platform=...           网易云快捷登录：会话状态
+  POST /welfare/api/login/submit {"platform","values"}  账号密码 / App token 快捷登录：校验并写入配置
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QFormLayout, QHBoxLayout, QLayout, QLineEdit, QListWidget, QListWidgetItem,
+    QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QTabWidget, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
+)
+
+from app import task_switches
+from .global_checkin import CheckinTask
+from .log_view import RuntimeLog
+from .simple_task_pages import SIGNIN_LABELS, SIGNIN_TARGETS, SigninSimplePage
+from .task_components import Card, label
+from .task_switch import TaskSwitchBar
+
+_KEY_LABELS = {
+    "name": "账号", "ok": "状态", "balance": "余额", "cash": "约合现金", "gain": "本次净增",
+    "before": "起始", "after": "结束", "points": "积分", "points_before": "执行前积分",
+    "points_after": "执行后积分", "score": "积分", "accumulated": "累计签到天数",
+    "signed_today": "今日已签", "claimed": "今日已签到", "daily_cp": "今日额度",
+    "remaining": "剩余额度", "message": "说明", "error": "错误", "success": "提现成功",
+    "sign_msg": "签到结果", "sign_message": "签到结果", "withdraw_message": "提现说明",
+    "withdraw_ok": "提现成功", "withdraw_amount": "提现积分", "tasks": "任务进度",
+    "records": "积分记录", "username": "用户名", "checkin_ok": "签到", "notes": "备注",
+    "pending": "未完成项", "search_earned": "搜索得分", "search_limit": "搜索上限",
+    "claimable": "可领取", "song_times": "歌曲任务次数", "song_max": "歌曲任务上限",
+    "song_amount": "歌曲任务累计云贝", "song_single": "单次云贝", "signed": "今日已签",
+    "why": "时段", "open_at": "开窗时间", "next_open": "下次开窗", "levels": "档位",
+    "day_apply_count": "今日已提次数", "max_apply_count": "每日上限", "within_window": "开窗中",
+    "phone_tail": "手机尾号", "awards": "奖励", "chances": "可领奖励",
+    "song_done": "歌曲任务完成", "messages": "执行记录",
+}
+
+
+def _fmt(value) -> str:
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:g}"
+    if isinstance(value, list):
+        if not value:
+            return "—"
+        return "；".join(_fmt_item(item) for item in value)
+    if isinstance(value, dict):
+        return "；".join(f"{k}={_fmt(v)}" for k, v in value.items())
+    return str(value)
+
+
+def _fmt_item(item) -> str:
+    if isinstance(item, dict):
+        if "name" in item and ("done" in item or "cap" in item):
+            return f"{item.get('name')} {item.get('done', 0)}/{item.get('cap', 0)}"
+        if "coins" in item:
+            return f"{item.get('coins')} 金币({item.get('tag', '')})"
+        if "remark" in item:
+            return f"{item.get('time', '')} {item.get('remark', '')} {item.get('value', '')}".strip()
+        return "，".join(f"{k}: {_fmt(v)}" for k, v in item.items() if v not in (None, "", [], {}))
+    return str(item)
+
+
+class WelfarePage(QWidget):
+    def __init__(self, api, parent=None):
+        super().__init__(parent)
+        self.api = api
+        self.platforms: list[dict] = []
+        self.current = ""
+        self.seq = 0
+        self.state = {}
+        self._inputs: dict[str, QWidget] = {}
+        self._fields: list[dict] = []
+        self._loaded = False     # 平台列表是否已加载
+        self._loading = False    # 首次加载请求进行中
+        self._running = False    # 当前平台的平台任务是否在运行
+        self._login_info = {}    # 当前平台的快捷登录能力（后端 /state 返回的 login 字段）
+        self._dialog = None      # 当前打开的登录弹窗
+        self._fetching_logs = False  # 日志请求进行中：避免定时器/手动 poll 重叠把同一批日志贴两遍
+        self._batch_pending = False  # 一键执行任务请求进行中
+        self._checkin_meta_loading = False  # 侧栏一键签到前刷新平台 configured/running 标记
+
+        self.setProperty("pageSurface", True)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+
+        # 页面顶部工具栏：一键执行任务 + 当前平台状态刷新（两个标签页都可见）
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.status_label = label("保存配置后即可执行；所有平台均已去掉广告类任务。", muted=True)
+        top.addWidget(self.status_label, 1)
+        self.run_all_button = self._button(top, "一键执行任务", self.run_all)
+        self.run_all_button.setObjectName("welfareRunAll")
+        self.run_all_button.setProperty("variant", "primary")
+        self.run_all_button.setToolTip(
+            "启动开关处于开启状态且已配置凭据的福利平台任务，并执行三个签到页签中开关处于开启状态的任务；关闭的任务会被跳过。")
+        self.refresh_button = self._button(top, "刷新状态", self.refresh_status)
+        outer.addLayout(top)
+
+        self.tabs = QTabWidget()
+        self.welfare_tab = QWidget()
+        outer.addWidget(self.tabs, 1)
+        root = QVBoxLayout(self.welfare_tab)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(10)
+        root.addWidget(splitter, 1)
+
+        self.platform_list = QListWidget()
+        self.platform_list.setFixedWidth(190)
+        self.platform_list.currentItemChanged.connect(self._platform_changed)
+        splitter.addWidget(self.platform_list)
+
+        right = QSplitter(Qt.Orientation.Vertical)
+        right.setHandleWidth(10)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(1, 1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setMinimumHeight(240)
+        body = QWidget()
+        self.cards = QVBoxLayout(body)
+        self.cards.setContentsMargins(0, 0, 0, 0)
+        self.cards.setSpacing(10)
+        # 让滚动区按内容的最小高度撑开并滚动，避免窗口较矮时把配置卡片压扁（固定的多行输入框会压到保存按钮上）
+        self.cards.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        scroll.setWidget(body)
+        right.addWidget(scroll)
+
+        self.log = RuntimeLog()
+        self.log.setMinimumHeight(120)
+        self.log.setPlaceholderText("执行任务后，过程和结果会显示在这里。")
+        self.log_card = Card("运行日志")
+        self.log_card.content.addWidget(self.log, 1)
+        right.addWidget(self.log_card)
+        right.setStretchFactor(0, 3)
+        right.setStretchFactor(1, 2)
+        right.setCollapsible(0, False)
+        right.setCollapsible(1, False)
+        # 必须给初始比例：否则 QSplitter 按 sizeHint 分配，日志框会把配置区挤到只剩一条缝
+        right.setSizes([510, 250])
+        self.right_splitter = right
+
+        # 一键执行开关：位于当前任务详情的最左上角，关闭后一键执行会跳过该平台
+        self.platform_switch = TaskSwitchBar("welfare", "", self)
+        self.cards.addWidget(self.platform_switch, 0, Qt.AlignmentFlag.AlignLeft)
+
+        # 说明卡片
+        self.desc_card = Card("说明")
+        self.desc_label = label("")
+        self.desc_label.setWordWrap(True)
+        self.ads_label = label("")
+        self.ads_label.setWordWrap(True)
+        self.ads_label.setStyleSheet("color: #b45309;")
+        self.notes_label = label("")
+        self.notes_label.setWordWrap(True)
+        self.notes_label.setProperty("role", "muted")
+        for widget in (self.desc_label, self.ads_label, self.notes_label):
+            self.desc_card.content.addWidget(widget)
+        self.cards.addWidget(self.desc_card)
+
+        # 配置卡片
+        self.config_card = Card("配置")
+        # 快捷登录行：只有支持扫码 / 浏览器登录的平台才显示按钮
+        login_row = QHBoxLayout()
+        self.login_button = QPushButton("快捷登录")
+        self.login_button.clicked.connect(self.open_login)
+        self.login_button.hide()
+        self.login_hint = label("", muted=True)
+        login_row.addWidget(self.login_button)
+        login_row.addWidget(self.login_hint, 1)
+        self.config_card.content.addLayout(login_row)
+        self.form = QFormLayout()
+        self.form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.config_card.content.addLayout(self.form)
+        row = QHBoxLayout()
+        self.save_button = self._button(row, "保存配置", self.save_config)
+        self.save_button.setProperty("variant", "primary")
+        self.save_hint = label("", muted=True)
+        row.addWidget(self.save_hint, 1)
+        self.config_card.content.addLayout(row)
+        self.cards.addWidget(self.config_card)
+
+        # 执行卡片
+        self.run_card = Card("执行")
+        run_row = QHBoxLayout()
+        self.run_button = self._button(run_row, "执行任务", self.run_task)
+        self.run_button.setProperty("variant", "primary")
+        self.run_state = label("空闲", muted=True)
+        run_row.addWidget(self.run_state, 1)
+        self.run_card.content.addLayout(run_row)
+        self.cards.addWidget(self.run_card)
+
+        # 状态卡片
+        self.state_card = Card("最近结果")
+        self.state_title = label("还没有执行记录。", muted=True)
+        self.state_title.setWordWrap(True)
+        self.state_tree = QTreeWidget()
+        self.state_tree.setHeaderLabels(["项目", "内容"])
+        self.state_tree.setRootIsDecorated(False)
+        self.state_tree.setWordWrap(True)
+        self.state_tree.setMinimumHeight(140)
+        self.state_card.content.addWidget(self.state_title)
+        self.state_card.content.addWidget(self.state_tree)
+        self.cards.addWidget(self.state_card)
+        self.cards.addStretch()
+
+        self.tabs.addTab(self.welfare_tab, "福利签到")
+        self.signin_pages: dict[str, SigninSimplePage] = {}
+        for key in SIGNIN_TARGETS:
+            page = SigninSimplePage(api, target=key)
+            page.attach_task_switch("signin", key)
+            self.signin_pages[key] = page
+            self.tabs.addTab(page, SIGNIN_LABELS[key])
+        self.tabs.currentChanged.connect(self._tab_changed)
+
+        # 页面构造时不发请求：主窗口在服务就绪并切到本页时调用 on_activate()，
+        # 之后每 2 秒调用一次 poll() 增量拉取运行中任务的日志。
+
+    # ------------------------------------------------------------------ 通用
+    @staticmethod
+    def _button(layout, text, slot):
+        button = QPushButton(text)
+        button.clicked.connect(slot)
+        layout.addWidget(button)
+        return button
+
+    def _tab_changed(self, index):
+        widget = self.tabs.widget(index)
+        for page in self.signin_pages.values():
+            if widget is page and not page._loaded:
+                page.on_activate()
+
+    def on_activate(self):
+        """主窗口在服务就绪、页面被选中时调用。只在首次进入时加载平台列表。"""
+        widget = self.tabs.currentWidget()
+        if isinstance(widget, SigninSimplePage):
+            if not widget._loaded:
+                widget.on_activate()
+            else:
+                widget.refresh()
+            return
+        if not self._loaded and not self._loading:
+            self._load_initial()
+
+    def poll(self):
+        """主窗口定时调用：只在任务运行中增量拉取日志。"""
+        if self.current and self._loaded and self._running:
+            self._fetch_logs()
+        # 一键执行可能在未打开签到页签时已启动它们，因此这里无条件转发轮询（空闲时不发请求）。
+        for page in self.signin_pages.values():
+            page.poll()
+
+    def has_pending_account_operation(self):
+        return any(page.has_pending_account_operation() for page in self.signin_pages.values())
+
+    def refresh_accounts(self):
+        for page in self.signin_pages.values():
+            if page._loaded:
+                page.refresh_accounts()
+
+    # ---- 侧栏「一键签到」约定 ----
+    def prepare_checkin(self):
+        if not self._loaded and not self._loading:
+            self._load_initial()
+        elif self._loaded and not self._checkin_meta_loading:
+            # 已打开过本页：轻量刷新一次平台列表里的 configured / running 标记
+            self._checkin_meta_loading = True
+            self.api.get("/welfare/api/state", self._checkin_meta_loaded,
+                         params={"platform": self.current or "kkidc"}, quiet=True,
+                         done=lambda: setattr(self, "_checkin_meta_loading", False))
+        for page in self.signin_pages.values():
+            page.on_activate()
+
+    def _checkin_meta_loaded(self, data):
+        if isinstance(data, dict) and isinstance(data.get("platforms"), list) and data["platforms"]:
+            self.platforms = data["platforms"]
+
+    def checkin_pending(self) -> bool:
+        """平台列表还没读到，暂时无法枚举福利平台任务。"""
+        return not self._loaded or self._checkin_meta_loading
+
+    def checkin_tasks(self):
+        tasks = []
+        if self._loaded:
+            for item in self.platforms:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                pid = str(item["id"])
+                # 后端 platforms() 返回 configured；旧响应没有该字段时按可执行处理，由后端跳过未配置项。
+                state = "unconfigured" if item.get("configured") is False else "ready"
+                tasks.append(CheckinTask("welfare", pid, str(item.get("name") or pid), state,
+                                         busy=item.get("running") is True))
+        for key in SIGNIN_TARGETS:
+            page = self.signin_pages.get(key)
+            if page is None:
+                continue
+            tasks.append(CheckinTask("signin", key, SIGNIN_LABELS[key],
+                                     page.checkin_state(), page.checkin_busy()))
+        return tasks
+
+    def start_checkin(self, keys):
+        started = []
+        for key in keys:
+            page = self.signin_pages.get(str(key))
+            if page is None:
+                continue
+            try:
+                accepted = bool(page.start())
+            except Exception:  # noqa: BLE001
+                accepted = False
+            if accepted:
+                started.append(str(key))
+        platform_ids = [str(key) for key in keys if str(key) not in self.signin_pages]
+        if platform_ids and self.start_checkin_platforms(platform_ids):
+            started.extend(platform_ids)
+        return {"started": started}
+
+    def start_checkin_platforms(self, platform_ids) -> bool:
+        """侧栏一键签到：一次提交这些福利平台，未配置 / 运行中的由后端分别跳过。"""
+        if self._batch_pending or not self._loaded or not platform_ids:
+            return False
+        self._batch_pending = True
+        self.run_all_button.setEnabled(False)
+        self.status_label.setText("一键签到：正在启动已开启开关的福利平台任务…")
+        self.api.post("/welfare/api/run-all",
+                      lambda data: self._run_all_started(data, [], {}),
+                      body={"platforms": [str(pid) for pid in platform_ids]},
+                      quiet=True, error=self._run_all_failed)
+        return True
+
+    def checkin_busy(self) -> bool:
+        return bool(self._batch_pending or self._running
+                    or any(page.checkin_busy() for page in self.signin_pages.values()))
+
+    def _load_initial(self):
+        self._loading = True
+        self.status_label.setText("正在读取平台列表…")
+        self.api.get("/welfare/api/state", self._initial_loaded,
+                     params={"platform": "kkidc"}, quiet=True, error=self._load_error)
+
+    def _load_error(self, message):
+        self._loading = False
+        self.status_label.setText(f"加载失败：{message}")
+
+    def _initial_loaded(self, data):
+        self._loading = False
+        if not isinstance(data, dict) or not data.get("platforms"):
+            self.status_label.setText("后端未返回平台列表")
+            return
+        self.platforms = data["platforms"]
+        self.platform_list.blockSignals(True)
+        self.platform_list.clear()
+        for item in self.platforms:
+            entry = QListWidgetItem(f"{item['name']}")
+            entry.setData(Qt.ItemDataRole.UserRole, item["id"])
+            entry.setToolTip(item.get("description") or item["name"])
+            self.platform_list.addItem(entry)
+        self.platform_list.setCurrentRow(0)
+        self.platform_list.blockSignals(False)
+        self._loaded = True
+        self.status_label.setText(f"已加载 {len(self.platforms)} 个平台：选择左侧平台后配置账号，执行结果会显示在下方日志区。")
+        self._apply_state(data, reset_log=True)
+
+    def _platform_changed(self, *_args):
+        item = self.platform_list.currentItem()
+        if item is None or not self._loaded:
+            return
+        pid = item.data(Qt.ItemDataRole.UserRole)
+        if pid == self.current and self.state:
+            return
+        self._close_dialog()
+        self.current = pid
+        self._running = False
+        self._fetching_logs = False
+        # 上一个平台的保存提示 / 刷新结果不能留在新平台页面上
+        self.save_hint.setText("")
+        self.status_label.setText("")
+        self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=True),
+                     params={"platform": pid}, quiet=True, error=self._load_error)
+
+    def _apply_state(self, data, reset_log=False):
+        if not isinstance(data, dict) or not data.get("platform"):
+            return
+        # 切换平台后，上一个平台迟到的状态响应直接丢弃，避免把页面拽回旧平台
+        if self.current and data["platform"] != self.current:
+            return
+        self.current = data["platform"]
+        self.state = data
+        # 状态响应附带最新平台列表（含 configured / running 标记），随时保持元数据新鲜
+        if isinstance(data.get("platforms"), list) and data["platforms"] and all(
+                isinstance(item, dict) and item.get("id") and item.get("name") for item in data["platforms"]):
+            self.platforms = data["platforms"]
+        self.platform_switch.bind("welfare", self.current)
+        self._fields = data.get("fields") or []
+        seq = int(data.get("seq") or 0)
+        # 同一平台的状态回填不能把 seq 往回调（否则会把旧日志再拉一遍）；切换平台才重置
+        self.seq = seq if reset_log else max(self.seq, seq)
+        meta = next((p for p in self.platforms if p["id"] == self.current), {})
+        self.desc_label.setText(meta.get("description", ""))
+        ads = meta.get("ads_removed") or []
+        if ads:
+            self.ads_label.setText("已去除的广告相关内容：" + "；".join(ads))
+            self.ads_label.show()
+        else:
+            self.ads_label.hide()
+        notes = meta.get("notes") or []
+        self.notes_label.setText("\n".join("· " + n for n in notes))
+        self.notes_label.setVisible(bool(notes))
+        self._apply_login(data.get("login") or {})
+        self._build_form(data.get("config") or {})
+        if reset_log:
+            self.log.clear()
+        self._render_cached(data.get("cached") or {})
+        if data.get("running"):
+            self._running = True
+            self.run_state.setText("执行中…")
+            self.run_button.setEnabled(False)
+        else:
+            self._running = False
+            self.run_button.setEnabled(True)
+            summary = data.get("summary") or {}
+            cached = data.get("cached") or {}
+            text = str(summary.get("summary") or "")
+            if not text and isinstance(cached, dict) and cached.get("kind") == "run":
+                text = str(cached.get("summary") or "")
+            self.run_state.setText(text or "空闲")
+
+    # ------------------------------------------------------------------ 配置表单
+    def _build_form(self, config: dict):
+        while self.form.rowCount():
+            self.form.removeRow(0)
+        self._inputs = {}
+        for field in self._fields:
+            key = field["key"]
+            ftype = field.get("type", "text")
+            value = config.get(key, field.get("default", ""))
+            if ftype == "bool":
+                widget = QCheckBox()
+                widget.setChecked(bool(value))
+            elif ftype == "textarea":
+                widget = QPlainTextEdit()
+                widget.setFixedHeight(92)
+                widget.setPlaceholderText(field.get("placeholder") or "")
+                if field.get("secret") and config.get("has_" + key):
+                    widget.setPlaceholderText("已保存凭据，留空保持不变；如需更换请粘贴新内容")
+                    widget.setPlainText("")
+                else:
+                    widget.setPlainText(str(value or ""))
+            else:
+                widget = QLineEdit()
+                widget.setPlaceholderText(field.get("placeholder") or "")
+                if field.get("secret") and config.get("has_" + key):
+                    widget.setPlaceholderText("已保存，留空保持不变")
+                    widget.setText("")
+                else:
+                    widget.setText("" if value is None else str(value))
+            tip = field.get("help") or ""
+            if tip:
+                widget.setToolTip(tip)
+            self._inputs[key] = widget
+            caption = field.get("label", key)
+            if tip:
+                caption = f"{caption}\n{tip}" if len(tip) < 40 else caption
+            self.form.addRow(label(caption), widget)
+
+    def _collect_form(self) -> dict:
+        values = {}
+        for field in self._fields:
+            key = field["key"]
+            widget = self._inputs.get(key)
+            if widget is None:
+                continue
+            if isinstance(widget, QCheckBox):
+                values[key] = widget.isChecked()
+            elif isinstance(widget, QPlainTextEdit):
+                values[key] = widget.toPlainText()
+            else:
+                values[key] = widget.text()
+        return values
+
+    # ------------------------------------------------------------------ 快捷登录
+    def _apply_login(self, info: dict):
+        """按后端的 login 信息显示 / 隐藏快捷登录按钮。"""
+        self._login_info = info if isinstance(info, dict) else {}
+        supported = bool(self._login_info.get("supported"))
+        self.login_button.setText(str(self._login_info.get("button") or "快捷登录"))
+        self.login_button.setVisible(supported)
+        self.login_hint.setText(str(self._login_info.get("hint") or ""))
+
+    def _close_dialog(self):
+        if self._dialog is not None:
+            try:
+                self._dialog.close()
+            except RuntimeError:
+                pass
+            self._dialog = None
+
+    def open_login(self):
+        if not self.current:
+            return
+        info = self._login_info or {}
+        mode = info.get("mode")
+        self._close_dialog()
+        if mode == "qr":
+            from .welfare_login import WelfareQrDialog
+            dialog = WelfareQrDialog(self.api, self.current, str(info.get("title") or "扫码登录"),
+                                     str(info.get("tip") or ""), self)
+            dialog.saved.connect(self._login_saved)
+            self._dialog = dialog
+            dialog.show()
+            dialog.start()
+        elif mode == "browser":
+            from .welfare_login import WelfareBrowserLoginDialog
+            dialog = WelfareBrowserLoginDialog(self.api, self.current, str(info.get("title") or "快捷登录"),
+                                               str(info.get("tip") or ""), self)
+            dialog.saved.connect(self._login_saved)
+            self._dialog = dialog
+            dialog.show()
+        elif mode == "form":
+            from .welfare_login import WelfareFormLoginDialog
+            dialog = WelfareFormLoginDialog(
+                self.api, self.current, str(info.get("title") or "快捷登录"),
+                str(info.get("tip") or ""), info.get("fields") or [],
+                str(info.get("submit_label") or "登录并保存"), self)
+            dialog.saved.connect(self._login_saved)
+            self._dialog = dialog
+            dialog.show()
+
+    def _login_saved(self, message):
+        self.save_hint.setText("已通过快捷登录写入配置")
+        self.status_label.setText(str(message or "登录成功，已写入配置"))
+        if not self.current:
+            return
+        self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=False),
+                     params={"platform": self.current}, quiet=True, error=self._load_error)
+
+    # ------------------------------------------------------------------ 动作
+    def save_config(self):
+        if not self.current:
+            return
+        self.save_button.setEnabled(False)
+        self.save_hint.setText("保存中…")
+        self.api.post("/welfare/api/save", self._saved,
+                      body={"platform": self.current, "config": self._collect_form()},
+                      quiet=True, error=self._save_failed)
+
+    def _saved(self, data):
+        self.save_button.setEnabled(True)
+        if isinstance(data, dict) and data.get("ok"):
+            self.save_hint.setText("配置已保存")
+            self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=False),
+                         params={"platform": self.current}, quiet=True, error=self._load_error)
+        else:
+            self.save_hint.setText("保存失败：" + str((data or {}).get("error", "未知错误")))
+
+    def _save_failed(self, message):
+        self.save_button.setEnabled(True)
+        self.save_hint.setText(f"保存失败：{message}")
+
+    def run_task(self):
+        if not self.current:
+            return
+        self.run_button.setEnabled(False)
+        self.run_state.setText("启动中…")
+        self.api.post("/welfare/api/run", self._run_started,
+                      body={"platform": self.current}, quiet=True, error=self._run_failed)
+
+    def _run_started(self, data):
+        if isinstance(data, dict) and data.get("ok"):
+            # 不清 seq：服务端任务日志序号是累计的，从头拉会把历史运行的日志也贴出来
+            self.log.clear()
+            self._fetching_logs = False
+            self._running = True
+            self.run_state.setText("执行中…")
+        else:
+            self.run_button.setEnabled(True)
+            self.run_state.setText("未启动：" + str((data or {}).get("error", "")))
+
+    def _run_failed(self, message):
+        self.run_button.setEnabled(True)
+        self.run_state.setText(f"启动失败：{message}")
+
+    def run_all(self):
+        """一键执行：只启动开关处于开启状态的福利平台与三个签到页签对应的平台。"""
+        if self._batch_pending:
+            return False
+        if not self._loaded:
+            self.status_label.setText("平台列表尚未读取完成，请稍后再点“一键执行任务”。")
+            return False
+        platform_ids = [str(item.get("id")) for item in self.platforms if isinstance(item, dict) and item.get("id")]
+        enabled_ids = [pid for pid in platform_ids if task_switches.is_task_enabled("welfare", pid)]
+        disabled_ids = [pid for pid in platform_ids if pid not in enabled_ids]
+        signin_state = {"started": [], "busy": [], "refused": [], "disabled": []}
+        for key in SIGNIN_TARGETS:
+            name = SIGNIN_LABELS[key]
+            if not task_switches.is_task_enabled("signin", key):
+                signin_state["disabled"].append(name)
+                continue
+            page = self.signin_pages.get(key)
+            if page is None:
+                continue
+            if bool(page._starting or page._running):
+                signin_state["busy"].append(name)
+                continue
+            try:
+                accepted = bool(page.start())
+            except Exception:  # noqa: BLE001
+                accepted = False
+            (signin_state["started"] if accepted else signin_state["refused"]).append(name)
+        self._batch_pending = True
+        self.run_all_button.setEnabled(False)
+        self.status_label.setText("一键执行任务：正在启动已开启开关的福利平台与签到任务…")
+        self.api.post("/welfare/api/run-all",
+                      lambda data: self._run_all_started(data, disabled_ids, signin_state),
+                      body={"platforms": enabled_ids},
+                      quiet=True, error=self._run_all_failed)
+        return True
+
+    def _run_all_failed(self, message):
+        self._batch_pending = False
+        self.run_all_button.setEnabled(True)
+        self.status_label.setText(f"一键执行失败：{message}")
+
+    def _platform_names(self, ids):
+        names = {str(item.get("id")): str(item.get("name") or item.get("id")) for item in self.platforms}
+        return "、".join(names.get(str(pid), str(pid)) for pid in ids)
+
+    def _run_all_started(self, data, disabled_ids=None, signin_state=None):
+        self._batch_pending = False
+        self.run_all_button.setEnabled(True)
+        if not isinstance(data, dict) or data.get("ok") is False:
+            error = data.get("error") if isinstance(data, dict) else ""
+            self.status_label.setText("一键执行失败：" + str(error or "本机服务未返回原因。"))
+            return
+        disabled_ids = [str(pid) for pid in (disabled_ids or [])]
+        signin_state = signin_state if isinstance(signin_state, dict) else {}
+        started = [str(pid) for pid in data.get("started") or []]
+        skipped = [str(pid) for pid in data.get("skipped") or []]
+        running = [str(pid) for pid in data.get("running") or []]
+        parts = []
+        if started:
+            parts.append("已启动：" + self._platform_names(started))
+        if running:
+            parts.append("正在执行，未重复启动：" + self._platform_names(running))
+        if skipped:
+            parts.append("未配置凭据，已跳过：" + self._platform_names(skipped))
+        if disabled_ids:
+            parts.append("已关闭开关，跳过：" + self._platform_names(disabled_ids))
+        if not started and not running and not skipped and not disabled_ids:
+            parts.append("没有可执行的福利平台，请先选择平台并填写保存配置")
+        busy_signin = list(signin_state.get("busy") or [])
+        started_signin = list(signin_state.get("started") or [])
+        refused_signin = list(signin_state.get("refused") or [])
+        disabled_signin = list(signin_state.get("disabled") or [])
+        if busy_signin:
+            parts.append("签到任务执行中，未重复启动：" + "、".join(busy_signin))
+        if started_signin:
+            parts.append("已启动签到任务：" + "、".join(started_signin))
+        if refused_signin:
+            parts.append("签到任务未启动：" + "、".join(refused_signin) + "，请到对应页签查看原因")
+        if disabled_signin:
+            parts.append("签到任务已关闭开关，已跳过：" + "、".join(disabled_signin))
+        self.status_label.setText("一键执行任务：" + "；".join(parts) + "。")
+        if self.current and (self.current in started or self.current in running):
+            self.log.clear()
+            self._fetching_logs = False
+            self._running = True
+            self.run_state.setText("执行中…")
+            self.run_button.setEnabled(False)
+            self._fetch_logs()
+
+    def refresh_status(self):
+        if not self.current:
+            return
+        if self.state.get("supports_status") is False:
+            self.status_label.setText("当前平台暂不支持只读刷新状态，可直接执行任务。")
+            return
+        if self._running:
+            self.status_label.setText("任务正在运行，等它结束后再刷新状态。")
+            return
+        self.refresh_button.setEnabled(False)
+        self.status_label.setText("正在查询状态…")
+        self.api.post("/welfare/api/refresh", self._refreshed,
+                      body={"platform": self.current}, quiet=True, error=self._refresh_failed)
+
+    def _refreshed(self, data):
+        self.refresh_button.setEnabled(True)
+        if isinstance(data, dict) and data.get("ok"):
+            self.status_label.setText("状态已刷新：" + "；".join(data.get("logs") or [])[:200])
+            self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=False),
+                         params={"platform": self.current}, quiet=True, error=self._load_error)
+        else:
+            self.status_label.setText("刷新失败：" + str((data or {}).get("error", "未知错误")))
+
+    def _refresh_failed(self, message):
+        self.refresh_button.setEnabled(True)
+        self.status_label.setText(f"刷新失败：{message}")
+
+    def _fetch_logs(self):
+        if not self.current or self._fetching_logs:
+            return
+        self._fetching_logs = True
+        pid = self.current
+        self.api.get("/welfare/api/logs", lambda d, p=pid: self._logs_arrived(d, p),
+                     params={"platform": pid, "since": self.seq}, quiet=True,
+                     error=lambda _m, p=pid: self._logs_failed(p))
+
+    def _logs_failed(self, pid):
+        if pid == self.current:
+            self._fetching_logs = False
+
+    def _logs_arrived(self, data, pid=None):
+        if pid and pid != self.current:
+            return
+        self._fetching_logs = False
+        if not isinstance(data, dict):
+            return
+        for entry in data.get("logs") or []:
+            eid = int(entry.get("id") or 0)
+            if eid and eid <= self.seq:
+                continue
+            self.log.appendPlainText(f"[{entry.get('time', '')}] {entry.get('message', '')}")
+        self.seq = max(self.seq, int(data.get("seq") or 0))
+        if data.get("running"):
+            self.run_state.setText("执行中…")
+            return
+        self._running = False
+        self.run_button.setEnabled(True)
+        summary = data.get("summary") or {}
+        self.run_state.setText(str(summary.get("summary") or ("执行完成" if data.get("done") else "空闲")))
+        if data.get("done"):
+            self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=False),
+                         params={"platform": self.current}, quiet=True, error=self._load_error)
+
+    # ------------------------------------------------------------------ 状态渲染
+    def _render_cached(self, cached: dict):
+        self.state_tree.clear()
+        if not cached:
+            self.state_title.setText("还没有执行记录。")
+            return
+        title = cached.get("summary") or cached.get("message") or ""
+        extra = []
+        if cached.get("checked_at"):
+            extra.append(f"状态刷新于 {cached['checked_at']}")
+        if cached.get("finished_at"):
+            extra.append(f"执行于 {cached['finished_at']}")
+        if cached.get("error") and not title:
+            title = f"失败：{cached['error']}"
+        self.state_title.setText((str(title) + ("　" if title and extra else "") + "  ".join(extra)).strip())
+        accounts = cached.get("accounts")
+        if isinstance(accounts, list) and accounts:
+            for acc in accounts:
+                if not isinstance(acc, dict):
+                    continue
+                top = QTreeWidgetItem([str(acc.get("name") or "账号"),
+                                       "成功" if acc.get("ok") else f"失败：{acc.get('error') or ''}"])
+                self.state_tree.addTopLevelItem(top)
+                for key, value in acc.items():
+                    if key in ("name", "ok", "error"):
+                        continue
+                    child = QTreeWidgetItem([_KEY_LABELS.get(key, key), _fmt(value)])
+                    child.setToolTip(1, child.text(1))
+                    top.addChild(child)
+            self.state_tree.expandAll()
+        else:
+            for key, value in cached.items():
+                if key in ("kind", "checked_at", "finished_at", "summary", "ok", "error"):
+                    continue
+                self.state_tree.addTopLevelItem(QTreeWidgetItem([_KEY_LABELS.get(key, key), _fmt(value)]))

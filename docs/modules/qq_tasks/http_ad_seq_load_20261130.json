@@ -1,0 +1,92 @@
+{
+  "started_at": "2026-11-30T15:48:59+08:00",
+  "scope": "source_confirmed_request_seq_incomplete_anonymous_ad_load_diagnostic",
+  "public_pos_id": "30215701",
+  "mapping_source": "official_apk_and_anonymous_remote_position_config",
+  "endpoint_source": "official_apk_defaults_and_anonymous_sdk_global_config_20261130",
+  "endpoint_projection_evidence": {
+    "http_status": 200,
+    "retCode_is_zero": true,
+    "domainSwitch": 0,
+    "maDomain_state": "missing",
+    "maDomainStandby_state": "missing",
+    "maPathGetAd_state": "missing",
+    "scope": "anonymous_public_empty_cache_config_not_account_runtime"
+  },
+  "request": {
+    "host": "tmead.y.qq.com",
+    "path": "/maproxy/getAd",
+    "method": "POST",
+    "content_type": "application/json; charset=utf-8",
+    "body_projection": {
+      "msg_ad_req_info": {
+        "ad_channel_id": 302157,
+        "channel_version": 1
+      },
+      "msg_phone_info": {
+        "appid": "1511779011913623029"
+      },
+      "time": 1796024939522
+    },
+    "seq_generated_for_this_request": true,
+    "seq_value_saved": false,
+    "user_agent": "MultiPlatformToolkit/anonymous-ad-load-diagnostic",
+    "cookie_sent": false,
+    "authorization_sent": false,
+    "device_identity_sent": false,
+    "cid_sent": false,
+    "redirects_enabled": false,
+    "retries_enabled": false,
+    "response_limit_bytes": 65536,
+    "timeout_seconds": 20,
+    "sdk_compatibility_claimed": false,
+    "client_capability_flags_sent": false,
+    "source_confirmed_changes": [
+      "seq"
+    ],
+    "retained_source_confirmed_fields": [
+      "channel_version",
+      "msg_phone_info.appid",
+      "time"
+    ]
+  },
+  "response_received": true,
+  "network_request_calls": 1,
+  "watch_events_sent": 0,
+  "impression_events_sent": 0,
+  "reward_reports_sent": 0,
+  "reward_claims_sent": 0,
+  "raw_response_saved": false,
+  "proof_values_saved": false,
+  "http_status": 200,
+  "response_media_type": "application/json",
+  "response_identity_encoded": true,
+  "response_bytes_read": 426,
+  "response_truncated": false,
+  "response_projection": {
+    "http_status": 200,
+    "response_bytes": 426,
+    "json_object": true,
+    "reward_verified": false,
+    "root_type": "object",
+    "status_fields": {
+      "ret": {
+        "type": "null"
+      }
+    },
+    "message": {
+      "type": "null"
+    },
+    "positions_type": "array",
+    "position_count": 0,
+    "ad_count": 0,
+    "ad_structure_complete": true,
+    "verify_str_present": false,
+    "ad_list_types": {},
+    "invalid_position_count": 0,
+    "invalid_ad_count": 0,
+    "ad_object_count": 0
+  },
+  "elapsed_seconds": 0.172,
+  "finished_at": "2026-11-30T15:48:59+08:00"
+}
