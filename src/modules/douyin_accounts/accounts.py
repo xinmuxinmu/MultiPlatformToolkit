@@ -54,9 +54,6 @@ _lock = threading.RLock()
 
 # ── paths ──────────────────────────────────────────────────────────────
 
-def accounts_dir() -> str:
-    return paths.ACCOUNTS_DIR
-
 def index_path() -> str:
     return os.path.join(paths.ACCOUNTS_DIR, INDEX_NAME)
 
@@ -225,12 +222,6 @@ def get_active() -> dict | None:
     meta["active"] = True
     return meta
 
-def active_profile_dir() -> str | None:
-    """Browser profile dir the scraper/login should use, or None if no account."""
-    active = get_active()
-    if active:
-        return profile_dir(active["id"])
-    return None
 
 # ── mutations ──────────────────────────────────────────────────────────
 

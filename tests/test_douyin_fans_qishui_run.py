@@ -280,6 +280,93 @@ class QishuiRunTests(unittest.TestCase):
         self.execute()
         self.assertNotIn("3", {r["track_id"] for r in self.shares})
 
+    def test_new_start_recovers_unsent_second_share_without_repeating_first(self):
+        self.complete_other_tasks(11005)
+        self.content["tracks"] = [self.tracks[2], self.tracks[0]]
+        attempts = []
+
+        def sharing(config, payload, **kwargs):
+            attempts.append(dict(payload))
+            if len(attempts) == 2:
+                child = {"share_action_job": {"request_id": payload["request_id"],
+                    "status": "share_action_blocked", "accepted": False, "ambiguous": False,
+                    "observed_date": None, "message": "实时歌手资料未能核对，未提交动作。"},
+                    "listed": {}}
+            else:
+                child = self.child("share", payload["request_id"])
+                child["share_action_job"]["status"] = "share_action_counter_increased"
+            qishui_jobs._write(self.root / qishui_jobs._scope(config) / "share-action-v1"
+                / ("share-action-job-" + qishui_jobs._digest(payload["request_id"]) + ".json"),
+                {**child["share_action_job"], "format": "qishui_share_action_job_v1",
+                 "operation": "count_shared", "track_id": payload["track_id"],
+                 "scope": qishui_jobs._scope(config)})
+            return child
+
+        self.share.side_effect = sharing
+        first = self.execute()
+        self.assertEqual(first["run_job"]["share_completed"], 1)
+        self.assertEqual(first["run_job"]["status"], "run_blocked")
+        self.assertIn("实时歌手资料", first["run_job"]["message"])
+        second = self.execute(payload={**self.payload, "request_id": "offline-share-recovery-run"})
+        self.assertEqual(second["run_job"]["status"], "run_complete")
+        self.assertEqual([row["track_id"] for row in attempts], ["3", "1", "1"])
+        self.assertEqual(self.counts[11005], 2)
+        self.assertEqual(len(list(self.root.rglob("share-action-job-*.json"))), 3)
+
+    def test_confirmed_previous_day_share_and_legacy_reservation_allow_daily_task(self):
+        self.complete_other_tasks(11005)
+        self.counts[11005] = 1
+        self.content["tracks"] = [self.tracks[2]]
+        identifier = "offline-previous-day-share"
+        qishui_jobs._write(self.root / ("f" * 64) / "share-action-v1"
+            / ("share-action-job-" + qishui_jobs._digest(identifier) + ".json"),
+                {"format": "qishui_share_action_job_v1", "scope": "f" * 64,
+                "operation": "count_shared", "request_id": identifier, "track_id": "3",
+                "status": "share_action_counter_increased", "accepted": True, "ambiguous": False,
+                "observed_date": (NOW - timedelta(days=1)).date().isoformat()})
+        legacy = self.root / "runs-v1" / ("share-reserved-" + qishui_jobs._digest(["3"]) + ".json")
+        qishui_jobs._write(legacy, {"request_id": identifier})
+        out = self.execute()
+        self.assertEqual(out["run_job"]["status"], "run_complete")
+        self.assertEqual([row["track_id"] for row in self.shares], ["3"])
+        self.assertEqual(qishui_jobs._read(legacy), {"request_id": identifier})
+
+    def test_unknown_previous_day_share_is_not_repeated_by_new_start(self):
+        self.complete_other_tasks(11005)
+        self.content["tracks"] = [self.tracks[2]]
+        qishui_jobs._write(self.root / ("f" * 64) / "share-action-v1"
+            / "share-action-job-old.json", {"format": "qishui_share_action_job_v1",
+                "operation": "count_shared", "track_id": "3",
+                "status": "share_action_ambiguous", "accepted": False, "ambiguous": True,
+                "observed_date": (NOW - timedelta(days=1)).date().isoformat()})
+        self.assertEqual(self.execute()["run_job"]["status"], "run_blocked")
+        self.share.assert_not_called()
+
+    def test_legacy_share_reservation_requires_unique_canonical_owner(self):
+        self.complete_other_tasks(11005)
+        self.content["tracks"] = [self.tracks[2]]
+        identifier = "offline-colliding-share-id"
+        for scope in ("e" * 64, "f" * 64):
+            qishui_jobs._write(self.root / scope / "share-action-v1"
+                / ("share-action-job-" + qishui_jobs._digest(identifier) + ".json"),
+                {"format": "qishui_share_action_job_v1", "operation": "count_shared",
+                 "scope": scope, "request_id": identifier, "track_id": "3",
+                 "status": "share_action_blocked", "accepted": False, "ambiguous": False})
+        reservation = self.root / "runs-v1" / ("share-reserved-" + qishui_jobs._digest(["3"]) + ".json")
+        qishui_jobs._write(reservation, {"request_id": identifier})
+        self.assertEqual(self.execute()["run_job"]["status"], "run_blocked")
+        self.share.assert_not_called()
+
+    def test_share_reservation_without_matching_job_stays_blocked_across_days(self):
+        self.complete_other_tasks(11005)
+        self.content["tracks"] = [self.tracks[2]]
+        previous = (NOW - timedelta(days=1)).date().isoformat()
+        reservation = self.root / "runs-v1" / ("share-reserved-" + previous + "-"
+                                               + qishui_jobs._digest(["3"]) + ".json")
+        qishui_jobs._write(reservation, {"request_id": "offline-missing-child-job"})
+        self.assertEqual(self.execute()["run_job"]["status"], "run_blocked")
+        self.share.assert_not_called()
+
     def test_unconfirmed_child_stops_its_category_and_preserves_independent_tasks(self):
         def ambiguous(config, payload, **kwargs):
             self.comments.append(payload)

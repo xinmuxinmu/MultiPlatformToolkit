@@ -27,7 +27,6 @@ MiniMax Code（MiniMax Agent 桌面端）每日签到模块
 
 host：桌面端实际使用 https://agent.minimax.cn（国内），agent.minimaxi.com 作为备用。
 """
-import base64
 import hashlib
 import json
 import os

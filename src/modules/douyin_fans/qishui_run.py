@@ -35,7 +35,7 @@ _MAX_MEASURED_PLAYBACK_SECONDS = 1800
 _LISTEN_SEGMENT_SECONDS = 60     # one progress write per real minute
 _LISTEN_REPORT_SLACK = 60
 _LISTEN_REPORT_LIMIT = 3600
-_LABELS = {"comment": "评论", "share": "转发", "listening": "听歌"}
+_LABELS = {"comment": "评论", "share": "分享", "listening": "听歌"}
 _UNITS = {"comment": "条", "share": "次", "listening": "秒"}
 
 
@@ -139,16 +139,66 @@ def _comment_used(root, track_id, text):
                 or (Path(root) / "runs-v1" / ("comment-reserved-" + fingerprint + ".json")).exists())
 
 
-def _share_used(root, track_id):
-    """Only an existing share-action record for this exact song blocks a resend."""
-    for path in _glob(root, "*/share-action-v1/share-action-job-*.json"):
-        try:
+def _share_record_blocks(record, today):
+    if qishui_share_action_jobs._definitely_not_dispatched(record):
+        return False
+    observed = record.get("observed_date")
+    try:
+        previous_day = datetime.strptime(observed, "%Y-%m-%d").date().isoformat()
+    except (TypeError, ValueError):
+        return True
+    # An acknowledged action from a previous day is finished. Unknown or
+    # interrupted actions remain reserved, even when the account changes.
+    return not (previous_day == observed and previous_day < today
+                and record.get("format") == "qishui_share_action_job_v1"
+                and record.get("operation") == "count_shared"
+                and record.get("status") in {"share_action_accepted", "share_action_counter_increased"}
+                and record.get("accepted") is True and record.get("ambiguous") is False)
+
+
+def _share_used(root, track_id, today):
+    """Keep uncertain intents, while allowing safe daily and preflight recovery."""
+    records = {}
+    try:
+        for path in _glob(root, "*/share-action-v1/share-action-job-*.json"):
             record = qishui_jobs._read(path)
-        except ValueError:
-            raise _Blocked("原分享动作记录无法核对，请先更新原结果；未重复提交。") from None
-        if isinstance(record, dict) and record.get("track_id") == track_id:
-            return True
-    return bool((Path(root) / "runs-v1" / ("share-reserved-" + qishui_jobs._digest([track_id]) + ".json")).exists())
+            if not isinstance(record, dict) or record.get("track_id") != track_id:
+                continue
+            if _share_record_blocks(record, today):
+                return True
+            identifier = record.get("request_id")
+            if (isinstance(identifier, str)
+                    and path.name == "share-action-job-" + qishui_jobs._digest(identifier) + ".json"
+                    and record.get("scope") == path.parent.parent.name):
+                records.setdefault(identifier, []).append(record)
+        fingerprint = qishui_jobs._digest([track_id])
+        for path in _glob(root, "*/share-reserved-*.json"):
+            if path.name != "share-reserved-" + fingerprint + ".json" and not path.name.endswith("-" + fingerprint + ".json"):
+                continue
+            reservation = qishui_jobs._read(path)
+            related = records.get(reservation.get("request_id"), []) if isinstance(reservation, dict) else []
+            if isinstance(reservation, dict) and "scope" in reservation:
+                if (reservation.get("format") != "qishui_run_share_reservation_v1"
+                        or reservation.get("track_id") != track_id):
+                    return True
+                related = [record for record in related if record.get("scope") == reservation["scope"]]
+            if len(related) != 1 or _share_record_blocks(related[0], today):
+                return True
+    except ValueError:
+        raise _Blocked("原分享动作记录无法核对，请先更新原结果；未重复提交。") from None
+    return False
+
+
+def _reserve_share(root, track_id, today, request_id, scope):
+    # The enclosing run lock serializes replacing a proven unsent reservation.
+    # Legacy files remain intact, so an unresolved older intent is never lost.
+    if _share_used(root, track_id, today):
+        raise _Blocked("这首歌曲已有今日或未确认的分享记录，请先更新原结果。")
+    path = Path(root) / "runs-v1" / ("share-reserved-" + today + "-"
+                                    + qishui_jobs._digest([track_id]) + ".json")
+    qishui_jobs._write(path, {"format": "qishui_run_share_reservation_v1",
+                            "request_id": request_id, "observed_date": today,
+                            "scope": scope, "track_id": track_id})
 
 
 def _reserve(root, kind, fingerprint, request_id):
@@ -447,11 +497,13 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                         child = qishui_jobs.execute_comment(config, {"request_id": child_id,
                             "track_id": track, "text": payload["text"]}, journal_root=root, execution_allowed=permitted)
                     elif kind == "share":
-                        candidates = [row for row in ordered[kind] if not _share_used(root, row["id"])]
+                        candidates = [row for row in ordered[kind]
+                                      if not _share_used(root, row["id"], record["observed_date"])]
                         if not candidates:
-                            raise _Blocked("这些歌曲已有转发动作记录，未重复提交分享动作。")
+                            raise _Blocked("这些歌曲已有今日或未确认的分享记录，未重复提交分享动作。")
                         track = candidates[0]["id"]
-                        _reserve(root, kind, qishui_jobs._digest([track]), child_id)
+                        _reserve_share(root, track, record["observed_date"], child_id,
+                                       qishui_jobs._scope(config))
                         child = qishui_share_action_jobs.execute_share_action(config,
                             {"request_id": child_id, "track_id": track}, journal_root=root,
                             execution_allowed=permitted)
@@ -522,6 +574,10 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                     record["steps_completed"] += 1
                     job = child.get({"comment": "comment_job", "share": "share_action_job",
                                      "listening": "listening_job"}[kind]) or {}
+                    if (kind == "share" and job.get("status") == "share_action_blocked"
+                            and job.get("accepted") is False and job.get("ambiguous") is False):
+                        raise _Blocked("本次分享未提交：" + str(job.get("message") or "预检未通过。")
+                                       + "可再次开始，重新核对今日剩余任务。")
                     if job.get("ambiguous") is True:
                         uncertain = True
                     try:

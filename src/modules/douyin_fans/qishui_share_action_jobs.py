@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 
-from . import qishui, qishui_jobs, qishui_share_action
+from . import qishui, qishui_jobs, qishui_listening_jobs, qishui_share_action
 
 
 _SHANGHAI = timezone(timedelta(hours=8))
@@ -28,6 +28,39 @@ class _Blocked(ValueError):
 
 def _now():
     return datetime.now(_SHANGHAI)
+
+
+def _definitely_not_dispatched(record):
+    """Only this terminal state proves the action never reached its POST."""
+    return (isinstance(record, dict) and record.get("format") == _FORMAT
+            and record.get("operation") == _OPERATION
+            and record.get("status") == "share_action_blocked"
+            and record.get("accepted") is False and record.get("ambiguous") is False)
+
+
+def _reserve_action(path, record, directory):
+    """Transfer an unsubmitted reservation under the enclosing scope lock."""
+    reservation = {"format": _FORMAT, "request_id": record["request_id"]}
+    try:
+        qishui_jobs._write(path, reservation, exclusive=True)
+        return
+    except FileExistsError:
+        pass
+    old_reservation = qishui_jobs._read(path)
+    request_id = (old_reservation or {}).get("request_id")
+    if (not isinstance(old_reservation, dict) or old_reservation.get("format") != _FORMAT
+            or not isinstance(request_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", request_id)):
+        raise _Blocked("同日曲目占位记录无法核对，未重复提交；请复查原请求。")
+    old_path = directory / ("share-action-job-" + qishui_jobs._digest(request_id) + ".json")
+    previous = qishui_jobs._read(old_path)
+    if (not _definitely_not_dispatched(previous) or previous.get("request_id") != request_id
+            or any(previous.get(key) != record.get(key)
+                   for key in ("scope", "track_id", "payload_hash", "observed_date"))):
+        raise _Blocked("同日同曲目已有动作记录，已阻止重复提交；请复查原请求。")
+    # Keep the old job as evidence. Only ownership changes, atomically and
+    # while no second action in this scope can reach its dispatch.
+    qishui_jobs._write(path, reservation)
 
 
 def validate_share_action_request(value, *, recheck=False):
@@ -143,7 +176,65 @@ def _verify(record, config, session):
     return listed
 
 
+def _new_record(scope, payload):
+    timestamp = _now().isoformat(timespec="seconds")
+    return {"format": _FORMAT, "operation": _OPERATION, "request_id": payload["request_id"],
+            "scope": scope, "payload_hash": qishui_jobs._digest([_OPERATION, payload["track_id"]]),
+            "track_id": payload["track_id"], "status": "share_action_preflight",
+            "accepted": False, "ambiguous": False, "counter_before": None, "counter_after": None,
+            "task_counter_increased": None, "task_complete": None, "observed_date": None,
+            "created_at": timestamp, "updated_at": timestamp,
+            "message": "分享动作意图已保存；尚未确认提交，不会自动重发。"}
+
+
+def _lock_failure_result(directory, scope, payload, *, before_execution, create=True):
+    path = directory / ("share-action-job-" + qishui_jobs._digest(payload["request_id"]) + ".json")
+    record = qishui_jobs._read(path)
+    if record is not None:
+        if (record.get("format") != _FORMAT or record.get("operation") != _OPERATION
+                or record.get("request_id") != payload["request_id"] or record.get("scope") != scope
+                or record.get("payload_hash") != qishui_jobs._digest([_OPERATION, payload["track_id"]])):
+            raise ValueError("分享动作记录与本次操作、会话或目标不匹配。")
+        return _bundle(record)
+    record = _new_record(scope, payload)
+    if before_execution and create:
+        record.update(status="share_action_blocked",
+                      message="此会话的分享执行锁尚不可用，本请求未提交；可在空闲后重新开始。")
+        try:
+            qishui_jobs._write(path, record, exclusive=True)
+            return _bundle(record)
+        except FileExistsError:
+            return _lock_failure_result(directory, scope, payload, before_execution=True, create=False)
+        except OSError:
+            pass
+    return _bundle({**record, "status": "share_action_pending", "ambiguous": True,
+                    "message": "分享执行记录或执行锁尚未确认，请保留原请求并复查；未追加提交。"})
+
+
 def execute_share_action(config, payload, *, journal_root, recheck=False, execution_allowed=None):
+    """Serialize dispatch and reservation recovery; existing requests stay one-shot."""
+    payload = validate_share_action_request(payload, recheck=recheck)
+    if recheck:
+        return _execute_share_action(config, payload, journal_root=journal_root, recheck=True,
+                                     execution_allowed=execution_allowed)
+    scope = _scope(config)
+    directory = Path(journal_root) / scope / "share-action-v1"
+    entered, outcome = False, None
+    try:
+        with qishui_listening_jobs._process_lock(directory):
+            entered = True
+            outcome = _execute_share_action(config, payload, journal_root=journal_root,
+                                            execution_allowed=execution_allowed)
+    except qishui_listening_jobs._Blocked:
+        return _lock_failure_result(directory, scope, payload, before_execution=not entered)
+    except OSError:
+        if outcome is not None:
+            return outcome
+        return _lock_failure_result(directory, scope, payload, before_execution=not entered)
+    return outcome
+
+
+def _execute_share_action(config, payload, *, journal_root, recheck=False, execution_allowed=None):
     """Journal one live count/shared action; duplicate/ambiguous intents never send again.
 
     First payload: {request_id, track_id}; recheck payload: {request_id}.
@@ -169,14 +260,7 @@ def execute_share_action(config, payload, *, journal_root, recheck=False, execut
     elif recheck:
         raise ValueError("当前会话和目标下没有此分享动作记录，未提交任何动作。")
     else:
-        timestamp = _now().isoformat(timespec="seconds")
-        record = {"format": _FORMAT, "operation": _OPERATION, "request_id": payload["request_id"],
-                  "scope": scope, "payload_hash": qishui_jobs._digest([_OPERATION, payload["track_id"]]),
-                  "track_id": payload["track_id"], "status": "share_action_preflight",
-                  "accepted": False, "ambiguous": False, "counter_before": None, "counter_after": None,
-                  "task_counter_increased": None, "task_complete": None, "observed_date": None,
-                  "created_at": timestamp, "updated_at": timestamp,
-                  "message": "分享动作意图已保存；尚未确认提交，不会自动重发。"}
+        record = _new_record(scope, payload)
         try:
             qishui_jobs._write(path, record, exclusive=True)
         except FileExistsError:
@@ -230,10 +314,7 @@ def execute_share_action(config, payload, *, journal_root, recheck=False, execut
         if not qishui_jobs._execution_permitted(execution_allowed):
             raise _Blocked("汽水执行开关已关闭或连接目标已变化，未提交分享动作。")
         reservation = directory / ("reserved-" + listed["observed_date"] + "-" + record["payload_hash"] + ".json")
-        try:
-            qishui_jobs._write(reservation, {"format": _FORMAT, "request_id": payload["request_id"]}, exclusive=True)
-        except FileExistsError:
-            raise _Blocked("同日同曲目已有动作记录，已阻止重复提交；请复查原请求。") from None
+        _reserve_action(reservation, record, directory)
         record.update(status="share_action_dispatching", ambiguous=True,
                       message="分享动作已登记为可能提交；不确定结果时禁止重发。")
         qishui_jobs._write(path, record)

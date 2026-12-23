@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import urllib.parse
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
@@ -433,6 +433,169 @@ class HeyboxAuthTests(unittest.TestCase):
 
 
 class HeyboxRunTests(unittest.TestCase):
+    @staticmethod
+    def _tasks(sign_done=False):
+        payload = _FakeAppClient({}).tasks()
+        payload["task_list"][0]["tasks"][0]["state"] = (
+            "finish" if sign_done else "waiting")
+        return payload
+
+    @staticmethod
+    def _stale_sign_state():
+        return {"state": "ok", "signed_date": core._is_today() - 1}
+
+    def test_refresh_confirms_completed_daily_sign_when_date_read_is_stale(self):
+        client = Mock()
+        client.tasks.return_value = self._tasks(sign_done=True)
+        client.sign_state.return_value = self._stale_sign_state()
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        with patch.object(core, "save_state"):
+            result = daily.refresh(client)
+        self.assertTrue(result["signed"])
+        client.sign.assert_not_called()
+
+    def test_run_does_not_resubmit_completed_daily_sign(self):
+        client = Mock()
+        client.tasks.return_value = self._tasks(sign_done=True)
+        client.sign_state.return_value = self._stale_sign_state()
+        daily = core.HeyboxDaily({"share_enable": False}, lambda *_: None)
+        with patch.object(daily, "_client", return_value=client), \
+                patch.object(core, "save_state"):
+            result = daily.run()
+        self.assertEqual(result, {"ok": 0, "fail": 0, "skipped": 1})
+        client.sign.assert_not_called()
+
+    def test_sign_poll_can_confirm_the_daily_task(self):
+        client = Mock()
+        client.sign_state.return_value = self._stale_sign_state()
+        client.tasks.return_value = self._tasks(sign_done=True)
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        with patch.object(core.time, "sleep"):
+            self.assertTrue(daily._wait_sign(client))
+        client.sign.assert_not_called()
+        client.tasks.assert_called_once_with()
+
+    def test_final_read_reconciles_late_sign_without_resubmitting(self):
+        for sign_error in (None, core.HeyboxError("请求失败")):
+            with self.subTest(sign_error=sign_error):
+                client = Mock()
+                client.tasks.side_effect = [self._tasks(), self._tasks(sign_done=True)]
+                client.sign_state.return_value = self._stale_sign_state()
+                client.sign.side_effect = sign_error
+                daily = core.HeyboxDaily({"share_enable": False}, lambda *_: None)
+                with patch.object(daily, "_client", return_value=client), \
+                        patch.object(daily, "_wait_sign", return_value=False), \
+                        patch.object(daily, "_sleep"), patch.object(core, "save_state"):
+                    result = daily.run()
+                self.assertEqual(result, {"ok": 1, "fail": 0, "skipped": 0})
+                client.sign.assert_called_once_with()
+
+    def test_accepted_sign_is_not_success_without_server_confirmation(self):
+        client = Mock()
+        client.tasks.return_value = self._tasks()
+        client.sign_state.return_value = self._stale_sign_state()
+        client.sign.return_value = {"status": "ok"}
+        daily = core.HeyboxDaily({"share_enable": False}, lambda *_: None)
+        with patch.object(daily, "_client", return_value=client), \
+                patch.object(daily, "_wait_sign", return_value=False), \
+                patch.object(daily, "_sleep"), patch.object(core, "save_state"):
+            result = daily.run()
+        self.assertEqual(result, {"ok": 0, "fail": 1, "skipped": 0})
+        client.sign.assert_called_once_with()
+
+    def test_failed_final_status_read_preserves_confirmed_task_results(self):
+        client = Mock()
+        client.tasks.return_value = self._tasks()
+        client.sign_state.side_effect = [self._stale_sign_state(),
+                                         core.HeyboxError("请求失败")]
+        daily = core.HeyboxDaily({"share_enable": False}, lambda *_: None)
+        with patch.object(daily, "_client", return_value=client), \
+                patch.object(daily, "_wait_sign", return_value=True), \
+                patch.object(daily, "_sleep"), patch.object(core, "save_state") as save:
+            result = daily.run()
+        self.assertEqual(result, {"ok": 1, "fail": 0, "skipped": 0})
+        self.assertTrue(save.call_args.args[0]["signed"])
+        client.sign.assert_called_once_with()
+
+    def test_task_without_sign_title_cannot_confirm_signing(self):
+        client = Mock()
+        payload = self._tasks(sign_done=True)
+        payload["task_list"][0]["tasks"][0]["title"] = "其他任务"
+        client.tasks.return_value = payload
+        client.sign_state.return_value = self._stale_sign_state()
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        with patch.object(core, "save_state"):
+            self.assertFalse(daily.refresh(client)["signed"])
+
+    def test_share_tasks_keep_spacing_after_a_failure(self):
+        client = Mock()
+        client.tasks.return_value = self._tasks()
+        client.sign_state.return_value = self._stale_sign_state()
+        daily = core.HeyboxDaily({"sign_enable": False, "share_post": False},
+                                 lambda *_: None)
+        with patch.object(daily, "_client", return_value=client), \
+                patch.object(daily, "_do_share", side_effect=core.HeyboxError("请求失败")), \
+                patch.object(daily, "_sleep") as sleep, patch.object(core, "save_state"):
+            result = daily.run()
+        self.assertEqual(result["fail"], 2)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_game_and_review_share_reuse_the_recommendation_response(self):
+        client = Mock()
+
+        def web(endpoint, extra=None):
+            if endpoint == "/game/all_recommend/v2":
+                return {"items": [{"game": {"appid": 123, "h_src": "source"}}]}
+            if endpoint == "/bbs/app/link/game/comments":
+                return {"links": [{"linkid": "review-1", "userid": 456}]}
+            if endpoint == "/game/comment/share_data/":
+                return {"comment_detail": {"linkid": "review-1"}}
+            raise AssertionError(endpoint)
+
+        client.web.side_effect = web
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        game = daily._select_share(client, "19")
+        review = daily._select_share(client, "31")
+        self.assertEqual(game["app_id"], "123")
+        self.assertEqual(review, {"src": "game_comment", "link_id": "review-1"})
+        self.assertEqual(sum(call.args[0] == "/game/all_recommend/v2"
+                             for call in client.web.call_args_list), 1)
+
+    def test_recommendation_rate_limit_has_only_one_delayed_read_retry(self):
+        client = Mock()
+        rate_error = core.HeyboxError("/game/all_recommend/v2：请求过于频繁，请稍后再试")
+        client.web.side_effect = rate_error
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        with patch.object(core.time, "sleep") as sleep:
+            for sid in ("19", "31"):
+                with self.assertRaises(core.HeyboxError):
+                    daily._select_share(client, sid)
+        self.assertEqual(client.web.call_count, 2)
+        sleep.assert_called_once_with(core.SHARE_READ_RETRY_DELAY)
+
+    def test_recommendation_recovers_once_and_keeps_the_result(self):
+        client = Mock()
+        client.web.side_effect = [core.HeyboxError("请求过于频繁，请稍后再试"),
+                                  {"appid": 123, "h_src": "source"}]
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        with patch.object(core.time, "sleep") as sleep:
+            first = daily._select_share(client, "19")
+            second = daily._select_share(client, "19")
+        self.assertEqual(first, second)
+        self.assertEqual(client.web.call_count, 2)
+        sleep.assert_called_once_with(core.SHARE_READ_RETRY_DELAY)
+
+    def test_other_recommendation_errors_are_cached_without_retry(self):
+        client = Mock()
+        client.web.side_effect = core.HeyboxError("App 登录已失效")
+        daily = core.HeyboxDaily({}, lambda *_: None)
+        with patch.object(core.time, "sleep") as sleep:
+            for sid in ("19", "31"):
+                with self.assertRaises(core.HeyboxError):
+                    daily._select_share(client, sid)
+        client.web.assert_called_once_with("/game/all_recommend/v2")
+        sleep.assert_not_called()
+
     def test_web_cookie_alone_stops_before_any_task_request(self):
         cfg = {"cookie": "pkey=web-only", "heybox_id": "12345"}
         task = core.Task()

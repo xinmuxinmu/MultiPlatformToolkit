@@ -19,7 +19,6 @@ MAX_DRAWS = 20          # 单个奖池单次执行最多抽多少个球
 DRAW_INTERVAL = (0.8, 1.6)
 _BILL_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _PLAY_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
-POOLS = (("normal", "幸运奖池"), ("super", "超会奖池"))
 
 
 class LotteryError(Exception):

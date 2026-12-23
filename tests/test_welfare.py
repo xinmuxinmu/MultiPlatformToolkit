@@ -1,7 +1,7 @@
 """福利签到模块（modules/welfare）的离线测试。
 
 覆盖：平台注册表、敏感字段掩码/留空保留、任务线程生命周期、路由契约、
-9 个适配器的账号解析与「广告相关任务已移除」不变量、桌面页表单与轮询流程。
+9 个适配器的账号解析与广告任务开关、桌面页表单与轮询流程。
 所有网络调用均被 mock，不会发出真实请求。
 """
 import copy
@@ -81,11 +81,11 @@ class RegistryTests(unittest.TestCase):
                 self.assertIn(field.get("type"), VALID_FIELD_TYPES, f"{pid}.{field.get('key')}")
                 self.assertTrue(field.get("label"), f"{pid}.{field.get('key')} 缺少 label")
 
-    def test_ad_removal_is_declared_for_ad_heavy_platforms(self):
+    def test_restored_ad_platforms_expose_configuration(self):
         by_id = {p["id"]: p for p in core.platforms()}
         for pid in ("kugou_elder", "kugou_youth", "netease_yunbei"):
-            self.assertTrue(by_id[pid]["ads_removed"], f"{pid} 应声明已去除的广告任务")
-        # 原本就没有广告逻辑的平台不应凭空声明
+            self.assertEqual(by_id[pid]["ads_removed"], [], pid)
+            self.assertTrue(any(field["type"] == "bool" for field in by_id[pid]["fields"]), pid)
         for pid in ("kkidc", "gpt456", "rainyun", "bing_rewards", "cmcc", "kugou_withdraw"):
             self.assertEqual(by_id[pid]["ads_removed"], [], pid)
 
@@ -556,14 +556,13 @@ class RainyunCheckinTests(unittest.TestCase):
         self.assertIn("验证码校验失败", result["accounts"][0]["sign_message"])
 
 
-class AdRemovalInvariantTests(unittest.TestCase):
+class AdTaskConfigurationTests(unittest.TestCase):
     AD_TASK_IDS_ELDER = {9, 45, 1107, 1129, 1164}
     AD_TASK_IDS_YOUTH = {9, 45, 2022, 2124}
 
-    def test_kugou_elder_task_list_has_no_ad_tasks(self):
+    def test_kugou_elder_task_list_restores_ad_tasks(self):
         ids = {row[0] for row in kugou_elder.TASK_LIST}
-        self.assertEqual(ids & self.AD_TASK_IDS_ELDER, set())
-        self.assertEqual(ids, {3001, 1105, 1108, 23, 1101, 3003})
+        self.assertTrue({9, 45, 3001, 1105, 1108, 23, 1101, 3003} <= ids)
 
     def test_kugou_elder_submit_never_calls_double_chain(self):
         calls = []
@@ -572,7 +571,8 @@ class AdRemovalInvariantTests(unittest.TestCase):
             calls.append((path, params, copy.deepcopy(data)))
             return {"status": 1, "data": {"awards": {"coins": 100}, "double_code": "dc-123"}}
 
-        with patch.object(kugou_elder, "api", fake_api):
+        with patch.object(kugou_elder, "api", fake_api), \
+                patch.dict(kugou_elder.CFG, {"double_always": False}):
             coins, resp, err = kugou_elder.submit_task(3003, 100)
         self.assertEqual(coins, 100)
         self.assertEqual(err, "")
@@ -597,7 +597,8 @@ class AdRemovalInvariantTests(unittest.TestCase):
                 patch.object(kugou_elder, "get_task_info", side_effect=fake_info), \
                 patch.object(kugou_elder, "submit_task", side_effect=lambda tid, *a, **k: (submitted.append(tid) or (10, {"status": 1}, ""))), \
                 patch.object(kugou_elder, "sleep_rand", lambda: None), \
-                patch.dict(kugou_elder.CFG, {"shuffle_tasks": False}):
+                patch.object(kugou_elder, "run_listen", return_value=0), \
+                patch.dict(kugou_elder.CFG, {"shuffle_tasks": False, "ad_enable": False, "tryplay_enable": False}):
             total = kugou_elder.collect_tasks()
         self.assertEqual(set(submitted), {3001, 1105, 1108, 23, 1101, 3003})
         self.assertEqual(submitted.count(1108), 1)  # 只提交开放的餐次
@@ -605,10 +606,10 @@ class AdRemovalInvariantTests(unittest.TestCase):
         self.assertEqual(total, 10 * len(submitted))
         self.assertLessEqual(set(submitted), set(kugou_elder.EXPECTED_CAP))
 
-    def test_kugou_youth_skips_ad_tasks_in_config(self):
-        for tid in self.AD_TASK_IDS_YOUTH:
-            self.assertIn(tid, kugou_youth.CFG["skip_taskids"])
-        self.assertEqual(kugou_youth.CFG["skip_taskids"], sorted(self.AD_TASK_IDS_YOUTH))
+    def test_kugou_youth_restores_ads_and_keeps_original_sdk_limit(self):
+        self.assertTrue(kugou_youth.DEFAULTS["ad_enable"])
+        self.assertTrue(kugou_youth.DEFAULTS["double_enable"])
+        self.assertIn(2124, kugou_youth.CFG["skip_taskids"])
 
     def test_kugou_youth_submit_never_calls_double_chain(self):
         calls = []
@@ -617,7 +618,8 @@ class AdRemovalInvariantTests(unittest.TestCase):
             calls.append((path, copy.deepcopy(data), method))
             return {"status": 1, "data": {"awards": {"coins": 200}, "double_code": "dc-456"}}
 
-        with patch.object(kugou_youth, "api", fake_api):
+        with patch.object(kugou_youth, "api", fake_api), \
+                patch.dict(kugou_youth.CFG, {"double_always": False}):
             coins, resp, err = kugou_youth.submit_task_full(2002, 100)
         self.assertEqual(coins, 200)
         self.assertEqual(err, "")
@@ -642,20 +644,21 @@ class AdRemovalInvariantTests(unittest.TestCase):
                 patch.object(kugou_youth, "do_signon", return_value=(True, "签到成功")), \
                 patch.object(kugou_youth, "submit_task_full",
                              side_effect=lambda tid, *a, **k: (submitted.append(tid) or (50, {"status": 1}, ""))), \
-                patch.object(kugou_youth, "sleep_rand", lambda: None):
+                patch.object(kugou_youth, "sleep_rand", lambda: None), \
+                patch.dict(kugou_youth.CFG, {"skip_taskids": sorted(self.AD_TASK_IDS_YOUTH)}):
             total = kugou_youth.collect_tasks()
         self.assertEqual(submitted, [2002])
         self.assertEqual(total, 50)
         self.assertEqual(set(submitted) & self.AD_TASK_IDS_YOUTH, set())
 
-    def test_kugou_youth_welfare_read_has_no_ad_endpoint(self):
+    def test_kugou_youth_welfare_read_restores_ad_endpoint(self):
         paths = [row[0] for row in getattr(kugou_youth, "WELFARE_READ", [])]
-        self.assertNotIn("/v1/ad/get_ad_vip_time", paths)
+        self.assertIn("/v1/ad/get_ad_vip_time", paths)
 
-    def test_netease_ad_methods_are_gone(self):
-        names = dir(netease_yunbei)
-        for attr in ("do_video_task", "do_chest", "do_lottery", "do_red_packet"):
-            self.assertNotIn(attr, names)
+    def test_netease_ad_task_switches_are_available(self):
+        self.assertEqual(netease_yunbei.ADS_REMOVED, [])
+        self.assertTrue(netease_yunbei.DEFAULTS["video_enable"])
+        self.assertTrue(netease_yunbei.DEFAULTS["chest_enable"])
 
 
 class AuthorPromoRemovalTests(unittest.TestCase):
@@ -1659,7 +1662,7 @@ class DesktopPageTests(unittest.TestCase):
         self.assertEqual(run_all[0][2], {"platforms": ["kkidc", "gpt456"]})
         signin_run = [c for c in calls if c[1] == "/signin/api/run"]
         self.assertEqual([c[2] for c in signin_run],
-                         [{"targets": ["weibo"]}, {"targets": ["pojie"]}, {"targets": ["tieba"]}])
+                         [{"targets": ["weibo", "pojie", "tieba"]}])
         text = page.status_label.text()
         self.assertIn("已启动：白嫖服务器", text)
         self.assertIn("未配置凭据，已跳过：GPT 中转站", text)
@@ -1732,7 +1735,7 @@ class DesktopPageTests(unittest.TestCase):
             self.assertEqual(len(run_all), 1)
             self.assertEqual(run_all[0][2], {"platforms": ["gpt456"]})
             signin_targets = [c[2]["targets"] for c in calls if c[1] == "/signin/api/run"]
-            self.assertEqual(signin_targets, [["weibo"], ["pojie"]])
+            self.assertEqual(signin_targets, [["weibo", "pojie"]])
             text = page.status_label.text()
             self.assertIn("已关闭开关，跳过：白嫖服务器", text)
             self.assertIn("签到任务已关闭开关，已跳过：百度贴吧", text)

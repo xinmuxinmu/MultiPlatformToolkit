@@ -172,11 +172,11 @@ def current_weibo_user(cookie: str):
     return (m.group(1), m.group(2)) if m else (None, None)
 
 # ---------------------------------------------------------------- 微博 App 通道
-# 铁粉打卡的「博文互动」只认微博主客户端产生的互动：PC 网页端（weibo.com）的
-# 点赞/转发/评论不计入。这里走安卓客户端接口 api.weibo.cn/2：
-#   · gsid 直接复用 weibo.com Cookie 里的 SUB（同一登录态，实测有效）
+# 帖子点赞状态与铁粉「博文互动」是两层结果，网页取消后重赞也不保证计入。
+# 既有安卓客户端入口使用 api.weibo.cn/2，任务是否完成仍需回读铁粉页：
+#   · 当前 gsid 复用 weibo.com Cookie 的 SUB，并非独立取得的手机 App 会话
 #   · s 是客户端请求签名，按 from=10BA195010 对应的算法生成
-# 实测点赞接口返回的点赞来源是「三星android智能手机」，铁粉页会计入互动。
+# 返回体里的客户端来源不能证明任务计入，调用方还要读回帖子状态和铁粉进度。
 APP_FROM = "10BA195010"
 APP_DEVICE_UA = "samsung-SM-G988N__weibo__11.10.1__android__android5.1.1"
 APP_WM = "5311_4002"
@@ -207,7 +207,7 @@ def app_s(uid: str) -> str:
 
 
 class WeiboAppClient:
-    """微博安卓客户端接口（api.weibo.cn/2）的最小封装。"""
+    """复用网页登录态的安卓接口封装，不代表真实手机会话或铁粉资格。"""
 
     def __init__(self, cookie: str, uid: str, log=None):
         self.cookie = cookie
@@ -258,7 +258,7 @@ class WeiboAppClient:
         return data
 
     def like(self, mid: str) -> dict:
-        """App 通道点赞（设为赞）。返回体里的 source 是客户端来源，代表计入了主客户端互动。"""
+        """提交现有点赞请求；此回包不代表帖子状态或铁粉任务已确认完成。"""
         data = self.get("/like/set_like", {"id": str(mid)})
         if str(data.get("attitude") or "") == "heart":
             return data
@@ -469,7 +469,9 @@ class WeiboSenior:
             if not enabled:
                 continue
             # 今天已经成功跑过这一步就直接跳过；失败的不会记录，下次还能重试
-            if daily_done(key):
+            # 旧版本仅凭点赞接口回包写入完成缓存，不能证明铁粉博文互动已计入。
+            # 铁粉模式每次以任务页当天进度重新确认，避免假成功缓存挡住后续检查。
+            if daily_done(key) and not (key == "like" and self.cfg.get("fans_enable")):
                 self.log("info", f"{label}：今天已经完成过，跳过")
                 result["already"] += 1
                 continue
@@ -479,9 +481,13 @@ class WeiboSenior:
             except SignError as exc:
                 self.log("error", f"{label}：{exc}")
                 errors.append(str(exc))
+                result["fail"] += 1
+                result["items"].append({"name": label, "state": "fail", "msg": str(exc)})
             except Exception as exc:  # 单步异常不拖垮整轮
                 self.log("error", f"{label}：{exc}")
                 errors.append(str(exc))
+                result["fail"] += 1
+                result["items"].append({"name": label, "state": "fail", "msg": str(exc)})
 
         if errors and not result["ok"] and not result["already"]:
             result["error"] = "；".join(errors)
@@ -1258,6 +1264,20 @@ class WeiboSenior:
             raise SignError("铁粉页没解析出任务数据，Cookie 可能过期了，重新登录微博后再试")
         return url, st, task
 
+    @staticmethod
+    def _fans_interactions(task):
+        """按钮不可点击不代表任务完成，两处回读共用明确的完成标记。"""
+        interactions = {}
+        for item in task.get("inter_list") or []:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if title:
+                action = str(item.get("action_text") or "").strip()
+                interactions[title] = {"done": action == "已完成", "action": action,
+                                       "desc": strip_tags(str(item.get("desc") or "")).strip()}
+        return interactions
+
     def _do_fans_task(self, cookie, result):
         """铁粉打卡：解析铁粉页数据并直接调打卡接口，不再弹浏览器。
 
@@ -1301,17 +1321,29 @@ class WeiboSenior:
             self.log("info", f"铁粉任务页还是 {today.get('addtime') or '旧'} 的数据，15 秒后再刷新…")
             time.sleep(15)
 
-        today = task.get("today") or {}
-        status = today.get("status")
+        # Interaction acknowledgement can precede the daily-task update. Re-read
+        # only; never send another comment/message while waiting for it.
+        for attempt in range(4):
+            today = task.get("today") or {}
+            try:
+                status = int(today.get("status"))
+            except (TypeError, ValueError):
+                status = -1
+            if status in (2, 3, 6) or attempt == 3:
+                break
+            if attempt == 0:
+                self.log("info", "铁粉任务进度尚未就绪，等待微博同步后重新查询…")
+            time.sleep(5)
+            url, st, task = self._fans_page(cookie, blogger, fans)
+            if str((task.get("today") or {}).get("addtime") or "") != today_str:
+                raise SignError("铁粉任务页日期发生变化，请稍后重新执行")
         state_text = str(today.get("text") or "")
 
-        daily_parts = []
-        for item in (task.get("inter_list") or []):
-            title = str(item.get("title") or "")
-            if not title:
-                continue
-            done = ("已完成" in str(item.get("action_text") or "")) or bool(item.get("disabled"))
-            daily_parts.append(f"{title}{'✓' if done else '✗'}")
+        interactions = self._fans_interactions(task)
+        daily_parts = [f"{title}{'✓' if item['done'] else '✗'}"
+                       for title, item in interactions.items()]
+        missing = [title for title, item in interactions.items() if not item["done"]]
+        unknown = [title for title in ("博文互动", "消息互动") if title not in interactions]
         if daily_parts:
             self.log("info", "每日任务：" + "  ".join(daily_parts))
         self.log("info", f"今日状态：{state_text or '未知'}（status={status}）")
@@ -1322,9 +1354,22 @@ class WeiboSenior:
             return True
 
         if status != 2:
-            self.log("warn", f"今天暂时打不了卡（当前状态：{state_text or status}）；"
-                             "「博文互动 / 消息互动」都完成后状态会变成可打卡，再回去点「今日」")
+            message = f"微博尚未允许打卡（{state_text or status}）"
+            if missing:
+                message += "；未完成：" + "、".join(missing)
+                for title in missing:
+                    desc = interactions[title]["desc"]
+                    if desc:
+                        self.log("info", f"微博任务要求（{title}）：{desc}")
+            if unknown:
+                message += "；未获取到" + "、".join(unknown) + "的互动进度，无法确认完成"
+            if "消息互动" in missing and not (self.cfg.get("group_enable") or self.cfg.get("dm_enable")):
+                message += "。可在④配置中启用已有的群聊或私聊任务"
+            if not missing and not unknown:
+                message += "；互动已完成，但服务端尚未更新为可打卡，请稍后重试"
+            self.log("warn", message)
             result["fail"] += 1
+            result.setdefault("items", []).append({"name": "铁粉打卡", "state": "fail", "msg": message})
             return False
 
         # status == 2：任务已完成，等用户点「今日」打卡
@@ -1356,7 +1401,7 @@ class WeiboSenior:
             raise SignError(f"打卡接口返回异常（HTTP {http_status}）") from None
         payload = data.get("data") if isinstance(data, dict) else None
         payload = payload if isinstance(payload, dict) else {}
-        if str(data.get("ok")) == "1" and payload.get("code"):
+        if http_status == 200 and str(data.get("ok")) == "1" and str(payload.get("code")) == "1":
             self.log("success", "打卡成功，奖励已领")
             result["ok"] += 1
             return True
@@ -1367,6 +1412,8 @@ class WeiboSenior:
             return True
         self.log("warn", f"打卡没成功：{err or '接口返回未知错误'}")
         result["fail"] += 1
+        result.setdefault("items", []).append({"name": "铁粉打卡", "state": "fail",
+                                               "msg": err or "接口返回未知错误"})
         return False
 
     def _do_comment(self, cookie, result):
@@ -1403,14 +1450,62 @@ class WeiboSenior:
             self.log("done", f"评论完成 {done}/{count} 条")
         return done > 0
 
-    def _do_blogger_like(self, cookie, result):
-        """点赞博主的原创微博；都点过了就点博主专属超话里的新帖。
+    def _fans_blog_complete(self, cookie, attempts=1):
+        """只读确认铁粉当天的博文互动；客户端来源文字不能证明任务完成。"""
+        blogger = str(self.cfg.get("fans_blogger_uid") or "").strip()
+        fans = str(self.cfg.get("fans_fans_uid") or "").strip()
+        if not blogger or not fans:
+            raise SignError("铁粉任务的 blogger_uid / fans_uid 没填，无法确认博文互动")
+        for attempt in range(max(1, attempts)):
+            _, _, task = self._fans_page(cookie, blogger, fans)
+            today = task.get("today") or {}
+            if str(today.get("addtime") or "") != time.strftime("%Y%m%d"):
+                raise SignError("铁粉任务页尚未更新到今天，无法确认博文互动")
+            if str(today.get("status")) in ("3", "6") or today.get("text") in ("已领", "已补签"):
+                return True
+            interactions = self._fans_interactions(task)
+            if interactions.get("博文互动", {}).get("done"):
+                return True
+            if attempt + 1 < max(1, attempts):
+                time.sleep(5)
+        return False
 
-        统一走微博安卓客户端接口（WeiboAppClient），点赞来源是手机客户端，
-        铁粉打卡的「博文互动」才会计入；PC 网页接口的赞不计入。
+    def _select_unliked_post(self, actions, candidates):
+        """列表的未赞标记可能过时，提交前只用帖子详情确认未赞。"""
+        unknown = 0
+        seen = set()
+        for candidate in candidates:
+            mid = str(candidate.get("mid") or "")
+            if not mid and candidate.get("mblogid"):
+                mid = actions.resolve(candidate["mblogid"])["mid"]
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            state = actions.is_liked(mid)
+            if state is True:
+                self.log("info", f"微博 {mid} 的详情显示已赞，跳过旧赞并检查下一条")
+                continue
+            if state is not False:
+                unknown += 1
+                self.log("warn", f"微博 {mid} 未返回有效的点赞状态，跳过该帖")
+                continue
+            return {**candidate, "mid": mid}
+        if unknown:
+            raise SignError("候选帖子的点赞前状态无法确认，本次未提交点赞，也不记为完成")
+        return None
+
+    def _do_blogger_like(self, cookie, result):
+        """铁粉按当天任务进度重试目标原创帖，普通点赞按已赞记录去重。
+
+        帖子当前已赞不能证明本次产生了互动，铁粉只以任务页确认当天完成。
         """
         want = str(self.cfg.get("like_chaohua") or "").strip()
         self.log("head", "── 博主点赞 ──")
+        fans_enabled = bool(self.cfg.get("fans_enable"))
+        if fans_enabled and self._fans_blog_complete(cookie):
+            self.log("info", "铁粉任务页已确认今天的博文互动完成，无需再次点赞")
+            result["already"] += 1
+            return True
 
         my_uid = str(self.cfg.get("fans_fans_uid") or "").strip()
         actions = WeiboActions(cookie, self.log, app_uid=my_uid)
@@ -1434,6 +1529,10 @@ class WeiboSenior:
                 uid = str(self.cfg.get("repost_uid") or "").strip()
         else:
             uid = str(self.cfg.get("fans_blogger_uid") or "").strip()
+        if fans_enabled:
+            # 铁粉任务与目标博主绑定，普通点赞的昵称配置不能替换铁粉任务的博主。
+            uid = str(self.cfg.get("fans_blogger_uid") or "").strip()
+            want = ""
 
         if not uid and not want:
             raise SignError("博主昵称和 UID 都没填，不知道点赞谁")
@@ -1448,25 +1547,47 @@ class WeiboSenior:
         try:
             posts = actions.fetch_user_posts(uid, pages=2)
         except SignError as exc:
+            if fans_enabled:
+                raise SignError(f"读取铁粉目标博主的原创微博失败：{exc}") from exc
             self.log("warn", f"读取博主原创微博失败：{exc}，改去 TA 的超话里找帖子")
 
         author = str(posts[0].get("author") or "") if posts else ""
         history = load_liked()
-        fresh = [p for p in posts if (p.get("mblogid") or p.get("mid")) not in history]
-        if fresh:
-            picked = fresh[0]
+        if fans_enabled:
+            # 已赞与本地历史都不能代表今天的铁粉互动已完成，也不能阻止重试。
+            picked = next((p for p in posts if p.get("mid") or p.get("mblogid")), None)
+        else:
+            fresh = [p for p in posts if not p.get("liked")
+                     and (p.get("liked") is False or (p.get("mblogid") or p.get("mid")) not in history)]
+            picked = self._select_unliked_post(actions, fresh)
+        if picked:
             mid = picked.get("mid")
-            if not mid and picked.get("mblogid"):
+            if not mid:
                 mid = actions.resolve(picked["mblogid"])["mid"]
-            actions.like(mid)
+            if fans_enabled:
+                self.log("info", "铁粉博文互动尚未完成，已赞则先取消并确认，再通过 App 通道重新点赞")
+                actions.refresh_app_like(mid)
+            else:
+                actions.like(mid)
             history[picked.get("mblogid") or mid] = int(time.time())
             save_liked(history)
+            if fans_enabled and not self._fans_blog_complete(cookie, attempts=4):
+                message = "App 点赞请求已返回，帖子当前为已赞；这不能证明本次互动已被计入，铁粉任务页仍显示博文互动未完成"
+                self.log("warn", message)
+                result["fail"] += 1
+                result.setdefault("items", []).append({"name": "博主点赞", "state": "fail", "msg": message})
+                return False
             result["ok"] += 1
             preview = (picked.get("text") or "")[:26] or mid
-            self.log("success", f"已通过微博客户端通道点赞博主 @{picked.get('author') or want or uid} "
-                                 f"的微博：{preview}")
+            self.log("success", f"已确认点赞博主 @{picked.get('author') or want or uid} 的微博：{preview}"
+                                 + ("；铁粉博文互动已计入" if fans_enabled else ""))
             return True
 
+        if self.cfg.get("fans_enable"):
+            self.log("warn", "没有读取到可用的博主原创微博，本次不以其他作者的超话帖子代替铁粉博文互动")
+            result.setdefault("items", []).append({"name": "博主点赞", "state": "skipped",
+                "msg": "没有可点赞的博主原创微博，铁粉互动以微博实际进度为准"})
+            return False
         if posts:
             self.log("info", f"博主最近 {len(posts)} 条原创微博都点过赞了，去 TA 的专属超话里找没点过的帖子…")
         self.log("info", "正在查找博主的专属超话…")
@@ -1525,7 +1646,7 @@ class WeiboSenior:
             save_liked(history)
             result["ok"] += 1
             preview = (p.get("text") or "")[:26] or p["mid"]
-            self.log("success", f"已通过微博客户端通道点赞「{tname}」超话里 "
+            self.log("success", f"已确认点赞「{tname}」超话里 "
                                  f"@{p.get('author') or '吧友'} 的帖子：{preview}")
             return True
 
@@ -1664,9 +1785,132 @@ class WeiboActions:
         except Exception as exc:
             raise SignError(f"网络异常：{exc}") from exc
         try:
-            return json.loads(text)
-        except Exception:
+            data = json.loads(text)
+        except (ValueError, TypeError):
             raise SignError(f"接口返回异常（HTTP {status}）") from None
+        if not isinstance(data, dict):
+            raise SignError(f"微博网页查询返回格式异常（HTTP {status}），应为 JSON 对象")
+
+        # HTTP 200 也可能只是登录跳转或业务拒绝，不能把它当作空帖子列表。
+        codes = []
+        for key in ("ok", "errno", "error_code"):
+            if key in data:
+                value = str(data[key])
+                code = value if re.fullmatch(r"-?\d{1,16}|True|False", value) else "异常代码"
+                codes.append(f"{key}={code}")
+        context = f"HTTP {status}" + ("，" + "，".join(codes) if codes else "")
+        if str(data.get("ok")) == "-100":
+            raise SignError(f"微博网页登录态无效（{context}），请在账号管理中重新登录微博后再试")
+        refused = (
+            ("ok" in data and str(data["ok"]).lower() not in ("1", "true"))
+            or any(key in data and str(data[key]).lower() not in ("0", "none", "false", "")
+                   for key in ("errno", "error_code"))
+            or bool(data.get("error"))
+        )
+        if not 200 <= status < 300 or refused:
+            message = next((str(data[key]) for key in ("msg", "message", "errmsg", "error")
+                            if isinstance(data.get(key), str) and data[key].strip()), "")
+            # 不输出完整回包、跳转链接或回显的登录凭据。
+            for value in self.ck.values():
+                if len(value) >= 6:
+                    message = message.replace(value, "[登录凭据]")
+            message = re.sub(r"https?://[^\s<>\"']+", "[链接]", message)
+            message = re.sub(r"\s+", " ", strip_tags(message)).strip()[:180]
+            raise SignError(f"微博网页查询被拒绝（{context}）" + (f"：{message}" if message else ""))
+        return data
+
+    @staticmethod
+    def _liked_state(post):
+        value = str(post.get("attitudes_status")).lower()
+        if value in ("1", "true"):
+            return True
+        if value in ("0", "false"):
+            return False
+        return None
+
+    def _set_web_like_state(self, mid: str, liked: bool):
+        """使用网页登录态执行显式设赞/取消，不使用切换接口或客户端签名。"""
+        if not self.xsrf:
+            raise SignError("Cookie 缺少 XSRF-TOKEN，无法执行取消赞/重新点赞，请重新登录微博")
+        path = "setLike" if liked else "cancelLike"
+        action = "重新点赞" if liked else "取消赞"
+        headers = self._headers()
+        headers["Content-Type"] = "application/json"
+        try:
+            status, _, text = request("https://weibo.com/ajax/statuses/" + path, method="POST",
+                                      headers=headers, data=json.dumps({"id": str(mid)}))
+        except Exception as exc:
+            raise SignError(f"{action}网络异常（{type(exc).__name__}），请求是否生效需回读确认") from exc
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            raise SignError(f"{action}返回格式异常（HTTP {status}）") from None
+        if not isinstance(data, dict):
+            raise SignError(f"{action}返回格式异常（HTTP {status}）")
+        if str(data.get("ok")) == "-100":
+            raise SignError(f"{action}被拒绝（HTTP {status}，ok=-100），网页登录态无效，请重新登录微博")
+        if not 200 <= status < 300 or str(data.get("ok")).lower() not in ("1", "true"):
+            message = next((data[key] for key in ("msg", "message", "errmsg", "error")
+                            if isinstance(data.get(key), str) and data[key].strip()), "未返回成功标记")
+            for value in self.ck.values():
+                if len(value) >= 6:
+                    message = message.replace(value, "[登录凭据]")
+            message = re.sub(r"https?://[^\s<>\"']+", "[链接]", message)
+            message = re.sub(r"\s+", " ", strip_tags(message)).strip()[:180]
+            raise SignError(f"{action}被拒绝（HTTP {status}）：{message}")
+
+    def _wait_web_like_state(self, mid: str, expected: bool):
+        for attempt in range(3):
+            if self.is_liked(mid) is expected:
+                return
+            if attempt < 2:
+                time.sleep(1)
+        wanted = "已赞" if expected else "未赞"
+        raise SignError(f"帖子状态未确认变为{wanted}，本次不记为成功")
+
+    def refresh_web_like(self, mid: str):
+        """使用网页通道重赞，保留给网页动作核验。"""
+        if not self.xsrf:
+            raise SignError("Cookie 缺少 XSRF-TOKEN，无法执行取消赞/重新点赞，请重新登录微博")
+        return self._refresh_like(mid, via_app=False)
+
+    def refresh_app_like(self, mid: str):
+        """已赞则先在网页取消，再由既有 App 通道点赞并确认帖子状态。"""
+        return self._refresh_like(mid, via_app=True)
+
+    def _refresh_like(self, mid: str, *, via_app: bool):
+        """确认未赞→已赞变化，取消后失败则尽力恢复原赞。"""
+        initial = self.is_liked(mid)
+        if initial is not True and initial is not False:
+            raise SignError("无法确认点赞前状态，本次未取消赞或点赞")
+        if initial is True and not self.xsrf:
+            raise SignError("Cookie 缺少 XSRF-TOKEN，无法先取消原赞，请重新登录微博")
+        restore_required = False
+        try:
+            if initial is True:
+                self.log("info", "帖子当前已赞，先取消赞并回读确认未赞")
+                # 超时也可能已经生效，因此在发出取消请求前就进入恢复保护。
+                restore_required = True
+                self._set_web_like_state(mid, False)
+                self._wait_web_like_state(mid, False)
+                self.log("info", "已确认取消赞，现在重新点赞")
+            if via_app:
+                self.log("info", "正在通过 App 通道点赞，并回读帖子状态")
+                self.like(mid)
+            else:
+                self._set_web_like_state(mid, True)
+                self._wait_web_like_state(mid, True)
+        except Exception as exc:
+            if not restore_required:
+                raise
+            try:
+                self._set_web_like_state(mid, True)
+                self._wait_web_like_state(mid, True)
+            except Exception as restore_exc:
+                raise SignError(f"{exc}；恢复原有点赞也未确认成功：{restore_exc}，请核对该帖是否仍为已赞") from exc
+            raise SignError(f"{exc}；已恢复原有点赞，本轮任务仍记为失败") from exc
+        self.log("info", "已确认本轮帖子由未赞变为已赞，继续检查铁粉任务是否计入")
+        return True
 
     def _app_client(self) -> WeiboAppClient:
         if not self.app_uid:
@@ -1711,15 +1955,23 @@ class WeiboActions:
             url = (f"https://weibo.com/ajax/statuses/mymblog"
                    f"?uid={uid}&page={p}&feature=1")
             data = self._get(url, referer=f"https://weibo.com/u/{uid}")
-            block = data.get("data") or {}
-            for x in (block.get("list") or []):
+            block = data.get("data")
+            if not isinstance(block, dict) or not isinstance(block.get("list"), list):
+                raise SignError("微博原创列表返回格式异常：缺少 data.list，无法判断是否有可点赞的帖子")
+            for x in block["list"]:
+                if not isinstance(x, dict):
+                    raise SignError("微博原创列表返回格式异常：帖子数据不是对象")
                 u = x.get("user") or {}
+                if x.get("retweeted_status") or (u.get("id") and str(u["id"]) != str(uid)):
+                    continue
                 out.append({
                     "mid": str(x.get("id") or ""),
                     "mblogid": str(x.get("mblogid") or ""),
                     "text": strip_tags(x.get("text_raw") or x.get("text") or "")[:80],
                     "author": str(u.get("screen_name") or ""),
+                    "author_id": str(u.get("id") or ""),
                     "created": str(x.get("created_at") or ""),
+                    "liked": self._liked_state(x),
                 })
             sleep_between(0.7, 1.2)
         return [x for x in out if x["mid"]]
@@ -1787,13 +2039,30 @@ class WeiboActions:
         return True
 
     def like(self, mid: str):
-        """点赞走微博安卓客户端接口（计入铁粉「博文互动」）；PC 网页端的赞不计入。
-
-        实测 App 接口 /2/like/set_like 返回的点赞来源是「三星android智能手机」，
-        重复调用不会取消赞。
-        """
+        """提交现有点赞动作后，读回帖子状态确认真实生效。"""
         self._app_client().like(mid)
-        return True
+        for attempt in range(3):
+            state = self.is_liked(mid)
+            if state is True:
+                return True
+            if attempt < 2:
+                time.sleep(1)
+        reason = "帖子状态仍为未赞" if state is False else getattr(self, "_like_readback_reason", "未返回可识别的点赞状态")
+        raise SignError(f"点赞请求已返回，但未能从帖子状态确认已赞：{reason}；本次不记为成功")
+
+    def is_liked(self, mid: str):
+        """普通网页只读查询；缺少点赞状态时返回未知，不能以 HTTP 200 代替成功。"""
+        data = self._get("https://weibo.com/ajax/statuses/show?id=" + urllib.parse.quote(str(mid)))
+        if not isinstance(data, dict):
+            self._like_readback_reason = "帖子详情不是 JSON 对象"
+            return None
+        post = data.get("data") if isinstance(data.get("data"), dict) else data
+        if str(post.get("idstr") or post.get("id") or "") != str(mid):
+            self._like_readback_reason = "帖子详情缺少目标 ID 或返回了其他帖子"
+            return None
+        state = self._liked_state(post)
+        self._like_readback_reason = "" if state is not None else "帖子详情缺少有效的 attitudes_status 点赞状态"
+        return state
 
 # ---------------------------------------------------------------- 浏览器控制
 # 52pojie 的任务页被加速乐 WAF 保护，纯 HTTP 过不去（要浏览器指纹）。
@@ -1887,7 +2156,6 @@ BROWSER_PATHS = [
 ]
 
 POJIE_PROFILE = BASE_DIR / "data" / "chrome-profile"
-FANS_PROFILE = BASE_DIR / "data" / "chrome-profile-fans"
 GROUP_PROFILE = BASE_DIR / "data" / "chrome-profile-group"
 DM_PROFILE = BASE_DIR / "data" / "chrome-profile-dm"
 WEIBO_QR_PROFILE = BASE_DIR / "data" / "chrome-profile-qr"
@@ -2268,7 +2536,8 @@ class TiebaSenior:
 
         self.log("info", f"关注 {len(forums)} 个吧，待签 {len(unsign)} 个")
 
-        ok_names, fail_names = [], []
+        ok_names, fail_names, already_names = [], [], []
+        fail_reasons = {}
         done_ids = set()
 
         if self.bduss:
@@ -2288,19 +2557,22 @@ class TiebaSenior:
                     ok_names.append(name)
                     self.log("success", f"[{idx}/{len(rest)}] {name} · {msg}")
                 elif state == "already":
+                    already_names.append(name)
                     self.log("info", f"[{idx}/{len(rest)}] {name} · 今天已经签过了")
                 else:
                     fail_names.append(name)
+                    fail_reasons[name] = msg
                     self.log("error", f"[{idx}/{len(rest)}] {name} · {msg}")
                 if idx < len(rest):
                     sleep_between(0.6, 1.1)
 
         items = ([{"name": n, "state": "ok", "msg": "签到成功"} for n in ok_names]
-                 + [{"name": n, "state": "fail", "msg": "签到失败"} for n in fail_names])
+                 + [{"name": n, "state": "already", "msg": "今天已经签过了"} for n in already_names]
+                 + [{"name": n, "state": "fail", "msg": fail_reasons.get(n) or "签到失败"} for n in fail_names])
         return {
-            "total": len(unsign),
+            "total": len(forums),
             "ok": len(ok_names),
-            "already": len(forums) - len(unsign),
+            "already": len(forums) - len(unsign) + len(already_names),
             "fail": len(fail_names),
             "items": items,
         }
@@ -2632,6 +2904,7 @@ class Task:
         self.seq = 0
         self.running = False
         self.done = False
+        self.targets = []
         self.summary = {}
         self.started_at = 0
 
@@ -2650,17 +2923,22 @@ class Task:
         with self.lock:
             if self.running:
                 return False
+            targets = list(targets)
+            self.targets = list(targets)
             self.running = True
             self.done = False
             self.logs = []
             self.seq = 0
-            self.summary = {}
+            # Running another platform must not erase the previous platform's
+            # outcome when its page is opened again.
+            self.summary = {key: value for key, value in self.summary.items() if key not in targets}
             self.started_at = time.time()
         threading.Thread(target=self._run, args=(targets, cfg), daemon=True).start()
         return True
 
     def _run(self, targets, cfg):
-        results = {}
+        with self.lock:
+            results = dict(self.summary)
         try:
             for key in targets:
                 cls, label = SIGNERS[key]
@@ -2700,8 +2978,8 @@ class WeiboQrLogin:
     """微博扫码登录：起一个独立 profile 的浏览器打开微博登录页，用户用微博 App 扫码，
     登录成功后通过 CDP 把 weibo.com 的 Cookie（含 XSRF-TOKEN）原样读出来，存进 config。
 
-    比手动复制靠谱在这：Cookie 是浏览器真实登录态，一个字段都不缺；
-    存之前还会打一个接口验证会话有效，免得把过期残留写进去。
+    保存的是浏览器发给 weibo.com 的 Cookie，不包含手机 App 独立会话。
+    存之前会查询网页接口验证会话有效；此验证不代表铁粉互动能计入。
     """
 
     def __init__(self):
@@ -2859,7 +3137,7 @@ class WeiboQrLogin:
         cfg["weibo"]["mtask_cookie"] = credentials.get("mtask_cookie", "")
         if my_uid:
             cfg["weibo"]["fans_fans_uid"] = my_uid
-        save_config(cfg)
+        save_config(cfg, mirror_credentials=False)
         has_csrf = "XSRF-TOKEN=" in cookie
         who = f"（@{my_name}）" if my_name else ""
         TASK.log("weibo", "success",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AI 平台一键签到：办公客户端及星驰 API 公益站。
+"""AI 办公平台一键签到。
 
 实现来自三个 MIT 项目，按本项目的模块约定包了一层：
 
@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
 import time
@@ -53,7 +52,6 @@ PLATFORMS = [
     {"id": "minimax", "name": "MiniMax Code", "desc": "本地读取 OAuth 登录态，通过 HTTP 签到并自动续期", "cred": ""},
     {"id": "dumate", "name": "百度搭子 DuMate", "desc": "本地解密登录 Cookies，通过 HTTP 领取每日积分", "cred": ""},
     {"id": "lobster", "name": "LobsterAI", "desc": "本地读取 SQLite 登录态，通过 HTTP 接口签到", "cred": ""},
-    {"id": "xingchi", "name": "星驰API公益站", "desc": "官网登录添加多个账号，逐账号领取每日额度并自动续期", "cred": "xingchi"},
 ]
 
 # 上游用「失败」状态表达「今天已经签过」，这些文案统一当 already 处理
@@ -80,14 +78,11 @@ DEFAULT_CONFIG = {
         "minimax": True,
         "dumate": True,
         "lobster": True,
-        "xingchi": True,
     },
     "schedule": {"enabled": True, "time": "10:20"},
     "qoder_cn_token": "",
     "qoder_cn_cookie": "",
     "qoder_token": "",
-    "xingchi_token": "",
-    "xingchi_refresh_token": "",
     "keepalive": True,
 }
 
@@ -464,66 +459,9 @@ def _run_doubao(dry: bool) -> dict:
                 "message": f"豆包 HTTP 签到异常：{type(exc).__name__}: {exc}"}
 
 
-def _run_xingchi(cfg: dict, dry: bool) -> dict:
-    from modules.ai_checkin import xingchi, xingchi_accounts
-    from modules.ai_checkin.xingchi_login import LOGIN
-    if LOGIN.snapshot().get("stage") in ("launching", "waiting", "verifying"):
-        return {"ok": True, "status": "skipped", "message": "星驰正在登录，完成后可再次签到"}
-    # Migrate the old single-account config only after confirming the official
-    # profile. If verification is unavailable, keep the legacy fallback below.
-    xingchi_accounts.migrate_legacy(cfg)
-    try:
-        rows = xingchi_accounts.accounts()
-    except RuntimeError:
-        return {"ok": False, "status": "failed", "message": "星驰账号文件读取失败，请检查本机账号文件"}
-    if rows:
-        enabled = [row for row in rows if row["enabled"]]
-        if not enabled:
-            return {"ok": True, "status": "skipped", "message": "星驰账号均已停用"}
-        results = []
-        for row in enabled:
-            original = (row["token"], row["refresh_token"])
-
-            def persist(access, refresh, account_id=row["id"], initial=original):
-                xingchi_accounts.persist_tokens(account_id, initial, access, refresh)
-
-            try:
-                result = xingchi.checkin(*original, dry=dry, on_refresh=persist)
-            except Exception:
-                result = {"ok": False, "status": "failed", "message": "星驰账号签到异常，请稍后重试"}
-            if not dry:
-                try:
-                    xingchi_accounts.record_result(row["id"], result)
-                except RuntimeError:
-                    result = {**result, "message": result["message"] + "；本地结果未保存"}
-            results.append({"id": row["id"], "name": row["name"], **result})
-        statuses = {result["status"] for result in results}
-        ok = all(result["ok"] for result in results)
-        status = ("failed" if not ok else "success" if "success" in statuses
-                  else "already" if "already" in statuses else "skipped")
-        message = "；".join(f"{item['name']}：{item['message']}" for item in results)
-        return {"ok": ok, "status": status, "message": message, "accounts": results}
-
-    # Retain the optional manual credential pair only until the user manages
-    # this provider. Deleting the last managed account must leave the list empty.
-    if xingchi_accounts.is_managed():
-        return {"ok": True, "status": "skipped",
-                "message": "账号列表为空，请在“AI 账号与反代”中添加或重新导入星驰账号"}
-    original_tokens = (str(cfg.get("xingchi_token") or ""),
-                       str(cfg.get("xingchi_refresh_token") or ""))
-
-    def persist_tokens(access: str, refresh: str) -> None:
-        xingchi_accounts.persist_legacy_tokens(original_tokens, access, refresh)
-        cfg.update(xingchi_token=access, xingchi_refresh_token=refresh)
-
-    return xingchi.checkin(*original_tokens, dry=dry, on_refresh=persist_tokens)
-
-
 def run_platform(key: str, cfg: dict, dry: bool = False) -> dict:
     if key == "qwen":
         return {"ok": False, "status": "failed", "message": "千问办公没有签到任务，已从签到平台移除；账号授权和聊天仍可在 AI 账号与反代页面使用"}
-    if key == "xingchi":
-        return _run_xingchi(cfg, dry)
     if key in ("trae", "workbuddy", "workbuddy_ai", "zhipu", "doubao",
                "qoder", "qoder_cn", "minimax", "dumate", "lobster"):
         from modules.ai_gateway.core import GATEWAY
@@ -643,9 +581,6 @@ class Task:
             return False
         with self.lock:
             if self.running:
-                return False
-            from modules.ai_checkin.xingchi_login import LOGIN
-            if LOGIN.snapshot().get("stage") in ("launching", "waiting", "verifying"):
                 return False
             self.running = True
             self.done = False

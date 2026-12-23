@@ -10,7 +10,6 @@ from playwright.sync_api import sync_playwright
 
 SDK_URL = "https://static.portal101.cn/dist/web/v3.0.0/fp.min.js"
 SDK_SHA256 = "6654d4b947cec7b6064195587bfdbd334bc21071594bed8df9fcd1402323e47b"
-DEVICE_PROFILE_URL = "https://fp-it.portal101.cn/deviceprofile/v4"
 TOKEN_RE = re.compile(r"B[A-Za-z0-9+/=_-]{88}")
 DEVICE_TOKEN_CONFIG = {
     "organization": "0yD85BjYvGFAvHaSQ1mc",

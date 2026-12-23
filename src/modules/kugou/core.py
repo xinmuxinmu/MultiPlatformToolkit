@@ -443,17 +443,6 @@ class Client:
                                with_period=bool(period_id), period_id=period_id)
 
 
-def concept_token(token: str) -> str:
-    """概念版 youth H5 接口使用 h5 + RSA 包装后的 token。"""
-    token = str(token or "").strip()
-    if not token:
-        return ""
-    if (token.lower().startswith("h5") and len(token) == 258
-            and all(char in "0123456789abcdefABCDEF" for char in token[2:])):
-        return token
-    return "h5" + rsa_raw_hex(TOKEN_PREFIX + token, LITE_PUBKEY).upper()
-
-
 class ConceptSignClient:
     """酷狗概念版早期每日签到接口。
 
@@ -2041,7 +2030,7 @@ class KugouDaily:
 # status=4 时返回 token + userid，这才是能调接口的那一对。
 
 LOGIN_HOST = "https://login-user.kugou.com"
-QR_TEXT = f"https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={APPID_STD}&"
+
 
 def _platform_ids(platform: str) -> tuple[int, int]:
     if str(platform or "").lower() in {"concept_sign", "concept"}:

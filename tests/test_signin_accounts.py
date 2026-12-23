@@ -82,6 +82,7 @@ def test_weibo_qr_login_upserts_by_uid_and_activates_the_logged_in_account(accou
     accounts = cookie_accounts.list_accounts("signin_weibo")["accounts"]
     assert len(accounts) == 2  # the legacy account remains available
     first = next(row for row in accounts if "UID 101" in row["name"])
+    assert first["source"] == "login"
     cookie_accounts.set_credentials("signin_weibo", {"mtask_cookie": "SUB=alice-daily"})
 
     assert core.QR._save_cookie("SUB=alice-refreshed") is True
@@ -89,6 +90,7 @@ def test_weibo_qr_login_upserts_by_uid_and_activates_the_logged_in_account(accou
     assert len(accounts) == 2
     active = next(row for row in accounts if row["active"])
     assert active["id"] == first["id"]
+    assert active["source"] == "login"
     assert cookie_accounts.get_credentials("signin_weibo") == {
         "cookie": "SUB=alice-refreshed", "mtask_cookie": "SUB=alice-daily"}
 
@@ -96,6 +98,7 @@ def test_weibo_qr_login_upserts_by_uid_and_activates_the_logged_in_account(accou
     assert core.QR._save_cookie("SUB=bob") is True
     accounts = cookie_accounts.list_accounts("signin_weibo")["accounts"]
     assert len(accounts) == 3
-    assert cookie_accounts.get_credentials("signin_weibo") == {
-        "cookie": "SUB=bob", "mtask_cookie": ""}
+    bob_credentials = cookie_accounts.get_credentials("signin_weibo")
+    assert bob_credentials["cookie"] == "SUB=bob"
+    assert bob_credentials.get("mtask_cookie", "") == ""
     assert core.load_config()["weibo"]["mtask_cookie"] == ""

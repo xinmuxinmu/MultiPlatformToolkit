@@ -89,7 +89,8 @@ class SparkHttpImTests(unittest.TestCase):
             assert msg2[2] == [1] and msg2[3] == [0]
 
             ok, text, code = m.parse_send_response(
-                m._f_varint(1, 100) + m._f_varint(3, 0) + m._f_bytes(4, 'OK'))
+                m._f_varint(1, 100) + m._f_varint(3, 0) + m._f_bytes(4, 'OK')
+                + m._f_bytes(6, m._f_bytes(100, m._f_varint(1, 123) + m._f_varint(3, 0))))
             assert ok and code == 0 and text == 'OK'
 
             ok, text, code = m.parse_send_response(
@@ -128,7 +129,8 @@ class SparkHttpImTests(unittest.TestCase):
                     {'name': 'foreign', 'value': 'x', 'domain': '.example.com'},
                 ],
             }
-            success = m._f_varint(1, 100) + m._f_varint(3, 0) + m._f_bytes(4, 'OK')
+            success = (m._f_varint(1, 100) + m._f_varint(3, 0) + m._f_bytes(4, 'OK')
+                       + m._f_bytes(6, m._f_bytes(100, m._f_varint(1, 123) + m._f_varint(3, 0))))
             calls = []
 
             def fake_post(url, data=None, headers=None, cookies=None, timeout=None):
@@ -224,6 +226,37 @@ class SparkHttpImTests(unittest.TestCase):
                     send_mock.assert_not_called()
         """)
 
+    def test_receipt_correlation_business_checks_and_malformed_responses(self):
+        self.run_isolated("""
+            import json
+            from spark_backend import http_im as m
+
+            def response(receipt):
+                return (m._f_varint(1, 100) + m._f_varint(3, 0)
+                        + m._f_bytes(4, 'OK') + m._f_bytes(6, m._f_bytes(100, receipt)))
+
+            receipt = (m._f_varint(1, 123) + m._f_varint(3, 0)
+                       + m._f_bytes(4, 'this-send') + m._f_varint(5, 0))
+            assert m.parse_send_response(response(receipt), 'this-send')[0]
+            ok, msg, code = m.parse_send_response(response(receipt), 'another-send')
+            assert not ok and '不匹配' in msg
+
+            denied = (m._f_varint(1, 123) + m._f_varint(3, 0) + m._f_varint(5, 99)
+                      + m._f_bytes(6, json.dumps({'status_code': 99, 'status_msg': '拒绝发送'}).encode()))
+            ok, msg, code = m.parse_send_response(response(denied))
+            assert not ok and code == 99 and '拒绝发送' in msg
+            denied = receipt + m._f_bytes(6, json.dumps({
+                'status_code': 5, 'status_msg': {'msg_content': {'tips': '暂不能发送'}}}).encode())
+            assert m.parse_send_response(response(denied)) == (False, '暂不能发送', 5)
+
+            for raw in (response(receipt + m._f_bytes(6, b'{broken')),
+                        response(receipt + m._f_bytes(6, b'[]')),
+                        response(receipt + m._f_bytes(6, b'{"status_code":false}')),
+                        response(receipt + m._f_varint(1, 456)),
+                        response(receipt)[:-1], b'\\x00', b'\\x80' * 12, b'\\x09\\x00'):
+                assert not m.parse_send_response(raw)[0], raw
+        """)
+
     def test_deliver_task_and_routes_work_without_browser(self):
         self.run_isolated("""
             from unittest.mock import Mock, patch
@@ -255,16 +288,27 @@ class SparkHttpImTests(unittest.TestCase):
                 ok, err, desc = scheduler.deliver_task(both)
                 assert not ok and '文字已发送' in err and '浏览器未初始化' in err
 
-            # 浏览器在线时，HTTP 失败自动回退界面发送
+            # 已有当前账号的浏览器时直接使用网页，不先尝试 HTTP。
+            import threading
             runtime.douyin = Mock()
             runtime.init = True
+            runtime.driver = Mock()
+            runtime.driver.window_handles = ['chat']
+            runtime.douyin.driver = runtime.driver
+            runtime.douyin._io_lock = threading.RLock()
+            runtime.browser_account_id = runtime.active_account_id
+            runtime.Login_is_bool = True
+            runtime.login_pending = None
             runtime.douyin.Send_Frinder.return_value = TrueString(True, 'OK')
-            with patch('spark_backend.http_im.send_text', return_value=TrueString(False, 'HTTP 500')):
+            with patch('spark_backend.http_im.send_text') as http_send:
                 out = scheduler.send_text_message('猜猜', 'hi', 'MS4wTEST')
                 assert out.is_bool
                 runtime.douyin.Send_Frinder.assert_called_once()
+                http_send.assert_not_called()
             runtime.douyin = None
             runtime.init = False
+            runtime.driver = None
+            runtime.browser_account_id = None
 
             import spark_main as service
             with patch.object(service, 'send_text_message', return_value=TrueString(True, 'OK')) as send:
@@ -301,7 +345,6 @@ class SparkHttpImTests(unittest.TestCase):
                         patch.object(spark_scheduler, 'start_scheduler') as start, \\
                         patch('modules.ai_checkin.core.start_scheduler') as ai_start, \\
                         patch('modules.ai_checkin.core.stop_scheduler') as ai_stop, \\
-                        patch('modules.ai_checkin.xingchi_login.LOGIN.shutdown'), \\
                         patch('modules.qq_tasks.scheduler.start_scheduler') as qq_start, \\
                         patch('modules.qq_tasks.scheduler.stop_scheduler') as qq_stop, \\
                         patch('modules.amap.scheduler.start_scheduler') as amap_start, \\

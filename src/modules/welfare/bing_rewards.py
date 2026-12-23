@@ -5,7 +5,6 @@
 原脚本没有广告类任务。
 """
 import json
-import os
 import re
 import time
 import random
@@ -22,8 +21,6 @@ DASHBOARD = "https://rewards.bing.com/dashboard"
 
 PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
          "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0")
-MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-             "(KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36")
 
 # 正常人类搜索词库（分类随机，避免一言 API 的奇怪句子）
 NORMAL_SEARCH_TERMS = [
@@ -826,8 +823,6 @@ def check_points(session):
     return None
 
 # ============== 新增 v1.4.0：earn 页面（精选任务 / 签到 / 连续打卡） ==============
-DEFAULT_POINTS_RE = re.compile(r'"availablePoints"\s*:\s*"?([0-9]{1,6})')
-ESCAPED_Q = re.compile(r'\\\"')
 
 
 def _unescape_html(html):
@@ -1112,9 +1107,6 @@ def complete_offers(session, earn_html, skip_ids, delay_min, delay_max, notes):
     return ok_cnt
 
 
-SKIP_LABEL_KEYS = ("Edg", "Edge", "banner", "Sweeps", "RAF", "Duolingo", "Refer")
-
-
 # ============== v1.4.0：领取积分（待领取 → 可用） ==============
 # 领取按钮走 Next.js Server Action：POST /dashboard，头里带 Next-Action。
 # 2026-11-08 从线上 JS chunk 里挖出来的稳定 action id（函数名 reportClaimAllPoints）。
@@ -1305,8 +1297,6 @@ def show_pending(items):
     log_title("======= 今日未完成 =======")
     for it in items:
         log(f"  · {it}")
-
-
 
 
 # ============== 福利签到适配层 ==============

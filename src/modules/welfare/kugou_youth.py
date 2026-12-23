@@ -2,9 +2,8 @@
 
 移植自《酷狗概念版跑25W金币多账号.py》：每日签到、每日小任务、盲盒/新人 VIP/翻牌、
 听歌上报、1105 定时领取循环（可选）、福利中心领取。
-广告相关部分已全部去掉：不做 45「直达广告」、2022「我页广告」、9「刷创意视频」、
-2124「下载试玩（广告 SDK）」；也不走 double_code / use_uni_award 的广告翻倍链路
-和 /v1/ad/get_ad_vip_time 广告 VIP 查询。适配层在文件末尾（run / status）。
+恢复原脚本的直达广告、我页广告、创意视频、奖励翻倍与广告 VIP 查询。
+2124 下载试玩需要广告 SDK 回传，原脚本未实现；继续跳过并在页面说明。
 """
 import gzip
 import hashlib
@@ -22,8 +21,11 @@ import urllib.request
 
 
 CFG = {
-    "skip_taskids": [9, 45, 2022, 2124],   # 广告 / 看视频 / 广告 SDK 试玩任务：全部跳过
-    "task_loop_caps": {1105: 35, 1107: 10},
+    "skip_taskids": [2124],  # 原脚本未实现广告 SDK 试玩回传
+    "task_loop_caps": {9: 60, 45: 15, 2022: 4, 1105: 35, 1107: 10},
+    "double_always": True,
+    "double_max": 12,
+    "double_delay": 1.5,
     "delay_min": 1.2, "delay_max": 2.5,
     "wait_1105_max": 300,
     "retry": 1,
@@ -35,7 +37,6 @@ CFG = {
     "loop1105_enable": True,
 }
 
-ENV_FIELDS = ["remark", "token", "userid", "mid", "dfid", "devid", "t2", "uni_verify_str"]
 _RAW_ACCOUNTS = ""
 
 TICKET_SALT = "t6us8yan^mEtWj7P"
@@ -99,7 +100,6 @@ def get_current_account():
     acc = getattr(_tls, "acc", None)
     return acc if acc is not None else _GLOBAL_ACC
 
-_log_lock = threading.Lock()
 _LOG = None
 
 
@@ -129,7 +129,6 @@ def derive_dfid(token):
 
 
 RE_MID = re.compile(r"^\d{25,45}$")
-
 
 
 def parse_accounts():
@@ -227,7 +226,6 @@ def parse_accounts():
         accounts.append(acc)
 
     return accounts
-
 
 
 def sleep_rand():
@@ -401,12 +399,6 @@ def do_signon():
     return False, f"签到失败: {r.get('error') or r.get('errcode')}"
 
 
-def get_system_profile():
-    return api("/youth/v1/system/profile",
-               params={"ability": 3, "from": "client"},
-               data={"user_label": {}}, method="POST")
-
-
 def get_task_info(taskid):
     return api("/youth/v1/task/info",
                params={"taskid": taskid, "source": "18",
@@ -417,9 +409,16 @@ def get_task_info(taskid):
 #  ★★★ v3 核心：满链提交（基础 + 全部翻倍档）
 # ============================================================================
 def submit_task_full(tid, show_coins):
-    """提交任务（不做广告翻倍链，原来吃 double_code / use_uni_award 的部分已去掉）。
-    返回 (到账金币, 主响应, 错误说明)。"""
-    body = {"appver": 1000, "taskid": tid, "show_coins": int(show_coins or 0), "source": 18}
+    """
+    提交任务并吃完整个翻倍链。
+    返回 (总到账金币, 主响应, 错误说明)
+
+    v3 修正的关键点：
+    - 翻倍循环不比较 dc 前缀（旧版误判 dc 相同就停）
+    - double_award_type=2 给 500/档；type=1/3 给 300/档（2 最优）
+    """
+    body = {"appver": 1000, "taskid": tid,
+            "show_coins": int(show_coins or 0), "source": 18}
     if CFG.get("send_clienttime_ms", True):
         body["clienttime_ms"] = int(time.time() * 1000)
     if CFG.get("send_user_label", True):
@@ -431,18 +430,54 @@ def submit_task_full(tid, show_coins):
         body["uni_verify_str"] = uni
     if CFG.get("send_ticket", True):
         body["ticket"] = make_ticket(tid)
+
     try:
         r = api("/youth/v1/task/submit", data=body, method="POST")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:                # noqa: BLE001
         return 0, {}, str(e)
+
     if r.get("status") != 1:
         return 0, r, r.get("error") or f"errcode={r.get('errcode')}"
+
     d = r.get("data") or {}
-    return int((d.get("awards") or {}).get("coins") or 0), r, ""
+    total = int((d.get("awards") or {}).get("coins") or 0)
+    if total <= 0 and not d.get("double_code"):
+        return 0, r, ""
+
+    # ---- 翻倍链：打到 dc 为空 ----
+    dc = d.get("double_code")
+    round_no = 0
+    while dc and CFG.get("double_always", True) and round_no < max(0, int(CFG.get("double_max", 12))):
+        round_no += 1
+        time.sleep(CFG.get("double_delay", 1.5))
+        try:
+            b2 = dict(body)
+            b2["double_code"] = dc
+            b2["double_award_type"] = 2        # ★ 每档 +500（最优档）
+            b2["use_uni_award"] = 1
+            b2["clienttime_ms"] = int(time.time() * 1000)
+            b2["ticket"] = make_ticket(tid)
+            r2 = api("/youth/v1/task/submit", data=b2, method="POST")
+        except Exception as e:            # noqa: BLE001
+            log(f"      ! 翻倍 #{round_no} 异常: {e}")
+            break
+
+        if r2.get("status") != 1:
+            log(f"      · 翻倍 #{round_no} 未领取: {r2.get('error') or r2.get('errcode')}")
+            break
+
+        d2 = r2.get("data") or {}
+        c2 = int((d2.get("awards") or {}).get("coins") or 0)
+        if c2 <= 0:
+            break
+        total += c2
+        dc = d2.get("double_code")        # ★ v3: 不比较前缀，为空即止
+
+    return total, r, ""
 
 
 def collect_tasks():
-    """全量收割：签到 + 所有可领的非广告任务（不做广告翻倍）。"""
+    """全量收割：签到 + 所有可领任务（含满链翻倍）"""
     infos = get_infos()
     if infos.get("status") != 1:
         raise RuntimeError(f"system/infos 异常: {infos.get('error') or infos.get('errcode')}")
@@ -453,21 +488,18 @@ def collect_tasks():
     try:
         ok, msg = do_signon()
         log(("    ✓ " if ok else "    · ") + msg)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:                # noqa: BLE001
         log(f"    ! 签到异常: {e}")
 
-    log("  ── 扫描可领任务（已跳过广告类任务）──")
+    log("  ── 扫描可领任务 ──")
     todo = []
-    skipped_ads = []
     for t in tasks:
         pr = t.get("profile") or {}
         st = t.get("state") or {}
         tid = pr.get("taskid")
-        if tid in CFG["skip_taskids"]:
-            if pr.get("open", 1):
-                skipped_ads.append(f"[{tid}]{pr.get('name') or ''}")
+        if tid in CFG["skip_taskids"] or tid == 1:
             continue
-        if tid == 1 or not pr.get("open", 1):
+        if not pr.get("open", 1):
             continue
         done = int(st.get("done_count") or 0)
         cap = int(st.get("max_done_count") or pr.get("max_done_count") or 0)
@@ -480,10 +512,14 @@ def collect_tasks():
             if not ch or int(ch) <= 0:
                 continue
         show = int(pr.get("show_coins") or pr.get("award_coins") or 0)
+        if tid == 9:
+            show = 200  # 9 的 award 是 0，但实际按 _award_list 给 288/108/388
+        if tid == 2022:
+            show = 100
+        if tid == 45:
+            show = 200
         rest = (cap - done) if cap else 1
         todo.append((tid, pr.get("name") or "", show, rest))
-    if skipped_ads:
-        log("    · 广告类任务已忽略: " + "、".join(skipped_ads))
 
     if not todo:
         log("    · 暂无可领任务")
@@ -625,16 +661,13 @@ WELFARE_READ = [
     ("/v1/invite/rank_list", {"is_prev": 0}, "GET"),
     ("/v5/user/get_account_stat", {"supper_sign": 0}, "GET"),
     ("/v1/activity/get_listen_song_task", {"source_id": 18, "get_stats": 1}, "GET"),
+    ("/v1/ad/get_ad_vip_time", None, "GET"),
     ("/v1/free_package/get_vip_task", None, "GET"),
     ("/v1/popup/check_popup", None, "GET"),
 ]
 
 ID_KEYS = {"box_id", "bsid", "period_id", "record_id",
            "invitation_code", "free_state", "is_new_user", "award_id"}
-
-# 新人 VIP 各期（get_account_stat 的 signin_list 挖出 period_id）
-VIP_PERIOD_IDS = [14, 16, 18, 20]
-
 
 def find_values(obj, names, out=None, depth=0):
     if out is None:
@@ -780,36 +813,6 @@ def listen_song_report():
     return ok
 
 
-# ============================================================================
-#  信息展示
-# ============================================================================
-def show_info():
-    acc = get_account()
-    a = acc.get("account") or {}
-    log(f"  余额 : {a.get('balance_coins')} 金币 "
-        f"(≈ {float(a.get('cash') or 0):.2f} 元)")
-    log(f"  累计 : {a.get('total_coins')}")
-    st = get_sign_state()
-    today = next((x for x in st.get("list", []) if x.get("today") == 1), None)
-    log(f"  签到 : {'今日已签' if today and today.get('state') != 0 else '今日未签'}")
-    infos = get_infos()
-    ts = int(infos["data"].get("ts") or time.time())
-    log("  任务:")
-    for t in infos["data"].get("tasks", []):
-        pr, s = t.get("profile") or {}, t.get("state") or {}
-        tid = pr.get("taskid")
-        done = int(s.get("done_count") or 0)
-        cap = int(s.get("max_done_count") or 0)
-        flag = "可领" if (not cap or done < cap) else "已满"
-        extra = ""
-        if tid == 1105 and s.get("next_award_time"):
-            left = int(s["next_award_time"]) - ts
-            if left > 0:
-                extra = f"  冷却 {left // 60}m{left % 60}s"
-        log(f"        [{tid:>6}] {str(pr.get('name', ''))[:14]:<14} "
-            f"{done}/{cap} {flag}{extra}")
-
-
 def self_test():
     p = {"appid": "3116", "clientver": "11571",
          "dfid": "1J9A8J1ZDCDy4OPWYB4Yj6c2",
@@ -835,23 +838,20 @@ def self_test():
 # ============================================================================
 NAME = "酷狗概念版"
 GROUP = "音乐"
-DESCRIPTION = "酷狗概念版金币任务：签到、每日小任务、盲盒/新人 VIP/翻牌、听歌上报、1105 定时领取、福利中心。"
-ADS_REMOVED = [
-    "45 直达广告",
-    "2022 我页广告",
-    "9 刷创意视频",
-    "2124 下载试玩（广告 SDK 试玩回传）",
-    "double_code / use_uni_award=1 广告翻倍链路",
-    "/v1/ad/get_ad_vip_time 看广告领 VIP 时长查询",
-]
+DESCRIPTION = "酷狗概念版：签到、每日任务、创意视频、直达广告、我页广告、奖励翻倍、盲盒/新人 VIP/翻牌、听歌上报与福利中心。"
+ADS_REMOVED: list[str] = []
 NOTES = [
     "账号格式：备注#token#userid#mid#dfid#devid（每行一个）；缺 mid/dfid 时按原脚本算法由 token 推导。",
     "「1105 定时领取循环」默认开启：按服务端冷却等待逐次领取，最长约 20 分钟；可在配置里关闭。",
+    "广告任务与奖励翻倍已恢复并默认开启，可分别在配置中关闭。",
+    "2124 下载试玩依赖广告 SDK 回传，原脚本未实现该流程，仍会跳过；其余任务以服务端实际开放与奖励为准。",
 ]
 
 FIELDS = [
     {"key": "accounts", "label": "账号（每行一个：备注#token#userid#mid#dfid#devid）", "type": "textarea", "secret": True,
      "default": "", "placeholder": "账号1#token#userid#mid#dfid#devid"},
+    {"key": "ad_enable", "label": "广告任务（创意视频 / 直达广告 / 我页广告）", "type": "bool", "default": True},
+    {"key": "double_enable", "label": "领取奖励翻倍", "type": "bool", "default": True},
     {"key": "loop_1105_enable", "label": "运行 1105 定时领取循环（等待冷却）", "type": "bool", "default": True},
     {"key": "loop_1105_rounds", "label": "1105 最多轮数", "type": "int", "default": 40},
     {"key": "loop_1105_max_wait", "label": "1105 单次最长等待（秒）", "type": "int", "default": 1200},
@@ -932,6 +932,8 @@ def run(config, log):
     CFG["loop1105_rounds"] = max(1, int(config.get("loop_1105_rounds", 40) or 40))
     CFG["loop1105_max_wait"] = max(0, int(config.get("loop_1105_max_wait", 1200) or 1200))
     loop_enable = bool(config.get("loop_1105_enable", True))
+    CFG["skip_taskids"] = [2124] if config.get("ad_enable", True) else [9, 45, 2022, 2124]
+    CFG["double_always"] = bool(config.get("double_enable", True))
     log(f"共 {len(accounts)} 个账号")
     results = []
     for index, acc in enumerate(accounts, 1):

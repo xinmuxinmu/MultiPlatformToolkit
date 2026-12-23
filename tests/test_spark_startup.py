@@ -46,6 +46,7 @@ class SparkStartupTests(unittest.TestCase):
             assert any(getattr(route, 'path', None) == '/spark' and route.app is service.app
                        for route in app.server.app.routes)
             assert not runtime.init and runtime.driver is None
+            assert runtime.browser_account_id is None
             assert not scheduler._scheduler_started
         """, before_import="""
             import importlib.abc
@@ -144,7 +145,7 @@ class SparkStartupTests(unittest.TestCase):
         self.run_isolated("""
             from selenium.common.exceptions import SessionNotCreatedException, WebDriverException
             from spark_backend import douyin_core
-            from unittest.mock import patch, Mock
+            from unittest.mock import patch, Mock, PropertyMock
             for error, code in ((SessionNotCreatedException('offline'), 400),
                                 (WebDriverException('offline'), 500), (RuntimeError('offline'), 500)):
                 with patch.object(service, 'create_webdriver', side_effect=error):
@@ -162,11 +163,62 @@ class SparkStartupTests(unittest.TestCase):
                 response = service._start_browser_session('test-account')
                 assert response['code'] == 200 and response['initialized']
                 assert runtime.driver is driver and runtime.douyin is douyin.return_value
+                assert runtime.browser_account_id == 'test-account'
                 douyin.assert_called_once_with(driver)
                 start.assert_called_once_with()
                 restore.assert_called_once_with()
-            runtime.driver = None
-            runtime.init = False
+            driver.quit.side_effect = RuntimeError('already closed')
+            service._quit_browser()
+            assert runtime.browser_account_id is None and runtime.driver is None
+            runtime.browser_account_id = 'stale-account'
+            with patch.object(service, '_create_account_driver', return_value=(None, {'code': 500})):
+                response = service._start_browser_session('new-account')
+                assert response['code'] == 500 and runtime.browser_account_id is None
+            with (patch.object(service, '_create_account_driver', return_value=(driver, None)),
+                    patch.object(douyin_core, 'Douyin', side_effect=RuntimeError('offline'))):
+                response = service._start_browser_session('new-account')
+                assert response['code'] == 500 and runtime.browser_account_id is None
+                assert runtime.driver is None and runtime.douyin is None
+            driver = Mock()
+            type(driver).current_url = PropertyMock(side_effect=RuntimeError('disconnected'))
+            runtime.driver, runtime.douyin = driver, Mock()
+            runtime.init = True
+            runtime.browser_account_id = 'dead-account'
+            assert browsers.check_driver()['code'] == 400
+            assert runtime.browser_account_id is None and runtime.driver is None
+        """)
+
+    def test_visible_login_binds_account_and_failure_clears_ownership(self):
+        self.run_isolated("""
+            from spark_backend import douyin_core
+            from unittest.mock import patch, Mock
+            runtime.active_account_id = 'login-account'
+            account = {'id': 'login-account', 'name': 'Offline account'}
+            for fail_navigation in (False, True):
+                driver = Mock()
+                with (patch.object(service.account_store, 'get_account', return_value=account),
+                        patch.object(service, '_create_account_driver', return_value=(driver, None)),
+                        patch.object(douyin_core, 'Douyin') as douyin,
+                        patch.object(service, 'load_friends', return_value=[]),
+                        patch.object(service, 'unload_tasks'),
+                        patch.object(service, 'restore_tasks'),
+                        patch.object(service.group_store, 'load_groups'),
+                        patch.object(service, 'start_scheduler'),
+                        patch.object(service, '_douyin_logged_in', return_value=False)):
+                    if fail_navigation:
+                        douyin.return_value.goto_login_page.side_effect = RuntimeError('offline')
+                    response = service.account_browser_login(
+                        {'account_id': 'login-account'}, authorization=None)
+                    if fail_navigation:
+                        assert response['code'] == 500, response
+                        assert runtime.browser_account_id is None
+                        assert runtime.driver is None and runtime.douyin is None
+                    else:
+                        assert response['code'] == 200, response
+                        assert runtime.browser_account_id == 'login-account'
+                        assert runtime.login_pending['account_id'] == 'login-account'
+                    service._quit_browser()
+                    assert runtime.browser_account_id is None
         """)
 
     def test_lazy_login_imports_preserve_cookie_qr_and_sms_paths(self):

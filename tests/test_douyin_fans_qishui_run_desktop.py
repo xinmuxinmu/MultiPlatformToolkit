@@ -238,7 +238,7 @@ class QishuiRunDesktopTests(unittest.TestCase):
         self.page.start_qishui_run()
         self.assertNotEqual(self.posts()[-1][2]["request_id"], previous)
 
-    def test_explicit_restart_uses_new_id_only_after_matching_confirmed_stop(self):
+    def test_active_or_unrelated_result_reuses_id_and_confirmed_stop_allows_restart(self):
         self.page.start_qishui_run()
         first = self.posts()[-1][2]["request_id"]
         current = run_state(running=True, enabled=True)
@@ -249,7 +249,7 @@ class QishuiRunDesktopTests(unittest.TestCase):
         self.assertEqual(self.page._run_request_id, first)
         self.assertTrue(self.page._running)
         self.api.get_error_text = None
-        for status, identifier in (("run_unconfirmed", first),
+        for status, identifier in (("run_running", first),
                                    ("run_stopped", "different-run")):
             current = run_state()
             current["qishui"]["run_job"] = {"request_id": identifier, "status": status}
@@ -265,11 +265,38 @@ class QishuiRunDesktopTests(unittest.TestCase):
         self.assertEqual(len(self.posts()), before + 1)
         self.assertNotEqual(self.posts()[-1][2]["request_id"], first)
 
+    def test_explicit_restart_after_each_observed_terminal_run_uses_a_new_request(self):
+        self.page.start_qishui_run()
+        first = self.posts()[-1][2]["request_id"]
+        for status in ("run_blocked", "run_unconfirmed", "run_stopped", "run_complete"):
+            with self.subTest(status=status):
+                current = run_state()
+                current["qishui"]["run_job"] = {"request_id": first, "status": status}
+                self.load(current)
+                self.page.start_qishui_run()
+                next_id = self.posts()[-1][2]["request_id"]
+                self.assertNotEqual(next_id, first)
+                first = next_id
+
+    def test_unknown_start_readback_does_not_restart_from_a_stale_terminal_record(self):
+        self.page.start_qishui_run()
+        first = self.posts()[-1][2]["request_id"]
+        current = run_state()
+        current["qishui"]["run_job"] = {"request_id": first, "status": "run_blocked"}
+        self.load(current)
+        self.page._run_start_unconfirmed = True
+        self.api.get_error_text = "synthetic read interruption"
+        self.page.start_qishui_run()
+        self.assertEqual(self.posts()[-1][2]["request_id"], first)
+
     def test_start_explains_priority_and_rotation_while_single_action_is_one_song(self):
         labels = "\n".join(label.text() for label in self.page.qishui_access_card.findChildren(QLabel))
         self.assertIn("优先使用所选歌曲", labels)
         self.assertIn("轮换同歌手有效歌曲", labels)
         self.assertIn("单项操作只执行所选的一首", labels)
+        self.assertIn("歌曲分享（2次）", labels)
+        self.assertNotIn("nono", self.page.limitations.text())
+        self.assertIn("歌曲分享任务", self.page.qishui_share_note.text())
 
     def test_lost_response_reuses_request_but_editing_preset_creates_new_intent(self):
         self.api.error_text = "synthetic transport interruption"

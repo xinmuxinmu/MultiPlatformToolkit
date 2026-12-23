@@ -27,7 +27,6 @@ from modules.ai_gateway.client_compat import ignored_parameters, validate_client
 
 ORIGIN = "https://chatglm.cn"
 SIGN_SECRET = "8a1317a7468aa3ad86e997d08f3f31cb"  # Published first-party client constant.
-TOKEN_NAMES = ("chatglm_token", "chatglm_refresh_token")
 MAX_QR_IMAGE_BYTES = 2 * 1024 * 1024
 CHAT_ASSISTANT_ID = "65940acff94777010aa6b796"
 CHAT_PATH = "/chatglm/backend-api/assistant/stream"

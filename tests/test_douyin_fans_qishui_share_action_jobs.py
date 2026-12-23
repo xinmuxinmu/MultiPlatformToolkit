@@ -1,5 +1,6 @@
 """Offline share-action intent, host binding, no-retry and task verification."""
 from copy import deepcopy
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -195,6 +196,130 @@ class ShareActionJobTests(unittest.TestCase):
         self.content["tracks"].append({"id": "777777", "artist_ids": [ARTIST]})
         self.assertTrue(self.execute(self.payload(3, "777777"))["share_action_job"]["accepted"])
         self.assertEqual(self.submit.call_count, 2)
+
+    def test_new_explicit_request_recovers_a_song_after_failed_artist_preflight(self):
+        self.content["artist"]["anchor_uid"] = "999999"
+        blocked = self.execute()["share_action_job"]
+        self.assertEqual(blocked["status"], "share_action_blocked")
+        self.assertFalse(blocked["accepted"])
+        self.assertFalse(blocked["ambiguous"])
+        self.submit.assert_not_called()
+        original_path = self.paths()[0]
+        original = original_path.read_bytes()
+        self.content["artist"]["anchor_uid"] = ANCHOR
+        recovered = self.execute(self.payload(2))["share_action_job"]
+        self.assertTrue(recovered["accepted"])
+        self.assertEqual(original_path.read_bytes(), original)
+        self.submit.assert_called_once()
+
+    def test_new_request_takes_only_a_proven_unsubmitted_reservation(self):
+        write = jobs.qishui_jobs._write
+        def fail_dispatch(path, value, **kwargs):
+            if value.get("status") == "share_action_dispatching":
+                raise OSError(SECRET)
+            return write(path, value, **kwargs)
+        with patch.object(jobs.qishui_jobs, "_write", side_effect=fail_dispatch):
+            self.execute()
+        original_path = self.paths()[0]
+        original = original_path.read_bytes()
+        self.submit.assert_not_called()
+        self.assertTrue(self.execute(self.payload(2))["share_action_job"]["accepted"])
+        reservation = json.loads(next(self.root.rglob("reserved-*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(reservation["request_id"], self.payload(2)["request_id"])
+        self.assertEqual(original_path.read_bytes(), original)
+        self.assertEqual(self.execute(self.payload(3))["share_action_job"]["status"], "share_action_blocked")
+        self.submit.assert_called_once()
+
+    def test_uncertain_foreign_or_corrupt_reservation_owner_cannot_be_replaced(self):
+        write = jobs.qishui_jobs._write
+        def fail_dispatch(path, value, **kwargs):
+            if value.get("status") == "share_action_dispatching":
+                raise OSError(SECRET)
+            return write(path, value, **kwargs)
+        with patch.object(jobs.qishui_jobs, "_write", side_effect=fail_dispatch):
+            self.execute()
+        owner_path = self.paths()[0]
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        reservation_path = next(self.root.rglob("reserved-*.json"))
+        reservation = reservation_path.read_bytes()
+        changes = [{"scope": "f" * 64}, {"track_id": "777777"}, {"payload_hash": "wrong"},
+                   {"request_id": self.payload(99)["request_id"]}, {"observed_date": "2026-11-28"},
+                   {"format": "foreign-format"}, {"operation": "im_send"},
+                   {"status": "share_action_dispatching"}, {"status": "share_action_preflight"},
+                   {"status": "share_action_rejected"}, {"accepted": True},
+                   {"accepted": 0}, {"ambiguous": True}, {"ambiguous": 0}]
+        for number, change in enumerate(changes, 2):
+            with self.subTest(change=change):
+                owner_path.write_text(json.dumps({**owner, **change}), encoding="utf-8")
+                before = owner_path.read_bytes()
+                result = self.execute(self.payload(number))["share_action_job"]
+                self.assertEqual(result["status"], "share_action_blocked")
+                self.assertEqual(owner_path.read_bytes(), before)
+                self.assertEqual(reservation_path.read_bytes(), reservation)
+        owner_path.write_text("{broken", encoding="utf-8")
+        self.assertEqual(self.execute(self.payload(99))["share_action_job"]["status"], "share_action_blocked")
+        self.assertEqual(owner_path.read_text(encoding="utf-8"), "{broken")
+        self.assertEqual(reservation_path.read_bytes(), reservation)
+        self.submit.assert_not_called()
+
+    def test_scope_lock_prevents_two_action_requests_from_dispatching_together(self):
+        nested = []
+        entered = False
+        def submit(**kwargs):
+            nonlocal entered
+            if not entered:
+                entered = True
+                nested.append(self.execute(self.payload(2))["share_action_job"])
+            return {"accepted": True, "ambiguous": False, "attempts": []}
+        self.submit.side_effect = submit
+        self.assertTrue(self.execute()["share_action_job"]["accepted"])
+        self.assertEqual(nested[0]["status"], "share_action_blocked")
+        self.assertFalse(nested[0]["ambiguous"])
+        self.submit.assert_called_once()
+        self.assertEqual(len(self.paths()), 2)
+
+    def test_busy_scope_records_an_unsent_job_for_later_explicit_recovery(self):
+        with patch.object(jobs.qishui_listening_jobs, "_process_lock",
+                          side_effect=jobs.qishui_listening_jobs._Blocked()):
+            blocked = self.execute()["share_action_job"]
+        self.assertEqual(blocked["status"], "share_action_blocked")
+        owner_path = self.paths()[0]
+        owner = self.record()
+        self.assertTrue(jobs._definitely_not_dispatched(owner))
+        self.assertEqual(owner["scope"], jobs._scope(self.config))
+        self.assertEqual(owner["track_id"], TRACK)
+        self.assertEqual(owner["request_id"], self.payload()["request_id"])
+        before = owner_path.read_bytes()
+        self.submit.assert_not_called()
+        self.assertTrue(self.execute(self.payload(2))["share_action_job"]["accepted"])
+        self.assertEqual(owner_path.read_bytes(), before)
+        self.submit.assert_called_once()
+
+    def test_lock_failure_keeps_existing_receipt_and_validates_request_payload(self):
+        self.execute()
+        before = self.paths()[0].read_bytes()
+        with patch.object(jobs.qishui_listening_jobs, "_process_lock", side_effect=OSError(SECRET)):
+            self.assertTrue(self.execute()["share_action_job"]["accepted"])
+            with self.assertRaises(ValueError):
+                self.execute(self.payload(track="777777"))
+        self.assertEqual(self.paths()[0].read_bytes(), before)
+        self.submit.assert_called_once()
+
+    def test_unlock_error_after_post_preserves_the_actual_receipt(self):
+        process_lock = jobs.qishui_listening_jobs._process_lock
+        @contextmanager
+        def failing_unlock(directory):
+            with process_lock(directory):
+                yield
+            raise OSError(SECRET)
+        with patch.object(jobs.qishui_listening_jobs, "_process_lock", side_effect=failing_unlock):
+            out = self.execute()["share_action_job"]
+        self.assertTrue(out["accepted"])
+        self.assertFalse(out["ambiguous"])
+        self.assertNotEqual(out["status"], "share_action_blocked")
+        self.assertTrue(self.record()["accepted"])
+        self.assertEqual(self.execute(self.payload(2))["share_action_job"]["status"], "share_action_blocked")
+        self.submit.assert_called_once()
 
     def test_next_server_date_has_a_separate_track_reservation(self):
         self.execute()

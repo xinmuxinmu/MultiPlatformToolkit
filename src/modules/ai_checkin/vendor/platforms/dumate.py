@@ -347,7 +347,7 @@ class DuMateCheckin(BaseCheckin):
     def credits(self) -> list:
         """查询 DuMate 积分套餐与到期时间（quota_overview）"""
         import time
-        from datetime import datetime, timedelta
+        from datetime import datetime
         try:
             self._load_active_cookies()
             sc, sb = self._api_call(

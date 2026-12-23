@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import uuid
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QPlainTextEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -16,6 +17,7 @@ from .fans_page import (
     _result_message,
 )
 from .heybox_login import HeyboxLoginWidget
+from .log_view import chronological_entries
 from .service_pages import _Card, _button, _label
 from .task_components import overview_data
 from .task_switch import TaskSwitchBar
@@ -29,9 +31,10 @@ def _int(value):
     return value if type(value) is int else 0
 
 
-def _recent_log_text(logs, limit=6):
+def _task_log_text(logs):
     lines = []
-    for entry in (logs if isinstance(logs, list) else [])[-limit:]:
+    entries = chronological_entries(logs if isinstance(logs, list) else [])
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         message = str(entry.get("m") or entry.get("message") or entry.get("msg") or "").strip()
@@ -46,7 +49,7 @@ def _format_task_result(summary, logs):
     summary = summary if isinstance(summary, dict) else {}
     logs = logs if isinstance(logs, list) else []
     if not summary:
-        return ""
+        return _task_log_text(logs)
     lines = []
     error = str(summary.get("error") or "").strip()
     if error:
@@ -73,23 +76,9 @@ def _format_task_result(summary, logs):
         else:
             head = "执行结果"
         lines.append(head + ("：" + "，".join(parts) if parts else "：平台已返回结果。"))
-    details = []
-    for entry in logs:
-        if not isinstance(entry, dict):
-            continue
-        level = str(entry.get("l") or entry.get("level") or "").lower()
-        message = str(entry.get("m") or entry.get("message") or entry.get("msg") or "").strip()
-        if not message or level not in {"error", "warn", "warning"}:
-            continue
-        if error and message == error:
-            continue
-        stamp = str(entry.get("t") or entry.get("time") or "").strip()
-        line = (stamp + " " + message).strip()
-        if line not in details:
-            details.append(line)
+    details = _task_log_text(logs)
     if details:
-        lines.append("详情：")
-        lines.extend(details[-12:])
+        lines.extend(("本次日志：", details))
     return "\n".join(lines)
 
 
@@ -163,7 +152,7 @@ def _qishui_result_lines(job, result, qishui, probe):
     parts = []
     for key, total_key, name, unit in (
         ("comment_completed", "comment_total", "评论", "条"),
-        ("share_completed", "share_total", "转发", "次"),
+        ("share_completed", "share_total", "分享", "次"),
         ("listening_seconds", "listening_total", "听歌", "秒"),
     ):
         done, total = job.get(key), job.get(total_key)
@@ -354,8 +343,66 @@ class SimplePlatformPage(QWidget):
         pass
 
     def _set_result(self, text):
+        previous = self.result_view.toPlainText()
         self._result_text = str(text or "")
+        if previous == self._result_text:
+            return
+        vertical = self.result_view.verticalScrollBar()
+        horizontal = self.result_view.horizontalScrollBar()
+        follow_latest = vertical.value() >= vertical.maximum() - 1
+        old_vertical, old_horizontal = vertical.value(), horizontal.value()
+        cursor = self.result_view.textCursor()
+        anchor, position = cursor.anchor(), cursor.position()
+        selected = cursor.hasSelection()
+        if selected:
+            start = min(anchor, position)
+            selection = cursor.selectedText().replace("\u2029", "\n")
+            start_index = len(previous.encode("utf-16-le")[:start * 2]
+                              .decode("utf-16-le", errors="ignore"))
+            # The final summary changes length; keep the selected log text even
+            # when its character offset moves. Match whole lines so a new
+            # summary containing the same words cannot steal the selection.
+            line_start = previous.rfind("\n", 0, start_index) + 1
+            line_end = previous.find("\n", start_index + len(selection))
+            if line_end < 0:
+                line_end = len(previous)
+            context = "\n" + previous[line_start:line_end] + "\n"
+            original, updated = "\n" + previous + "\n", "\n" + self._result_text + "\n"
+            occurrence, offset = 0, original.find(context)
+            while 0 <= offset < line_start:
+                occurrence += 1
+                offset = original.find(context, offset + 1)
+            found, offset = -1, 0
+            for _ in range(occurrence + 1):
+                found = updated.find(context, offset)
+                if found < 0:
+                    break
+                offset = found + 1
+            if found >= 0:
+                begin = len(self._result_text[:found + start_index - line_start]
+                            .encode("utf-16-le")) // 2
+                end = begin + len(selection.encode("utf-16-le")) // 2
+                anchor, position = ((begin, end) if anchor <= position else (end, begin))
         self.result_view.setPlainText(self._result_text)
+        # Polls update the summary as well as the log; reading or copying earlier
+        # output must not jump back to the end whenever new output arrives.
+        if selected:
+            maximum = self.result_view.document().characterCount() - 1
+            cursor = self.result_view.textCursor()
+            cursor.setPosition(min(anchor, maximum))
+            cursor.setPosition(min(position, maximum), QTextCursor.MoveMode.KeepAnchor)
+            self.result_view.setTextCursor(cursor)
+        vertical.setValue(vertical.maximum() if follow_latest and not selected else old_vertical)
+        horizontal.setValue(old_horizontal)
+
+    def _result_notice(self, text):
+        text = str(text or "")
+        if self._last_logs:
+            history = self._result_text
+            if text not in history:
+                self._set_result(history + "\n" + text)
+        else:
+            self._set_result(text)
 
     def _set_login_status(self, text):
         self.login_status.setText(str(text or ""))
@@ -371,6 +418,9 @@ class SimpleApiTaskPage(SimplePlatformPage):
 
     prefix = ""
 
+    def _task_running(self, state, logs=None):
+        return bool((logs or {}).get("running") or state.get("running"))
+
     def refresh(self):
         if self._refresh_inflight:
             return
@@ -385,7 +435,7 @@ class SimpleApiTaskPage(SimplePlatformPage):
             text = "状态读取失败：" + str(message or "本机服务未返回原因。")
             self._set_login_status(text)
             if not self._running:
-                self._set_result(text)
+                self._result_notice(text)
 
         def state_loaded(data):
             if token != self._serial:
@@ -394,7 +444,7 @@ class SimpleApiTaskPage(SimplePlatformPage):
                 self._refresh_inflight = False
                 text = "状态读取失败：平台返回格式异常。"
                 self._set_login_status(text)
-                self._set_result(text)
+                self._result_notice(text)
                 return
             self._state = data
             self._state_loaded = True
@@ -406,9 +456,11 @@ class SimpleApiTaskPage(SimplePlatformPage):
                 self._refresh_inflight = False
                 if not isinstance(logs, dict):
                     logs = {}
-                self._summary = logs.get("summary") if isinstance(logs.get("summary"), dict) else {}
-                self._last_logs = logs.get("logs") if isinstance(logs.get("logs"), list) else []
-                running = bool(logs.get("running") or data.get("running"))
+                if isinstance(logs.get("summary"), dict):
+                    self._summary = logs["summary"]
+                if isinstance(logs.get("logs"), list):
+                    self._last_logs = logs["logs"]
+                running = self._task_running(data, logs)
                 self._running = running
                 self._render_result(running)
                 self._update_controls()
@@ -417,10 +469,10 @@ class SimpleApiTaskPage(SimplePlatformPage):
                 if token != self._serial:
                     return
                 self._refresh_inflight = False
-                running = bool(data.get("running"))
+                running = self._task_running(data)
                 self._running = running
                 if running:
-                    self._set_result("执行中…\n运行日志读取失败：" + str(message or "本机服务未返回原因。"))
+                    self._result_notice("运行日志读取失败：" + str(message or "本机服务未返回原因。"))
                 else:
                     self._set_login_status(
                         self.login_status.text() + "\n运行日志读取失败：" + str(message or "本机服务未返回原因。"))
@@ -486,9 +538,9 @@ class SimpleApiTaskPage(SimplePlatformPage):
     def _render_result(self, running):
         if running:
             text = "执行中…"
-            recent = _recent_log_text(self._last_logs)
-            if recent:
-                text += "\n" + recent
+            history = _task_log_text(self._last_logs)
+            if history:
+                text += "\n" + history
             self._set_result(text)
             return
         if self._prefer_local_result:
@@ -500,17 +552,21 @@ class SimpleApiTaskPage(SimplePlatformPage):
     def start(self):
         if self._starting or self._running:
             return False
+        self._serial += 1
+        self._refresh_inflight = False
         self._starting = True
         self._prefer_local_result = False
-        self._set_result("正在启动…")
+        self._result_notice("正在启动…")
         self._update_controls()
 
         def started(data):
             self._starting = False
             if isinstance(data, dict) and data.get("ok") is False:
-                self._set_result("启动失败：" + str(data.get("error") or "平台未启动。"))
+                self._result_notice("启动失败：" + str(data.get("error") or "平台未启动。"))
                 self._update_controls()
                 return
+            self._summary = {}
+            self._last_logs = []
             self._running = True
             self._set_result("已启动，正在执行…")
             self._update_controls()
@@ -518,7 +574,7 @@ class SimpleApiTaskPage(SimplePlatformPage):
 
         def failed(message):
             self._starting = False
-            self._set_result("启动失败：" + str(message or "本机服务未返回原因。"))
+            self._result_notice("启动失败：" + str(message or "本机服务未返回原因。"))
             self._update_controls()
 
         try:
@@ -932,6 +988,14 @@ class DouyinFansSimplePage(SimplePlatformPage):
     def start(self):
         if self._starting or self._running:
             return False
+        qishui = self._state.get("qishui") if isinstance(self._state.get("qishui"), dict) else {}
+        job = qishui.get("run_job") if isinstance(qishui.get("run_job"), dict) else {}
+        if (self._run_request_id and self._state.get("running") is False
+                and job.get("request_id") == self._run_request_id
+                and job.get("status") in {"run_complete", "run_blocked", "run_unconfirmed", "run_stopped"}):
+            # An explicit start after an observed terminal run rechecks the
+            # remaining tasks. Unknown readbacks retain the original intent.
+            self._run_request_id = ""
         self._starting = True
         self._prefer_local_result = False
         self._checkin_text = ""

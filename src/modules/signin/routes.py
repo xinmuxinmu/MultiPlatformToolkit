@@ -25,10 +25,12 @@ def ping():
 
 @router.get("/api/state")
 def state():
+    with core.TASK.lock:
+        task_state = {"running": core.TASK.running, "done": core.TASK.done,
+                      "targets": list(core.TASK.targets)}
     return {
         "config": core.load_config(),
-        "running": core.TASK.running,
-        "done": core.TASK.done,
+        **task_state,
         "version": core.VERSION,
         "config_path": str(core.CONFIG_PATH),
         "started_at": core.STARTED_AT,
@@ -48,6 +50,7 @@ def logs(since: int = 0):
             "logs": [x for x in core.TASK.logs if x["id"] > since],
             "running": core.TASK.running,
             "done": core.TASK.done,
+            "targets": list(core.TASK.targets),
             "summary": core.TASK.summary,
             "seq": core.TASK.seq,
         }

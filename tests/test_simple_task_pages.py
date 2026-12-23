@@ -108,6 +108,30 @@ class SimpleTaskPageTests(unittest.TestCase):
         self.assertEqual(page.result_view.toPlainText(), "启动失败：没有选中任何平台")
         self.assertTrue(page.start_button.isEnabled())
 
+    def test_signin_new_run_ignores_old_refresh_and_resets_previous_logs(self):
+        page = SigninSimplePage(self.api)
+        self.addCleanup(page.deleteLater)
+        page.on_activate()
+        self.api.deliver(self.api.take_get("/signin/api/state"), {"config": {}, "running": False})
+        self.api.deliver(self.api.take_get("/signin/api/logs"), {
+            "summary": {"weibo": {"ok": 1}}, "running": False,
+            "logs": [{"id": 1, "l": "success", "m": "旧签到记录"}],
+        })
+        page.refresh()
+        old_state = self.api.take_get("/signin/api/state")
+        page.start()
+        self.api.deliver(old_state, {"config": {}, "running": False})
+        self.assertEqual(self.api.gets, [])
+        self.api.deliver(self.api.take_post("/signin/api/run"), {"ok": True})
+        self.assertEqual(page._last_logs, [])
+        self.api.deliver(self.api.take_get("/signin/api/state"), {"config": {}, "running": False})
+        self.api.deliver(self.api.take_get("/signin/api/logs"), {
+            "summary": {"weibo": {"ok": 1}}, "running": False,
+            "logs": [{"id": 1, "l": "success", "m": "新签到记录"}],
+        })
+        self.assertIn("新签到记录", page.result_view.toPlainText())
+        self.assertNotIn("旧签到记录", page.result_view.toPlainText())
+
     def test_signin_login_dialog_has_three_platform_tabs_and_no_import_mode(self):
         saved = []
         dialog = SigninLoginDialog(self.api, on_saved=lambda label, msg: saved.append((label, msg)))

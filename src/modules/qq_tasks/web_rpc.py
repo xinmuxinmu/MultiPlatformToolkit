@@ -24,7 +24,6 @@ import urllib.request
 from .core import VERSION, norm_cookie, parse_cookie
 
 
-PUBLIC_VENDOR_URL = "https://y.qq.com/ryqq/js/vendor.chunk.ef7c4b48b7b99ac2c352.js"
 PUBLIC_VENDOR_SHA256 = "bc3bc1d4d9edd9dc78ee40177f9b6b05881572630e9f9a66a51b7ae958d22228"
 WEB_READ_URL = "https://u6.y.qq.com/cgi-bin/musics.fcg"
 MAX_RESPONSE = 1024 * 1024

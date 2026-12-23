@@ -495,7 +495,7 @@ class DouyinFansDesktopTests(unittest.TestCase):
         self.assertTrue(self.page.qishui_comment_submit.isEnabled())
         self.assertEqual(self.posts(), [])
         self.assertIn("执行页点开始", self.page.limitations.text())
-        self.assertIn("nono 转发", self.page.limitations.text())
+        self.assertIn("歌曲分享", self.page.limitations.text())
         with patch("app.desktop.fans_page.QMessageBox.question") as confirmation:
             self.page.qishui_comment_submit.click()
         confirmation.assert_not_called()

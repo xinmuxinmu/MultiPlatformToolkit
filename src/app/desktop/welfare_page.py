@@ -47,7 +47,7 @@ _KEY_LABELS = {
     "why": "时段", "open_at": "开窗时间", "next_open": "下次开窗", "levels": "档位",
     "day_apply_count": "今日已提次数", "max_apply_count": "每日上限", "within_window": "开窗中",
     "phone_tail": "手机尾号", "awards": "奖励", "chances": "可领奖励",
-    "song_done": "歌曲任务完成", "messages": "执行记录",
+    "song_done": "歌曲任务完成", "messages": "执行记录", "has_openid": "已配置微信授权",
 }
 
 # 左侧平台列表里签到平台的条目标记（与福利平台 id 区分开）
@@ -100,6 +100,14 @@ class WelfarePage(QWidget):
         self._fetching_logs = False  # 日志请求进行中：避免定时器/手动 poll 重叠把同一批日志贴两遍
         self._batch_pending = False  # 一键执行任务请求进行中
         self._checkin_meta_loading = False  # 侧栏一键签到前刷新平台 configured/running 标记
+        self._checkin_launch: dict[str, dict] = {}  # 后台确认前不能称为已启动
+        self._checkin_signin_queue: set[str] = set()  # 慢配置回包的签到项等共享任务空闲后启动
+        self._batch_requested: list[str] = []
+        self._batch_running: set[str] = set()  # 独立于左侧当前选择，跟踪整批任务
+        self._batch_finished: dict[str, dict] = {}
+        self._batch_fetching: set[str] = set()
+        self._batch_sequences: dict[str, int] = {}
+        self._run_generations: dict[str, int] = {}  # 丢弃上一轮迟到的日志回包
 
         self.setProperty("pageSurface", True)
         outer = QVBoxLayout(self)
@@ -109,7 +117,7 @@ class WelfarePage(QWidget):
         # 页面顶部工具栏：一键执行任务 + 当前平台状态刷新
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.status_label = label("保存配置后即可执行；所有平台均已去掉广告类任务。", muted=True)
+        self.status_label = label("保存配置后即可执行，可在各平台配置中选择任务。", muted=True)
         top.addWidget(self.status_label, 1)
         self.run_all_button = self._button(top, "一键执行任务", self.run_all)
         self.run_all_button.setObjectName("welfareRunAll")
@@ -267,11 +275,13 @@ class WelfarePage(QWidget):
 
     def poll(self):
         """主窗口定时调用：只在任务运行中增量拉取日志。"""
-        if self.current and self._loaded and self._running:
+        self._poll_batch()
+        if self.current and self._loaded and self._running and self.current not in self._batch_running:
             self._fetch_logs()
         # 一键执行可能在未打开签到页时已启动它们，因此这里无条件转发轮询（空闲时不发请求）。
         for page in self.signin_pages.values():
             page.poll()
+        self._launch_queued_signin()
 
     def has_pending_account_operation(self):
         return any(page.has_pending_account_operation() for page in self.signin_pages.values())
@@ -283,6 +293,7 @@ class WelfarePage(QWidget):
 
     # ---- 侧栏「一键签到」约定 ----
     def prepare_checkin(self):
+        self._batch_finished.clear()
         if not self._loaded and not self._loading:
             self._load_initial()
         elif self._loaded and not self._checkin_meta_loading:
@@ -322,37 +333,195 @@ class WelfarePage(QWidget):
         return tasks
 
     def start_checkin(self, keys):
-        started = []
-        for key in keys:
-            page = self.signin_pages.get(str(key))
-            if page is None:
-                continue
-            try:
-                accepted = bool(page.start())
-            except Exception:  # noqa: BLE001
-                accepted = False
-            if accepted:
-                started.append(str(key))
+        signin_keys = list(dict.fromkeys(str(key) for key in keys if str(key) in self.signin_pages))
+        for key in signin_keys:
+            self._checkin_launch[key] = {"state": "pending", "error": "", "queued": True}
+        self._checkin_signin_queue.update(signin_keys)
+        self._launch_queued_signin()
         platform_ids = [str(key) for key in keys if str(key) not in self.signin_pages]
-        if platform_ids and self.start_checkin_platforms(platform_ids):
-            started.extend(platform_ids)
-        return {"started": started}
+        if platform_ids:
+            self.start_checkin_platforms(platform_ids)
+        return {state: [str(key) for key in keys
+                        if (self._checkin_launch.get(str(key)) or {}).get("state") == state]
+                for state in ("started", "pending")}
+
+    def _launch_queued_signin(self):
+        if not self._checkin_signin_queue or any(
+                page.checkin_busy() or getattr(page, "_saving_settings", False)
+                for page in self.signin_pages.values()):
+            return
+        signin_keys = [key for key in SIGNIN_TARGETS
+                       if key in self._checkin_signin_queue and key in self.signin_pages]
+        self._checkin_signin_queue.clear()
+        for key in signin_keys:
+            self._checkin_launch[key] = {"state": "pending", "error": "", "queued": False}
+
+        def signin_started(outcome):
+            accepted = set(outcome.get("started") or [])
+            errors = outcome.get("errors") or {}
+            for key in signin_keys:
+                if SIGNIN_LABELS[key] in accepted:
+                    self._checkin_launch[key] = {"state": "started", "error": ""}
+                else:
+                    self._checkin_launch[key] = {"state": "failed", "error": errors.get(key)
+                        or ("其他签到任务正在执行，请稍后重试" if outcome.get("busy") else "签到任务未启动")}
+
+        self._start_signin_batch(signin_keys, signin_started, notify=True)
+
+    def _start_signin_batch(self, keys, completed=None, *, notify=False):
+        """All three signers share one backend Task: submit them as one job."""
+        keys = [key for key in SIGNIN_TARGETS if key in {str(item) for item in keys}
+                and key in self.signin_pages]
+        outcome = {"started": [], "busy": [], "refused": [], "disabled": [], "errors": {}}
+        if not keys:
+            if completed:
+                completed(outcome)
+            return []
+        pages = {key: self.signin_pages[key] for key in keys}
+        if any(page.checkin_busy() or getattr(page, "_saving_settings", False)
+               for page in self.signin_pages.values()):
+            outcome["busy"] = [SIGNIN_LABELS[key] for key in keys]
+            if notify:
+                self.status_label.setText("签到任务正在执行或保存配置，请等当前任务结束后重试。")
+            if completed:
+                completed(outcome)
+            return []
+
+        drafts = {}
+        try:
+            for key, page in pages.items():
+                if page._settings_dirty:
+                    values = page.settings.value()
+                    if not isinstance(values.get(key), dict):
+                        raise ValueError(f"{SIGNIN_LABELS[key]}配置不完整")
+                    drafts[key] = values[key]
+        except Exception as exc:
+            reason = "配置格式有误：" + str(exc)
+            for key, page in pages.items():
+                page._prefer_local_result = True
+                page._result_notice("启动失败：" + reason)
+                outcome["refused"].append(f"{SIGNIN_LABELS[key]}（{reason}）")
+                outcome["errors"][key] = reason
+            if notify:
+                self.status_label.setText("签到任务启动失败：" + reason)
+            if completed:
+                completed(outcome)
+            return []
+
+        for page in pages.values():
+            page._serial += 1
+            page._refresh_inflight = False
+            page._starting = True
+            page._prefer_local_result = False
+            page._result_notice("正在保存配置并启动签到任务…" if drafts else "正在启动签到任务…")
+            page._update_controls()
+
+        def failed(message):
+            reason = str(message or "本机服务未返回原因")
+            for key, page in pages.items():
+                page._starting = False
+                page._running = False
+                page._saving_settings = False
+                page.settings.setEnabled(True)
+                page.save_button.setEnabled(True)
+                page._prefer_local_result = True
+                page._result_notice("启动失败：" + reason)
+                page._update_controls()
+                outcome["refused"].append(f"{SIGNIN_LABELS[key]}（{reason}）")
+                outcome["errors"][key] = reason
+            if notify:
+                self.status_label.setText("签到任务启动失败：" + reason)
+            if completed:
+                completed(outcome)
+
+        def started(data):
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                failed(data.get("error") if isinstance(data, dict) else "响应格式异常")
+                return
+            outcome["started"] = [SIGNIN_LABELS[key] for key in keys]
+            for page in pages.values():
+                page._starting = False
+                page._summary = {}
+                page._last_logs = []
+                page._running = True
+                page._set_result("已启动，正在依次执行所选签到任务…")
+                page._update_controls()
+                page.poll()
+            if notify:
+                self.status_label.setText("已启动签到任务：" + "、".join(outcome["started"]))
+            if completed:
+                completed(outcome)
+
+        def submit():
+            try:
+                self.api.post("/signin/api/run", started, body={"targets": keys}, quiet=True, error=failed)
+            except Exception as exc:
+                failed(str(exc))
+
+        def saved(data):
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                failed("保存配置失败：" + str(data.get("error") if isinstance(data, dict) else "响应格式异常"))
+                return
+            for key in drafts:
+                page = pages[key]
+                page._saving_settings = False
+                page._settings_dirty = False
+                page.settings.config = {key: drafts[key]}
+                page.settings.setEnabled(True)
+                page.save_button.setEnabled(True)
+                page.save_hint.setText("配置已保存")
+            submit()
+
+        if drafts:
+            for key in drafts:
+                pages[key]._saving_settings = True
+                pages[key].settings.setEnabled(False)
+                pages[key].save_button.setEnabled(False)
+                pages[key].save_hint.setText("正在保存…")
+            try:
+                self.api.post("/signin/api/save", saved, body=drafts, quiet=True, error=failed)
+            except Exception as exc:
+                failed("保存配置失败：" + str(exc))
+        else:
+            submit()
+        return keys if not outcome["refused"] else []
 
     def start_checkin_platforms(self, platform_ids) -> bool:
         """侧栏一键签到：一次提交这些福利平台，未配置 / 运行中的由后端分别跳过。"""
-        if self._batch_pending or not self._loaded or not platform_ids:
+        platform_ids = list(dict.fromkeys(str(pid) for pid in platform_ids))
+        if not platform_ids:
             return False
+        if self._batch_pending or not self._loaded:
+            reason = "上一批启动请求尚未完成" if self._batch_pending else "平台配置尚未读取完成"
+            for pid in platform_ids:
+                self._checkin_launch[pid] = {"state": "failed", "error": reason}
+            return False
+        self._submit_welfare_batch(platform_ids)
+        return True
+
+    def checkin_start_status(self, keys):
+        return {str(key): dict(self._checkin_launch.get(str(key)) or {}) for key in keys}
+
+    def _submit_welfare_batch(self, platform_ids, disabled_ids=None, signin_state=None):
+        self._batch_requested = list(dict.fromkeys(str(pid) for pid in platform_ids))
+        for pid in self._batch_requested:
+            self._new_run_generation(pid)
+            self._checkin_launch[pid] = {"state": "pending", "error": ""}
+            self._batch_finished.pop(pid, None)
+            self._batch_sequences[pid] = self.seq if pid == self.current else 0
         self._batch_pending = True
         self.run_all_button.setEnabled(False)
         self.status_label.setText("一键签到：正在启动已开启开关的福利平台任务…")
-        self.api.post("/welfare/api/run-all",
-                      lambda data: self._run_all_started(data, [], {}),
-                      body={"platforms": [str(pid) for pid in platform_ids]},
-                      quiet=True, error=self._run_all_failed)
-        return True
+        try:
+            self.api.post("/welfare/api/run-all",
+                          lambda data: self._run_all_started(data, disabled_ids, signin_state),
+                          body={"platforms": self._batch_requested.copy()},
+                          quiet=True, error=self._run_all_failed)
+        except Exception as exc:
+            self._run_all_failed(str(exc))
 
     def checkin_busy(self) -> bool:
-        return bool(self._batch_pending or self._running
+        return bool(self._batch_pending or self._batch_running or self._running or self._checkin_signin_queue
                     or any(page.checkin_busy() for page in self.signin_pages.values()))
 
     def _load_initial(self):
@@ -599,6 +768,7 @@ class WelfarePage(QWidget):
     def run_task(self):
         if not self.current:
             return
+        self._new_run_generation(self.current)
         self.run_button.setEnabled(False)
         self.run_state.setText("启动中…")
         self.api.post("/welfare/api/run", self._run_started,
@@ -626,37 +796,28 @@ class WelfarePage(QWidget):
         if not self._loaded:
             self.status_label.setText("平台列表尚未读取完成，请稍后再点“一键执行任务”。")
             return False
+        self._batch_finished.clear()
         platform_ids = [str(item.get("id")) for item in self.platforms if isinstance(item, dict) and item.get("id")]
         enabled_ids = [pid for pid in platform_ids if task_switches.is_task_enabled("welfare", pid)]
         disabled_ids = [pid for pid in platform_ids if pid not in enabled_ids]
-        signin_state = {"started": [], "busy": [], "refused": [], "disabled": []}
-        for key in SIGNIN_TARGETS:
-            name = SIGNIN_LABELS[key]
-            if not task_switches.is_task_enabled("signin", key):
-                signin_state["disabled"].append(name)
-                continue
-            page = self.signin_pages.get(key)
-            if page is None:
-                continue
-            if bool(page._starting or page._running):
-                signin_state["busy"].append(name)
-                continue
-            try:
-                accepted = bool(page.start())
-            except Exception:  # noqa: BLE001
-                accepted = False
-            (signin_state["started"] if accepted else signin_state["refused"]).append(name)
+        signin_keys = [key for key in SIGNIN_TARGETS if task_switches.is_task_enabled("signin", key)]
+        disabled_signin = [SIGNIN_LABELS[key] for key in SIGNIN_TARGETS if key not in signin_keys]
         self._batch_pending = True
         self.run_all_button.setEnabled(False)
         self.status_label.setText("一键执行任务：正在启动已开启开关的福利平台与签到任务…")
-        self.api.post("/welfare/api/run-all",
-                      lambda data: self._run_all_started(data, disabled_ids, signin_state),
-                      body={"platforms": enabled_ids},
-                      quiet=True, error=self._run_all_failed)
+        def signin_started(signin_state):
+            signin_state["disabled"] = disabled_signin
+            self._submit_welfare_batch(enabled_ids, disabled_ids, signin_state)
+
+        self._start_signin_batch(signin_keys, signin_started)
         return True
 
     def _run_all_failed(self, message):
         self._batch_pending = False
+        for pid in self._batch_requested:
+            if (self._checkin_launch.get(pid) or {}).get("state") == "pending":
+                self._checkin_launch[pid] = {"state": "failed", "error": str(message)}
+        self._batch_requested = []
         self.run_all_button.setEnabled(True)
         self.status_label.setText(f"一键执行失败：{message}")
 
@@ -665,17 +826,30 @@ class WelfarePage(QWidget):
         return "、".join(names.get(str(pid), str(pid)) for pid in ids)
 
     def _run_all_started(self, data, disabled_ids=None, signin_state=None):
-        self._batch_pending = False
-        self.run_all_button.setEnabled(True)
         if not isinstance(data, dict) or data.get("ok") is False:
             error = data.get("error") if isinstance(data, dict) else ""
-            self.status_label.setText("一键执行失败：" + str(error or "本机服务未返回原因。"))
+            self._run_all_failed(str(error or "本机服务未返回原因。"))
             return
+        self._batch_pending = False
+        self.run_all_button.setEnabled(True)
         disabled_ids = [str(pid) for pid in (disabled_ids or [])]
         signin_state = signin_state if isinstance(signin_state, dict) else {}
         started = [str(pid) for pid in data.get("started") or []]
         skipped = [str(pid) for pid in data.get("skipped") or []]
         running = [str(pid) for pid in data.get("running") or []]
+        requested = self._batch_requested.copy()
+        self._batch_requested = []
+        missing = []
+        for pid in requested:
+            state = "started" if pid in started else "running" if pid in running else "skipped" if pid in skipped else "failed"
+            reason = "后台未确认该平台已启动" if state == "failed" else ""
+            self._checkin_launch[pid] = {"state": state, "error": reason}
+            if reason:
+                missing.append(pid)
+        self._batch_running.update(started + running)
+        for item in self.platforms:
+            if item.get("id") in self._batch_running:
+                item["running"] = True
         parts = []
         if started:
             parts.append("已启动：" + self._platform_names(started))
@@ -683,6 +857,8 @@ class WelfarePage(QWidget):
             parts.append("正在执行，未重复启动：" + self._platform_names(running))
         if skipped:
             parts.append("未配置凭据，已跳过：" + self._platform_names(skipped))
+        if missing:
+            parts.append("后台未确认启动：" + self._platform_names(missing))
         if disabled_ids:
             parts.append("已关闭开关，跳过：" + self._platform_names(disabled_ids))
         if not started and not running and not skipped and not disabled_ids:
@@ -707,6 +883,75 @@ class WelfarePage(QWidget):
             self.run_state.setText("执行中…")
             self.run_button.setEnabled(False)
             self._fetch_logs()
+
+    def _poll_batch(self):
+        for pid in list(self._batch_running):
+            if self._batch_pending and pid in self._batch_requested:
+                continue
+            if pid in self._batch_fetching:
+                continue
+            self._batch_fetching.add(pid)
+            generation = self._run_generations.get(pid, 0)
+            try:
+                self.api.get("/welfare/api/logs", lambda data, p=pid, g=generation: self._batch_logs_arrived(data, p, g),
+                             params={"platform": pid, "since": self._batch_sequences.get(pid, 0)},
+                             quiet=True, error=lambda message, p=pid, g=generation: self._batch_logs_failed(message, p, g))
+            except Exception as exc:
+                self._batch_logs_failed(str(exc), pid, generation)
+
+    def _new_run_generation(self, pid):
+        self._run_generations[pid] = self._run_generations.get(pid, 0) + 1
+        self._batch_fetching.discard(pid)
+        if pid == self.current:
+            self._fetching_logs = False
+
+    def _batch_logs_failed(self, message, pid, generation=None):
+        if generation is not None and generation != self._run_generations.get(pid, 0):
+            return
+        self._batch_fetching.discard(pid)
+        self.status_label.setText("执行结果暂未读取，将继续查询：" + self._platform_names([pid]) + "（" + str(message) + "）")
+
+    def _batch_logs_arrived(self, data, pid, generation=None):
+        if generation is not None and generation != self._run_generations.get(pid, 0):
+            return
+        self._batch_fetching.discard(pid)
+        if not isinstance(data, dict):
+            self._batch_logs_failed("后台响应格式异常", pid)
+            return
+        self._batch_sequences[pid] = max(self._batch_sequences.get(pid, 0), int(data.get("seq") or 0))
+        if pid == self.current:
+            self._logs_arrived(data, pid)
+        if data.get("running"):
+            return
+        summary = data.get("summary")
+        summary = dict(summary) if isinstance(summary, dict) else {}
+        if not data.get("done"):
+            summary = {"ok": False, "summary": "后台执行记录已中断，请重新执行"}
+        elif "ok" not in summary:
+            summary.update(ok=False, summary=summary.get("summary") or "后台未返回成功结果，请查看平台日志")
+        self._batch_finished[pid] = summary
+        self._batch_running.discard(pid)
+        for item in self.platforms:
+            if item.get("id") == pid:
+                item["running"] = False
+        if not self._batch_running and not self._batch_pending:
+            self.status_label.setText("一键执行结果：" + self.checkin_result_summary())
+
+    def checkin_result_summary(self):
+        success, failed = [], []
+        for pid, summary in self._batch_finished.items():
+            name = self._platform_names([pid])
+            if summary.get("ok") is True:
+                success.append(name)
+            else:
+                reason = str(summary.get("error") or summary.get("summary") or "执行失败")
+                failed.append(name + "（" + reason + "）")
+        parts = []
+        if success:
+            parts.append("成功：" + "、".join(success))
+        if failed:
+            parts.append("失败：" + "、".join(failed))
+        return "；".join(parts)
 
     def refresh_status(self):
         if not self.current:
@@ -738,17 +983,24 @@ class WelfarePage(QWidget):
     def _fetch_logs(self):
         if not self.current or self._fetching_logs:
             return
+        if self._batch_pending and self.current in self._batch_requested:
+            return
         self._fetching_logs = True
         pid = self.current
-        self.api.get("/welfare/api/logs", lambda d, p=pid: self._logs_arrived(d, p),
+        generation = self._run_generations.get(pid, 0)
+        self.api.get("/welfare/api/logs", lambda d, p=pid, g=generation: self._logs_arrived(d, p, g),
                      params={"platform": pid, "since": self.seq}, quiet=True,
-                     error=lambda _m, p=pid: self._logs_failed(p))
+                     error=lambda _m, p=pid, g=generation: self._logs_failed(p, g))
 
-    def _logs_failed(self, pid):
+    def _logs_failed(self, pid, generation=None):
+        if generation is not None and generation != self._run_generations.get(pid, 0):
+            return
         if pid == self.current:
             self._fetching_logs = False
 
-    def _logs_arrived(self, data, pid=None):
+    def _logs_arrived(self, data, pid=None, generation=None):
+        if generation is not None and generation != self._run_generations.get(pid, 0):
+            return
         if pid and pid != self.current:
             return
         self._fetching_logs = False

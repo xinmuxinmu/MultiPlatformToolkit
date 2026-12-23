@@ -209,8 +209,17 @@ class MusicSigninPageTests(unittest.TestCase):
             "/qq", {"music": {"done": 2, "fail": 1, "skipped": 1}},
             [{"l": "error", "t": "12:00:00", "m": "听歌任务：登录态失效"}])
         self.assertIn("部分失败：成功 2，跳过 1，失败 1", text)
-        self.assertIn("详情：", text)
+        self.assertIn("本次日志：", text)
         self.assertIn("听歌任务：登录态失效", text)
+
+    def test_music_result_keeps_successes_and_more_than_twelve_errors(self):
+        entries = [{"id": 1, "l": "success", "m": "摇钱树签到到账"}]
+        entries += [{"id": i + 1, "l": "warn", "m": f"待处理任务 {i:02d}"}
+                    for i in range(1, 16)]
+        text = _format_music_result("/qq", {"done": 1, "fail": 15}, entries)
+        self.assertIn("失败 15", text)
+        for entry in entries:
+            self.assertEqual(text.count(entry["m"]), 1)
 
 
 if __name__ == "__main__":

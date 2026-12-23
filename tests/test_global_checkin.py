@@ -205,8 +205,7 @@ class RemainingSwitchTests(TaskSwitchBase):
 
         api = Mock()
         page = TaskPage(api, "/ai-checkin", "AI 工具签到")
-        state = {"config": {"platforms": {"trae": True, "qoder": False}}, "running": False,
-                 "xingchi_accounts": []}
+        state = {"config": {"platforms": {"trae": True, "qoder": False}}, "running": False}
         page.loaded(copy.deepcopy(state))
         self.assertEqual(page.checkin_state(), "ready")
         with patch("app.desktop.task_page.QMessageBox.information",
@@ -226,7 +225,7 @@ class RemainingSwitchTests(TaskSwitchBase):
         self.assertEqual(run_call[1]["body"], {"targets": ["trae"], "dry": False})
 
         # 未启用任何平台：不可参与一键签到
-        page.loaded({"config": {"platforms": {"trae": False}}, "running": False, "xingchi_accounts": []})
+        page.loaded({"config": {"platforms": {"trae": False}}, "running": False})
         self.assertEqual(page.checkin_state(), "unconfigured")
         self.assertEqual(page.start_checkin(["ai_checkin"]), {"started": []})
         page.deleteLater()
@@ -315,8 +314,8 @@ class FakeApiIo(DeferredApi):
                         "running": False}
             if path == "/ai-checkin/api/state":
                 if self.configured.get("ai_checkin") is False:
-                    return {"config": {"platforms": {"trae": False}}, "running": False, "xingchi_accounts": []}
-                return {"config": {"platforms": {"trae": True}}, "running": False, "xingchi_accounts": []}
+                    return {"config": {"platforms": {"trae": False}}, "running": False}
+                return {"config": {"platforms": {"trae": True}}, "running": False}
             if path == "/starsky/api/status":
                 if self.configured.get("starsky") is False:
                     return {"exe_exists": False, "accounts": {"active_id": "", "accounts": []},
@@ -487,7 +486,7 @@ class SidebarOneClickTests(unittest.TestCase):
         # 福利平台：只提交已配置的 kkidc；签到页签：已配置微博 + 吾爱（贴吧未配置跳过）
         self.assertEqual(bodies("/welfare/api/run-all"), [{"platforms": ["kkidc"]}])
         signin = [call[2] for call in api.calls if call[0] == "POST" and call[1] == "/signin/api/run"]
-        self.assertEqual(signin, [{"targets": ["weibo"]}, {"targets": ["pojie"]}])
+        self.assertEqual(signin, [{"targets": ["weibo", "pojie"]}])
 
         text = window.toast_label.text()
         self.assertTrue(text.startswith("一键签到：已启动："), text)

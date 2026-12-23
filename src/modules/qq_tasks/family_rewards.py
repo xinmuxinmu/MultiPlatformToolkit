@@ -14,10 +14,7 @@ import time
 MODULE = "music.medalHall.MedalFamilyTaskSrv"
 MAX_CLAIMS = 3
 CLAIM_INTERVAL = 1.5
-STATUS_UNREACHED = 0     # 荣誉值未达标
 STATUS_CLAIMABLE = 1     # 可领取
-STATUS_CLAIMED = 2       # 已领取
-STATUS_WAITING = 3       # 已达档但本周次数已用完
 _ID_RE = re.compile(r"[0-9A-Za-z_\-@.]{1,128}")
 
 

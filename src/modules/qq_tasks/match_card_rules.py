@@ -23,7 +23,6 @@ MAP_ASSETS = {
         "8131b677b409e5b8d6a3f5f4348510cc7acc1b42a8b7b65c5947d38b38e4b218"),
 }
 CLICK_FLIGHT_SECONDS = 11 / 24
-MATCH_FADE_SECONDS = 0.4  # Logical removal happens before this parallel fade.
 # Modern production board entry runs while the level clock is active.
 ENTRY_SECONDS = {1: 2 / 3, 2: 0.25}
 # The level clock pauses across the upgrade popup; the session heartbeat does not.

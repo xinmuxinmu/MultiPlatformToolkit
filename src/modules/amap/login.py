@@ -29,7 +29,6 @@ from .activity import AmapError, now
 
 ORIGIN = "https://www.amap.com"
 SDK_PATH = Path(__file__).with_name("assets") / "amap-login-core.umd.js"
-SDK_VERSION = "1.2.21"
 POLL_INTERVAL = 3
 MAX_SESSION_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_BYTES = 256 * 1024
@@ -804,6 +803,3 @@ class LoginClient:
             return {"ok": True, "is_login": False}
 
     logout = clear
-
-
-AmapLoginClient = LoginClient

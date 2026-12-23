@@ -9,7 +9,7 @@ import random
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from spark_backend.utils import TrueString, _dbg_report
+from spark_backend.utils import TrueString
 
 class StickerMixin:
     """表情包相关操作混入类"""

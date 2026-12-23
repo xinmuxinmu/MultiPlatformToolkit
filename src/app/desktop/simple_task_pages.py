@@ -2,42 +2,26 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QDialog, QHBoxLayout, QLabel, QLayout, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .global_checkin import CheckinTask
 from .simple_platform_pages import (
-    SimpleApiTaskPage, _format_task_result, _recent_log_text,
+    SimpleApiTaskPage, _format_task_result, _task_log_text,
 )
-from .task_components import KugouLoginDialog, overview_data
+from .task_components import Fold, KugouLoginDialog, TaskSettingsEditor, overview_data
+from .service_pages import _Card, _button, _label
 from .task_run_bar import TaskRunBar
 
 
 SIGNIN_TARGETS = ("weibo", "pojie", "tieba")
 SIGNIN_LABELS = {"weibo": "微博超话", "pojie": "吾爱破解", "tieba": "百度贴吧"}
-
-
-def _error_log_details(logs, top_error=""):
-    details = []
-    for entry in logs if isinstance(logs, list) else []:
-        if not isinstance(entry, dict):
-            continue
-        level = str(entry.get("l") or entry.get("level") or "").lower()
-        message = str(entry.get("m") or entry.get("message") or entry.get("msg") or "").strip()
-        if not message or level not in {"error", "warn", "warning"}:
-            continue
-        if top_error and message == top_error:
-            continue
-        stamp = str(entry.get("t") or entry.get("time") or "").strip()
-        line = (stamp + " " + message).strip()
-        if line not in details:
-            details.append(line)
-    return details
 
 
 def _format_signin_result(summary, logs, targets=None):
@@ -64,18 +48,21 @@ def _format_signin_result(summary, logs, targets=None):
                 if type(value) is int and value:
                     parts.append(f"{text} {value}")
             lines.append(f"{label}：" + ("，".join(parts) if parts else "没有需要签到的项目"))
+            for detail in item.get("items") or []:
+                if isinstance(detail, dict) and detail.get("state") in ("fail", "pending"):
+                    lines.append(f"  {detail.get('name') or '签到'}：失败 — {detail.get('msg') or '未完成'}")
     elif not top_error:
-        lines.append("执行结果：平台已返回结果。")
-    details = _error_log_details(logs, top_error)
+        names = "、".join(SIGNIN_LABELS[key] for key in (targets or SIGNIN_TARGETS))
+        lines.append(f"{names}：尚无执行结果，请点击“启动”。")
+    details = _task_log_text(logs)
     if details:
-        lines.append("详情：")
-        lines.extend(details[-12:])
+        lines.extend(("本次日志：", details))
     return "\n".join(lines)
 
 
 def _format_music_result(prefix, summary, logs):
     summary = summary if isinstance(summary, dict) else {}
-    if prefix != "/qq" or summary.get("error"):
+    if prefix != "/qq" or not summary or summary.get("error"):
         return _format_task_result(summary, logs)
     totals = {"done": 0, "fail": 0, "skipped": 0}
     found = False
@@ -107,10 +94,9 @@ def _format_music_result(prefix, summary, logs):
         lines.append(head + ("：" + "，".join(parts) if parts else "：任务已完成。"))
     else:
         lines.append("执行结果：任务已完成。")
-    details = _error_log_details(logs)
+    details = _task_log_text(logs)
     if details:
-        lines.append("详情：")
-        lines.extend(details[-12:])
+        lines.extend(("本次日志：", details))
     return "\n".join(lines)
 
 
@@ -154,9 +140,9 @@ class MusicSimplePage(SimpleApiTaskPage):
     def _render_result(self, running):
         if running:
             text = "执行中…"
-            recent = _recent_log_text(self._last_logs)
-            if recent:
-                text += "\n" + recent
+            history = _task_log_text(self._last_logs)
+            if history:
+                text += "\n" + history
             self._set_result(text)
             return
         if self._prefer_local_result:
@@ -839,14 +825,110 @@ class SigninSimplePage(SimpleApiTaskPage):
     prefix = "/signin"
 
     def __init__(self, api, parent=None, target=None):
+        self._saving_settings = False
         super().__init__(api, parent)
         self.target = target if target in SIGNIN_TARGETS else None
         if self.target:
             self.title = SIGNIN_LABELS[self.target]
-            self.start_note.setText(f"执行{SIGNIN_LABELS[self.target]}的默认每日签到。")
+            self.start_note.setText(f"按④配置执行{SIGNIN_LABELS[self.target]}签到与已启用的任务。")
         else:
             self.title = "一键签到"
-            self.start_note.setText("依次执行微博超话、吾爱破解、百度贴吧的默认每日签到。")
+            self.start_note.setText("按④配置依次执行微博超话、吾爱破解、百度贴吧的签到任务。")
+        self._settings_loaded = False
+        self._settings_dirty = False
+        self.settings = TaskSettingsEditor(self.prefix)
+        self.settings.changed.connect(self._mark_settings_dirty)
+        settings_body = QWidget()
+        settings_layout = QVBoxLayout(settings_body)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.addWidget(self.settings)
+        actions = QHBoxLayout()
+        self.save_button = _button("保存配置", self.save_settings, actions, "primary")
+        self.save_hint = _label("正在读取配置…")
+        actions.addWidget(self.save_hint, 1)
+        settings_layout.addLayout(actions)
+        self.config_card = _Card("④ 配置")
+        self.config_fold = Fold("展开任务配置", settings_body)
+        self.config_card.box.addWidget(self.config_fold)
+
+        # Keep all four cards reachable in a short window, including an expanded editor.
+        root = self.layout()
+        body = QWidget()
+        cards = QVBoxLayout(body)
+        cards.setContentsMargins(0, 0, 0, 0)
+        cards.setSpacing(12)
+        cards.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        while root.count():
+            item = root.takeAt(0)
+            if item.widget():
+                cards.addWidget(item.widget())
+        cards.addWidget(self.config_card)
+        cards.addStretch(1)
+        self.config_scroll = QScrollArea()
+        self.config_scroll.setWidgetResizable(True)
+        self.config_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.config_scroll.setWidget(body)
+        root.addWidget(self.config_scroll, 1)
+
+    def _mark_settings_dirty(self):
+        self._settings_dirty = True
+        self.save_hint.setText("配置已修改，保存后生效；启动时会自动保存。")
+
+    def _sync_settings(self, config):
+        scoped = {key: deepcopy(config[key]) for key in (
+            [self.target] if self.target else SIGNIN_TARGETS) if isinstance(config.get(key), dict)}
+        if not self._settings_loaded or (not self._settings_dirty and scoped != self.settings.config):
+            self.settings.set_config(scoped)
+            self._settings_loaded = True
+            self.save_hint.setText("可在这里修改任务开关、互动目标与文案。")
+        else:
+            self.settings.merge_login(scoped)
+
+    def save_settings(self, after_saved=None):
+        # QPushButton.clicked passes a bool; only explicit callbacks continue an action.
+        after_saved = after_saved if callable(after_saved) else None
+        if self._saving_settings or not self._settings_loaded:
+            return False
+        try:
+            values = self.settings.value()
+        except Exception as exc:
+            self.save_hint.setText("配置格式有误：" + str(exc))
+            return False
+        self._saving_settings = True
+        self.save_button.setEnabled(False)
+        self.save_hint.setText("正在保存…")
+
+        def failed(message):
+            self._saving_settings = False
+            self.save_button.setEnabled(True)
+            self.save_hint.setText("保存失败：" + str(message or "服务未返回原因"))
+
+        def saved(data):
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                failed((data or {}).get("error") if isinstance(data, dict) else "响应格式异常")
+                return
+            self._saving_settings = False
+            self._settings_dirty = False
+            self.save_button.setEnabled(True)
+            self.settings.config = deepcopy(values)
+            self.save_hint.setText("配置已保存")
+            if after_saved:
+                after_saved()
+
+        try:
+            self.api.post("/signin/api/save", saved, body=values, quiet=True, error=failed)
+        except Exception as exc:
+            failed(str(exc))
+            return False
+        return True
+
+    def _task_running(self, state, logs=None):
+        latest = logs if isinstance(logs, dict) and "running" in logs else state
+        running = bool(latest.get("running"))
+        targets = latest.get("targets")
+        if not running or not self.target or not isinstance(targets, list):
+            return running
+        return self.target in targets
 
     def _scoped_logs(self, logs):
         if not self.target or not isinstance(logs, list):
@@ -863,6 +945,7 @@ class SigninSimplePage(SimpleApiTaskPage):
 
     def _render_login(self, data):
         config = data.get("config") if isinstance(data.get("config"), dict) else {}
+        self._sync_settings(config)
 
         def group(key):
             value = config.get(key)
@@ -887,9 +970,9 @@ class SigninSimplePage(SimpleApiTaskPage):
     def _render_result(self, running):
         if running:
             text = "执行中…"
-            recent = _recent_log_text(self._scoped_logs(self._last_logs))
-            if recent:
-                text += "\n" + recent
+            history = _task_log_text(self._scoped_logs(self._last_logs))
+            if history:
+                text += "\n" + history
             self._set_result(text)
             return
         if self._prefer_local_result:
@@ -900,19 +983,25 @@ class SigninSimplePage(SimpleApiTaskPage):
             self._set_result(text)
 
     def start(self):
-        if self._starting or self._running:
+        if self._starting or self._running or self._saving_settings:
             return False
+        if self._settings_dirty:
+            return self.save_settings(after_saved=self.start)
+        self._serial += 1
+        self._refresh_inflight = False
         self._starting = True
         self._prefer_local_result = False
-        self._set_result("正在启动…")
+        self._result_notice("正在启动…")
         self._update_controls()
 
         def started(data):
             self._starting = False
             if isinstance(data, dict) and data.get("ok") is False:
-                self._set_result("启动失败：" + str(data.get("error") or "平台未启动。"))
+                self._result_notice("启动失败：" + str(data.get("error") or "平台未启动。"))
                 self._update_controls()
                 return
+            self._summary = {}
+            self._last_logs = []
             self._running = True
             self._set_result("已启动，正在执行…")
             self._update_controls()
@@ -920,7 +1009,7 @@ class SigninSimplePage(SimpleApiTaskPage):
 
         def failed(message):
             self._starting = False
-            self._set_result("启动失败：" + str(message or "本机服务未返回原因。"))
+            self._result_notice("启动失败：" + str(message or "本机服务未返回原因。"))
             self._update_controls()
 
         targets = [self.target] if self.target else list(SIGNIN_TARGETS)

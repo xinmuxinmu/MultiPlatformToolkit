@@ -140,6 +140,113 @@ class PlatformTasksPageTests(unittest.TestCase):
         self.assertIn("请先完成小黑盒 App 短信登录，验证成功后再执行任务。",
                       heybox.result_view.toPlainText())
 
+    def test_complete_run_keeps_all_log_levels_from_start_to_finish(self):
+        page = self.page.pages[0]
+        entries = [{"id": i, "l": ("info", "success", "warn")[i % 3],
+                    "t": f"09:30:{i:02d}", "m": f"任务步骤 {i} 已处理"}
+                   for i in range(1, 31)]
+        page.on_activate()
+        self.complete_bili_start_refresh(logs=entries, running=True)
+        for entry in entries:
+            self.assertIn(entry["m"], page.result_view.toPlainText())
+        page.poll()
+        self.complete_bili_start_refresh(
+            summary={"ok": 2, "skipped": 2}, logs=entries, running=False)
+        text = page.result_view.toPlainText()
+        self.assertIn("成功 2", text)
+        for entry in entries:
+            self.assertEqual(text.count(entry["m"]), 1)
+        self.assertLess(text.index(entries[0]["m"]), text.index(entries[-1]["m"]))
+        # Returning to this tab fetches the same run without losing its history.
+        page.on_shown()
+        self.complete_bili_start_refresh(
+            summary={"ok": 2, "skipped": 2}, logs=entries, running=False)
+        self.assertEqual(page.result_view.toPlainText(), text)
+
+    def test_log_read_error_retains_running_history_until_refresh_recovers(self):
+        page = self.page.pages[0]
+        entries = [{"id": 1, "l": "success", "m": "签到已确认完成"}]
+        page.on_activate()
+        self.complete_bili_start_refresh(logs=entries, running=True)
+        page.poll()
+        self.api.complete_get("/bili-vip/api/state", {"running": True})
+        request = self.api._pop(self.api.gets, "/bili-vip/api/logs")
+        request["kwargs"]["error"]("暂时连接失败")
+        self.assertIn(entries[0]["m"], page.result_view.toPlainText())
+        self.assertIn("暂时连接失败", page.result_view.toPlainText())
+        page.poll()
+        self.complete_bili_start_refresh(summary={"ok": 1}, logs=entries)
+        self.assertIn(entries[0]["m"], page.result_view.toPlainText())
+        self.assertNotIn("暂时连接失败", page.result_view.toPlainText())
+
+    def test_rejected_start_keeps_history_and_accepted_start_begins_a_new_run(self):
+        page = self.page.pages[0]
+        page.on_activate()
+        self.complete_bili_start_refresh(
+            summary={"ok": 1}, logs=[{"id": 1, "l": "success", "m": "上一轮签到完成"}])
+        page.start()
+        self.api.fail_post("/bili-vip/api/run", "服务暂不可用")
+        self.assertIn("上一轮签到完成", page.result_view.toPlainText())
+        self.assertIn("启动失败：服务暂不可用", page.result_view.toPlainText())
+        page.refresh()
+        old_state = self.api._pop(self.api.gets, "/bili-vip/api/state")
+        page.start()
+        old_state["callback"]({"running": False})
+        self.assertFalse(self.api.pending("GET", "/bili-vip/api/logs"))
+        self.api.complete_post("/bili-vip/api/run", {"ok": True})
+        self.complete_bili_start_refresh(
+            summary={"ok": 1}, logs=[{"id": 1, "l": "success", "m": "新一轮任务完成"}])
+        text = page.result_view.toPlainText()
+        self.assertIn("新一轮任务完成", text)
+        self.assertNotIn("上一轮签到完成", text)
+        self.assertNotIn("服务暂不可用", text)
+
+    def test_poll_keeps_history_scroll_and_selection_while_following_new_output(self):
+        page = self.page.pages[0]
+        self.page.resize(1000, 900)
+        self.page.show()
+        self.application.processEvents()
+        entries = [{"id": i, "l": "info", "m": f"步骤 {i}：已确认完成 ✨🎵"}
+                   for i in range(1, 151)]
+        page._last_logs = entries
+        page._render_result(True)
+        self.application.processEvents()
+        view = page.result_view
+        bar = view.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        bar.setValue(0)
+        cursor = view.document().find(entries[1]["m"])
+        view.setTextCursor(cursor)
+        bar.setValue(0)
+        page._last_logs = entries + [{"id": 151, "l": "success", "m": "本次执行完成"}]
+        page._summary = {"ok": 2, "skipped": 2}
+        page._render_result(False)
+        self.application.processEvents()
+        self.assertEqual(bar.value(), 0)
+        self.assertEqual(view.textCursor().selectedText(), entries[1]["m"])
+        self.assertIn("本次执行完成", view.toPlainText())
+        cursor = view.textCursor()
+        cursor.clearSelection()
+        view.setTextCursor(cursor)
+        bar.setValue(bar.maximum())
+        page._last_logs.append({"id": 152, "l": "info", "m": "最终状态已保存"})
+        page._render_result(False)
+        self.application.processEvents()
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertGreater(view.height(), view.parentWidget().height() * 0.8)
+        self.page.hide()
+
+    def test_selected_log_words_do_not_move_to_the_final_summary(self):
+        page = self.page.pages[0]
+        page._set_result("执行中…\n已核对：成功 2")
+        cursor = page.result_view.document().find("成功 2")
+        page.result_view.setTextCursor(cursor)
+        page._set_result("执行结果：成功 2\n本次日志：\n已核对：成功 2")
+        cursor = page.result_view.textCursor()
+        self.assertEqual(cursor.selectedText(), "成功 2")
+        self.assertEqual(cursor.block().text(), "已核对：成功 2")
+
     @staticmethod
     def fans_state(**changes):
         state = {

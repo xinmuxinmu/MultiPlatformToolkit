@@ -456,7 +456,7 @@ class FansPage(QWidget):
         self.qishui_accounts_card = qishui_accounts_card
         execution_access = _Card("汽水默认任务")
         execution_access.box.addWidget(_label(
-            "开始后优先使用所选歌曲，按今日剩余量轮换同歌手有效歌曲，补足评论（4条）、转发（2次）和静音听歌（20分钟）；已完成的任务自动跳过。单项操作只执行所选的一首。", "caption"))
+            "开始后优先使用所选歌曲，按今日剩余量轮换同歌手有效歌曲，补足评论（4条）、歌曲分享（2次）和静音听歌（20分钟）；已完成的任务自动跳过。单项操作只执行所选的一首。", "caption"))
         run_actions = QHBoxLayout()
         self.qishui_manual_button = QToolButton()
         self.qishui_manual_button.setText("单项操作")
@@ -503,7 +503,7 @@ class FansPage(QWidget):
         self.qishui_comment_submit = _button("发布评论", self.submit_qishui_comment, comment_actions, "primary")
         self.qishui_comment_card.box.addLayout(comment_actions)
         execution_layout.addWidget(self.qishui_comment_card)
-        self.qishui_share_card = _Card("汽水歌曲转发")
+        self.qishui_share_card = _Card("汽水歌曲分享")
         prepare_row = QHBoxLayout()
         self.qishui_share_note = _label("在任务页刷新歌曲后选择；仅记录分享动作，无需发送消息。", "caption")
         self.qishui_share_note.setTextFormat(Qt.TextFormat.PlainText)
@@ -717,7 +717,7 @@ class FansPage(QWidget):
         if qishui:
             self.entry_note.setText("登录后刷新查看今日任务；签到按钮常开，点击后按抖音账号登录态核对圈子今日状态。")
             self.config_note.setText("在任务页点击登录，使用手机号验证码连接汽水任务会话。修改目标或导入本人记录时展开高级设置；圈子认证单独核对。")
-            self.limitations.setText("已预设评论、nono 转发和静音听歌；登录后到执行页点开始。")
+            self.limitations.setText("已预设评论、歌曲分享和静音听歌；登录后到执行页点开始。")
         else:
             is_share = "/share/microapp" in self.circle_url.text()
             self.entry_note.setText("HTTP 已认证；签到将先检查今日状态，提交后重新读取官方资料和日历确认。"
@@ -813,7 +813,7 @@ class FansPage(QWidget):
         qishui = self.provider.currentData() == "qishui"
         problem = self._run_context_problem()
         self.qishui_run_start.setEnabled(qishui and not problem)
-        self.qishui_run_start.setToolTip(problem or "先核对今日剩余任务，优先所选歌曲，再轮换同歌手有效歌曲；按预设评论、分享动作并静音听歌，无需选择转发接收人。")
+        self.qishui_run_start.setToolTip(problem or "先核对今日剩余任务，优先所选歌曲，再轮换同歌手有效歌曲；按预设评论、分享歌曲并静音听歌。")
         job = self._qishui.get("run_job") or {}
         active = (self._run_start_pending or
                   (self._running and bool(self._run_active_request_id)) or
@@ -841,10 +841,13 @@ class FansPage(QWidget):
         signature = (datetime.now(_SHANGHAI).date().isoformat(), tuple(body.items()))
         job = self._qishui.get("run_job") or {}
         if (self._run_request_id and isinstance(job, dict)
-                and job.get("status") == "run_stopped"
-                and job.get("request_id") == self._run_request_id):
-            # Only a confirmed stop permits a new explicit start intent.
-            # Uncertain transport/results retain the durable original ID.
+                and job.get("status") in {"run_complete", "run_blocked", "run_unconfirmed", "run_stopped"}
+                and job.get("request_id") == self._run_request_id
+                and not self._run_start_unconfirmed and not self._run_stop_pending
+                and not self._listening_active_id):
+            # An observed terminal run permits a new explicit start. Child
+            # journals still prevent repeating an unresolved social request.
+            # Lost readbacks retain the original run ID until it is observed.
             self._run_request_id = ""
         if not self._run_request_id or signature != self._run_payload_signature:
             self._run_request_id = uuid.uuid4().hex
@@ -1146,7 +1149,7 @@ class FansPage(QWidget):
         self.qishui_share_track.setEnabled(qishui and not self._execution_context_problem() and not problem)
         self.qishui_share_note.setText(
             ((problem + " 开始时会重新读取。") if problem else
-             "开始时向准确匹配的接收会话转发歌曲；没有唯一匹配时暂停转发。")
+             "开始时按今日剩余次数完成歌曲分享任务，并复查官方进度。")
             if not self.qishui_manual_button.isChecked() else problem or
             f"可选 {self.qishui_share_track.count() - 1} 首歌曲；单项操作仅记录分享动作，无需发送消息。")
         for button, reason in ((self.qishui_share_submit, self._share_context_problem()),

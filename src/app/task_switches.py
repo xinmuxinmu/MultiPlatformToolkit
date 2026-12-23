@@ -51,11 +51,3 @@ def set_task_enabled(group: str, key: str, enabled: bool) -> None:
             os.replace(tmp, SWITCHES_PATH)
         except OSError:
             pass
-
-
-def enabled_keys(group: str, keys) -> list[str]:
-    return [key for key in keys if is_task_enabled(group, key)]
-
-
-def enabled_map(group: str, keys) -> dict[str, bool]:
-    return {key: is_task_enabled(group, key) for key in keys}

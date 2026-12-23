@@ -1,13 +1,15 @@
-"""Verified free lyric-card page tasks, using HTTP and server progress reads.
+"""Free lyric-card page visits and reports, with server progress reads.
 
 Only numeric jump-task type 6 to the inspected annual-poem page is supported.
 The production button reports three fields then opens the page. This adapter
 first verifies the real HTTP visit, reports those same fields once, and reads
-the task again. It never draws cards, buys chances, posts, or simulates shares.
+the task again. Numeric type 2 reports are paced and checked independently.
+Neither flow draws cards, buys chances, posts, or simulates shares.
 """
 from __future__ import annotations
 
 import re
+import time
 from urllib.parse import urlsplit
 
 from modules.qq_tasks.http_tasks import visit_task_url
@@ -17,6 +19,8 @@ _HOME_MODULE = "music.medalCard.MedalCardSrv"
 _TASK_MODULE = "music.medalCard.MedalCardTaskSrv"
 _PAGE_PATH = "/m/annual_poem/index.html"
 _DEFAULT_UA = "MultiPlatformToolkit/HTTP-card-visits"
+_AD_REPORT_INTERVAL = 1.6
+_AD_PROGRESS_READ_DELAYS = (1.0, 2.0)
 
 
 class CardTaskError(Exception):
@@ -51,12 +55,16 @@ def _call(client, module, method, param, *, read=True):
         if not isinstance(response, (tuple, list)) or len(response) != 2:
             raise ValueError
         code, data = response
-        if type(code) is not int or code != 0 or (read and not isinstance(data, dict)):
+        if type(code) is not int:
             raise ValueError
-        return data
+        if code == 0 and read and not isinstance(data, dict):
+            raise ValueError
     except Exception:
         # Transport exceptions and backend text can contain URLs or task proof.
         raise CardTaskError("歌词卡HTTP请求未确认，已停止且未重试") from None
+    if code != 0:
+        raise CardTaskError(f"歌词卡HTTP请求被拒绝（code={code}），已停止且未重试")
+    return data
 
 
 def _home(client, pool):
@@ -264,7 +272,8 @@ def complete_free_card_ad_reports(client, pool_id):
 
     官方页点击广告后会调用 CgiTaskReport。这里只处理已验证可由当前
     账号推进的 type2 任务；每次上报后必须读到同一任务的进度增长才继续，
-    进度不变或回读失败立即停止，不重试、不抽卡、不消耗已有抽卡次数。
+    进度暂未变化时仅延迟回读，有限确认后仍未增长或回读失败就停止；
+    写请求不重试，不抽卡、不消耗已有抽卡次数。
     """
     pool = _pool(pool_id)
     before = _home(client, pool)
@@ -280,12 +289,13 @@ def complete_free_card_ad_reports(client, pool_id):
         identities.add(identity)
         proofs.add(task["ExtInfoStr"])
 
-    attempted = 0
+    attempted = advanced = 0
     attempted_ids = set()
     completed_ids = set()
     errors = []
     verified = True
     stop_all = False
+    stop_reason = ""
     for original in candidates:
         if stop_all:
             break
@@ -318,6 +328,8 @@ def complete_free_card_ad_reports(client, pool_id):
                 stop_all = True
                 break
             previous = current["AchievedTimes"]
+            if attempted:
+                time.sleep(_AD_REPORT_INTERVAL)
             attempted += 1
             attempted_ids.add(identity)
             report_failed = False
@@ -325,34 +337,46 @@ def complete_free_card_ad_reports(client, pool_id):
                 _call(client, _TASK_MODULE, "CgiTaskReport",
                       {"GroupKeyType": 1, "GroupKey": pool,
                        "ExtInfoStr": current["ExtInfoStr"]}, read=False)
-            except CardTaskError:
-                errors.append("歌词卡看视频任务报告响应未确认，未重试")
+            except CardTaskError as exc:
+                errors.append(f"歌词卡看视频任务报告响应未确认，未重试：{exc}")
                 report_failed = True
-            try:
-                rows = _tasks(client, pool)
-            except CardTaskError:
-                errors.append("歌词卡看视频任务已尝试报告，服务器进度回读未确认")
-                verified = False
                 stop_all = True
-                break
-            now = _matching(rows, identity)
-            if (now is None or type(now.get("TaskType")) is not int
-                    or now["TaskType"] != 2
-                    or type(now.get("TotalTimes")) is not int
-                    or now["TotalTimes"] != expected_total
-                    or type(now.get("AchievedTimes")) is not int
-                    or now.get("ExtInfoStr") != expected_proof):
-                errors.append("歌词卡看视频任务已尝试报告，同一任务进度尚未确认")
-                verified = False
-                stop_all = True
-                break
-            if now["AchievedTimes"] <= previous:
-                # 服务端已明确返回零增长；不重复发送同一条件上报。
+            now = None
+            for read_index in range(len(_AD_PROGRESS_READ_DELAYS) + 1):
+                if read_index:
+                    time.sleep(_AD_PROGRESS_READ_DELAYS[read_index - 1])
+                try:
+                    rows = _tasks(client, pool)
+                except CardTaskError:
+                    errors.append("歌词卡看视频任务已尝试报告，服务器进度回读未确认")
+                    verified = False
+                    stop_all = True
+                    break
+                now = _matching(rows, identity)
+                if (now is None or type(now.get("TaskType")) is not int
+                        or now["TaskType"] != 2
+                        or type(now.get("TotalTimes")) is not int
+                        or now["TotalTimes"] != expected_total
+                        or type(now.get("AchievedTimes")) is not int
+                        or not previous <= now["AchievedTimes"] <= expected_total
+                        or now.get("ExtInfoStr") != expected_proof):
+                    errors.append("歌词卡看视频任务已尝试报告，同一任务进度尚未确认")
+                    verified = False
+                    stop_all = True
+                    break
+                if now["AchievedTimes"] > previous:
+                    advanced += now["AchievedTimes"] - previous
+                    break
+            if not verified:
                 break
             if _ad_done(now):
                 completed_ids.add(identity)
                 break
             if report_failed:
+                break
+            if now["AchievedTimes"] == previous:
+                stop_reason = "延迟复查后服务端进度仍未增长，已停止继续上报，请稍后在官方任务页核对"
+                stop_all = True
                 break
 
     progress = []
@@ -374,11 +398,15 @@ def complete_free_card_ad_reports(client, pool_id):
                    f"{'、'.join(progress) or '0/0'}")
     else:
         message = (f"歌词卡看视频任务尝试上报 {attempted} 次，服务器确认完成 "
-                   f"{len(completed_ids)} 项，当前进度 {'、'.join(progress) or '0/0'}")
+                   f"{len(completed_ids)} 项、进度增加 {advanced} 次，"
+                   f"当前进度 {'、'.join(progress) or '0/0'}")
+    if stop_reason:
+        message += "；" + stop_reason
     if errors:
         message += "；" + "；".join(errors)
     return {"ok": not errors and verified, "attempted": attempted,
-            "done": len(completed_ids), "pending": pending,
+            "done": len(completed_ids), "pending": pending, "advanced": advanced,
+            "stop_reason": stop_reason,
             "errors": errors, "verified": verified, "changed": attempted > 0,
             "balance_before": before, "balance_after": balance_after,
             "msg": message}

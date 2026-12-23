@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import random
 import time
-from urllib.parse import urlparse
 
 import requests
 import urllib3

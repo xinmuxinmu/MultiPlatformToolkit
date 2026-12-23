@@ -9,10 +9,9 @@ before anything is saved. No credential value is returned to callers.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess

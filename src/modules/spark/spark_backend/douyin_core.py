@@ -12,9 +12,11 @@ Douyin 类继承 StickerMixin 获得表情包相关方法，
 3. 抖音前端用 React，行元素没有可用的 id 属性，隐藏 ID 只能从
    __reactFiber$ 的 memoizedProps 里读，因此行数据统一由 JS 一次性取回。
 """
+import json
 import time
 import random
 import threading
+import uuid
 from urllib.parse import urlparse
 
 from selenium.webdriver.common.by import By
@@ -31,6 +33,107 @@ CHAT_PATH = '/chat'
 # 会话行：抖音自己打的 data-e2e 标记，比 class 稳定
 ROW_SELECTOR = '[data-e2e="conversation-item"]'
 LIST_WRAPPER_SELECTOR = '[class*="conversationConversationListwrapper"]'
+
+# 只观察本次网页操作的发送回执；不添加请求，也不读取 Cookie。
+_SEND_RECEIPT_START_JS = r'''
+    var token = arguments[0];
+    if (window.__sparkSendReceipt) return false;
+    var state = {token: token, records: []};
+    var originalFetch = window.fetch;
+    var proto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+    var originalOpen = proto && proto.open, originalSend = proto && proto.send;
+    var urls = new WeakMap();
+    function isSend(url) {
+        try {
+            var parsed = new URL(String(url), window.location.href);
+            return parsed.hostname === 'imapi.douyin.com' &&
+                   parsed.pathname === '/v1/message/send';
+        } catch (_) { return false; }
+    }
+    function bytes(value) {
+        try {
+            if (value instanceof ArrayBuffer) return Promise.resolve(value.slice(0));
+            if (ArrayBuffer.isView(value)) return Promise.resolve(
+                value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+            if (typeof Blob !== 'undefined' && value instanceof Blob) return Promise.resolve(
+                value.arrayBuffer()).catch(function() { return null; });
+            if (typeof value === 'string') return Promise.resolve(new TextEncoder().encode(value).buffer);
+        } catch (_) {}
+        return Promise.resolve(null);
+    }
+    function record(request, response, status) {
+        Promise.all([request, response]).then(function(values) {
+            if (!values[0] || !values[1] || values[0].byteLength > 1048576 ||
+                    values[1].byteLength > 1048576 || state.records.length >= 10) return;
+            state.records.push({request: Array.from(new Uint8Array(values[0])),
+                response: Array.from(new Uint8Array(values[1])), status: status});
+        }).catch(function() {});
+    }
+    var wrappedFetch = function(input, init) {
+        var request = null, observe = false;
+        try {
+            observe = isSend(input && input.url || input);
+            if (observe) {
+                request = init && init.body != null ? bytes(init.body) :
+                    input && typeof input.clone === 'function' ? input.clone().arrayBuffer() : bytes(null);
+                request = Promise.resolve(request).catch(function() { return null; });
+            }
+        } catch (_) { observe = false; }
+        var result = originalFetch.apply(this, arguments);
+        try {
+            if (observe) result.then(function(response) {
+                try { record(request, response.clone().arrayBuffer(), response.status); } catch (_) {}
+            }).catch(function() {});
+        } catch (_) {}
+        return result;
+    };
+    var wrappedOpen = function(method, url) {
+        try { urls.set(this, url); } catch (_) {}
+        return originalOpen.apply(this, arguments);
+    };
+    var wrappedSend = function(body) {
+        try {
+            if (isSend(urls.get(this))) {
+                var xhr = this, request = bytes(body);
+                this.addEventListener('loadend', function() {
+                    try {
+                        var response = xhr.responseType === 'json' ?
+                            JSON.stringify(xhr.response) : xhr.response;
+                        record(request, bytes(response), xhr.status);
+                    } catch (_) {}
+                }, {once: true});
+            }
+        } catch (_) {}
+        return originalSend.apply(this, arguments);
+    };
+    state.stop = function() {
+        try { if (window.fetch === wrappedFetch) window.fetch = originalFetch; } catch (_) {}
+        try { if (proto && proto.open === wrappedOpen) proto.open = originalOpen; } catch (_) {}
+        try { if (proto && proto.send === wrappedSend) proto.send = originalSend; } catch (_) {}
+        try { if (window.__sparkSendReceipt === state) delete window.__sparkSendReceipt; } catch (_) {}
+    };
+    try {
+        if (typeof originalFetch === 'function') window.fetch = wrappedFetch;
+        if (proto) { proto.open = wrappedOpen; proto.send = wrappedSend; }
+        if (window.fetch !== wrappedFetch && (!proto || proto.send !== wrappedSend)) {
+            state.stop();
+            return false;
+        }
+        window.__sparkSendReceipt = state;
+        return true;
+    } catch (_) { state.stop(); return false; }
+'''
+
+_SEND_RECEIPT_READ_JS = r'''
+    var state = window.__sparkSendReceipt;
+    if (!state || state.token !== arguments[0]) return [];
+    return state.records.splice(0);
+'''
+
+_SEND_RECEIPT_STOP_JS = r'''
+    var state = window.__sparkSendReceipt;
+    if (state && state.token === arguments[0]) state.stop();
+'''
 
 class Douyin(StickerMixin):
     # 滚动容器探测：抖音好友列表是虚拟滚动，只有视口内的行在 DOM 里，
@@ -482,10 +585,8 @@ class Douyin(StickerMixin):
                     return row
             return None
         raw_name = self.friend_raw_names.get(name, name)
-        for row in rows:
-            if (row.get('name') or '').strip() == raw_name:
-                return row
-        return None
+        matches = [row for row in rows if (row.get('name') or '').strip() == raw_name]
+        return matches[0] if len(matches) == 1 else None
 
     def _scroll_find_row(self, name, target_id=''):
         """逐屏滚动查找目标行，返回行数据；找不到返回 None"""
@@ -582,9 +683,11 @@ class Douyin(StickerMixin):
         if not target_id and row_id:
             target_id = row_id
             self.friend_ids[name] = row_id
+        if not target_id:
+            return False, '无法确认好友会话标识，请刷新好友列表后再发送'
 
         # 已经打开的就是目标会话，直接复用（省一次点击）
-        if hit.get('active') and (not target_id or row_id == target_id):
+        if hit.get('active') and row_id == target_id:
             return True, None
 
         clicked = False
@@ -607,10 +710,15 @@ class Douyin(StickerMixin):
 
         time.sleep(random.uniform(1.0, 1.8))
 
-        current_id = self._current_conversation_id()
-        if target_id and current_id and current_id != target_id:
+        current_id = ''
+        for _ in range(8):
+            current_id = self._current_conversation_id()
+            if current_id == target_id:
+                return True, None
+            time.sleep(0.25)
+        if current_id:
             return False, f'打开的会话与目标不一致（{name}），已中止以免发错人'
-        return True, None
+        return False, f'无法确认当前打开的会话（{name}），消息未发送'
 
     # ==================== 对外方法 ====================
 
@@ -728,7 +836,42 @@ class Douyin(StickerMixin):
         try:
             return (editor.text or '').replace('\u200b', '').strip()
         except Exception:
-            return ''
+            return None
+
+    def _browser_send_receipt(self, token, message):
+        """只接受本次实际请求对应的服务端消息回执，输入框状态不作为依据。"""
+        from spark_backend import http_im
+
+        records = self.driver.execute_script(_SEND_RECEIPT_READ_JS, token)
+        for record in records if isinstance(records, list) else []:
+            try:
+                # 请求体由网页 IM SDK 生成；用文本和客户端消息 ID 关联回执。
+                top = {fn: value for fn, wt, value in
+                       http_im._parse_fields(bytes(record['request']))}
+                if top.get(1) != 100:
+                    continue
+                body = {fn: value for fn, wt, value in http_im._parse_fields(top[8])}
+                sent = {fn: value for fn, wt, value in http_im._parse_fields(body[100])}
+                content = json.loads(sent[4].decode('utf-8'))
+                cmid = sent[8].decode('utf-8')
+                if content.get('text') != message or not cmid:
+                    continue
+                raw = bytes(record['response'])
+                if record.get('status') != 200:
+                    ok, msg, code = False, (
+                        f'发送结果未确认：浏览器请求返回 HTTP {record.get("status")}，请检查聊天记录'), None
+                else:
+                    ok, msg, code = http_im.parse_send_response(
+                        raw, expected_client_message_id=cmid)
+                from spark_backend import runtime
+                http_im._record_send_response(
+                    raw, account_id=runtime.browser_account_id or runtime.active_account_id,
+                    client_message_id=cmid, http_status=record.get('status'),
+                    ok=ok, result_code=code, channel='browser')
+                return TrueString(ok, msg)
+            except (KeyError, TypeError, ValueError, UnicodeError, IndexError):
+                continue
+        return None
 
     def Send_Frinder(self, name: str, text: str, sec_uid: str = '', on_stage=None):
         """给好友发文本：先按隐藏ID打开会话并校验，再输入发送
@@ -753,6 +896,8 @@ class Douyin(StickerMixin):
             ok, err = self._open_friend(name, sec_uid)
             if not ok:
                 return TrueString(False, err)
+            receipt_token = None
+            submitted = False
             try:
                 editor = self._find_editor()
                 if editor is None:
@@ -768,17 +913,31 @@ class Douyin(StickerMixin):
                 _stage('正在输入并发送')
                 editor.send_keys(message)
                 time.sleep(random.uniform(0.3, 0.6))
+                if self._editor_text(editor) != message:
+                    return TrueString(False, '无法确认消息输入内容，消息未提交')
+                receipt_token = uuid.uuid4().hex
+                if self.driver.execute_script(_SEND_RECEIPT_START_JS, receipt_token) is not True:
+                    return TrueString(False, '无法观察浏览器发送回执，消息未提交')
                 _stage('等待发送确认')
+                submitted = True
                 editor.send_keys(Keys.ENTER)
 
-                # 发送成功与否：输入框被清空即视为已提交
-                for _ in range(12):
+                for _ in range(32):
                     time.sleep(0.25)
-                    if not self._editor_text(editor):
-                        return TrueString(True, None)
-                return TrueString(False, '消息未发出（输入框仍有内容，可能被风控或快捷键失效）')
+                    result = self._browser_send_receipt(receipt_token, message)
+                    if result is not None:
+                        return result
+                return TrueString(False, '发送结果未确认：未取得对应消息的服务端回执，请检查聊天记录')
             except Exception as exc:
+                if submitted:
+                    return TrueString(False, f'发送结果未确认：{str(exc)[:80]}，请检查聊天记录')
                 return TrueString(False, f'发送异常: {str(exc)[:80]}')
+            finally:
+                if receipt_token:
+                    try:
+                        self.driver.execute_script(_SEND_RECEIPT_STOP_JS, receipt_token)
+                    except Exception:
+                        pass
 
     def Open_Chat(self, name: str, sec_uid: str = ''):
         """点击好友进入对话窗口（按隐藏ID定位，支持滚动查找）"""

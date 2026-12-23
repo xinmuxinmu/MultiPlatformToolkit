@@ -68,8 +68,8 @@ QR_PLATFORMS = {
         "clientver": 12510,
         "button": "扫码登录（酷狗概念版提现）",
         "title": "酷狗概念版提现扫码登录",
-        "hint": "支持快捷扫码：用酷狗概念版 App 扫码确认后自动校验提现登录态并写入 token / userid；提现还需要 openid，已配置账号的 openid 会自动保留。",
-        "tip": "用酷狗概念版 App 扫码，并在手机上确认登录。扫码会校验 iOS 提现登录态并写入 token / userid；openid 仍需在 App 完成微信授权后填到配置里（同账号已填的 openid 会保留）。",
+        "hint": "扫码后自动保存登录态及接口返回的微信授权；缺少 openid 时，在下方「微信授权」单独补填即可。",
+        "tip": "用酷狗概念版 App 扫码并确认。若接口未返回微信 openid，请先在 App 提现页完成微信授权，再在「微信授权」填写 userid#openid，无需重填 token。",
     },
 }
 
@@ -275,7 +275,7 @@ def qr_poll(platform: str, key: str) -> dict:
         if not token or not userid:
             return {"stage": "error", "msg": "扫码已确认，但接口没返回 token / userid，请点「换一张」重新扫码"}
         if platform == "kugou_withdraw":
-            return _finish_kugou_withdraw_login(token, userid)
+            return _finish_kugou_withdraw_login(token, userid, body)
         remark = _save_kugou_account(platform, token, userid)
         return {"stage": "success", "userid": userid, "name": remark,
                 "msg": f"登录成功，已把账号「{remark}」写入配置"}
@@ -326,17 +326,33 @@ def _nickname_from_profile(profile) -> str:
     return ""
 
 
-def _save_kugou_withdraw_account(token: str, userid: str, nickname: str = "") -> tuple[str, str]:
+def _openid_from_profile(profile) -> str:
+    if not isinstance(profile, dict):
+        return ""
+    for container in (profile, profile.get("account"), profile.get("userinfo"),
+                      profile.get("user_info"), profile.get("user"),
+                      profile.get("wechat"), profile.get("wechat_auth")):
+        if isinstance(container, dict):
+            value = container.get("openid")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _save_kugou_withdraw_account(token: str, userid: str, nickname: str = "",
+                               openid: str = "") -> tuple[str, str]:
     """把扫码得到的 token / userid 写成一行 `备注#token#userid#openid#nickname`。
 
-    同一 userid 已存在时原地更新并保留原有备注、openid、nickname（扫码拿不到微信 openid）。
+    同一 userid 已存在时原地更新；接口未返回授权时保留已有 openid。
     返回 (备注, openid)。
     """
     from . import core, kugou_withdraw
     with _lock:
-        raw = str(core.load_config("kugou_withdraw").get("accounts") or "")
+        config = core.load_config("kugou_withdraw")
+        raw = str(config.get("accounts") or "")
         remark = nickname or f"酷狗账号{userid}"
-        openid = ""
+        auth = kugou_withdraw.parse_wechat_auth(config.get("wechat_auth", "")).get(userid) or {}
+        openid = auth.get("openid") or openid
         nickname_out = nickname
         lines, replaced = [], False
         for line in raw.splitlines():
@@ -351,7 +367,7 @@ def _save_kugou_withdraw_account(token: str, userid: str, nickname: str = "") ->
                 old_nickname = (rest[5] if len(rest) > 5 else "") if is_old_format else (
                     rest[2] if len(rest) > 2 else "")
                 remark = old_remark
-                openid = old_openid
+                openid = openid or old_openid
                 nickname_out = nickname or old_nickname
                 if not replaced:
                     lines.append(f"{remark}#{token}#{userid}#{openid}#{nickname_out}")
@@ -365,20 +381,22 @@ def _save_kugou_withdraw_account(token: str, userid: str, nickname: str = "") ->
     return remark, openid
 
 
-def _finish_kugou_withdraw_login(token: str, userid: str) -> dict:
+def _finish_kugou_withdraw_login(token: str, userid: str, qr_profile=None) -> dict:
     from . import kugou_withdraw
     ok, error, profile = kugou_withdraw.probe_token(token, userid)
     if not ok:
         return {"stage": "error",
                 "msg": f"扫码已确认，但提现登录态校验没通过：{error or '未知原因'}，请点「换一张」重试"}
-    nickname = _nickname_from_profile(profile)
-    remark, openid = _save_kugou_withdraw_account(token, userid, nickname)
+    nickname = _nickname_from_profile(profile) or _nickname_from_profile(qr_profile)
+    openid = _openid_from_profile(qr_profile) or _openid_from_profile(profile)
+    remark, openid = _save_kugou_withdraw_account(token, userid, nickname, openid)
     if openid:
         msg = f"登录成功，已把账号「{remark}」写入配置"
     else:
         msg = (f"登录成功，已把账号「{remark}」的 token / userid 写入配置；提现还需要 openid，"
-               "请在酷狗概念版 App 完成微信授权后把 openid 补到该账号配置里")
-    return {"stage": "success", "userid": userid, "name": remark, "msg": msg}
+               f"请在 App 提现页完成微信授权，再在「微信授权」填写 {userid}#openid")
+    return {"stage": "success", "userid": userid, "name": remark,
+            "has_openid": bool(openid), "msg": msg}
 
 
 # ---------------------------------------------------------------- 网易云 浏览器快捷登录

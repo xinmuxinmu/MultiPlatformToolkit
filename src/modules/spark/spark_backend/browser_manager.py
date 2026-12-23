@@ -246,6 +246,7 @@ def check_driver():
         runtime.init = False
         runtime.driver = None
         runtime.douyin = None
+        runtime.browser_account_id = None
         runtime.Login_is_bool = False
         runtime.login_pending = None
         runtime._user_cache['nickname'] = ''

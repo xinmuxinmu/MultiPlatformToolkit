@@ -394,6 +394,11 @@ class FakeAdClient:
 
 
 class CardAdReportTests(unittest.TestCase):
+    def setUp(self):
+        sleep_patch = patch.object(card.time, "sleep")
+        self.sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+
     def test_type2_reports_until_server_confirms_full_progress(self):
         client = FakeAdClient()
         result = card.complete_free_card_ad_reports(client, POOL)
@@ -405,6 +410,9 @@ class CardAdReportTests(unittest.TestCase):
         self.assertEqual(len(client.reports()), 3)
         self.assertEqual(result["balance_before"], 28)
         self.assertEqual(result["balance_after"], 31)
+        self.assertEqual(result["advanced"], 3)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list],
+                         [card._AD_REPORT_INTERVAL] * 2)
         self.assertNotIn("PRIVATE", repr(result))
         again = card.complete_free_card_ad_reports(client, POOL)
         self.assertEqual((again["attempted"], again["done"]), (0, 0))
@@ -417,6 +425,94 @@ class CardAdReportTests(unittest.TestCase):
                          (1, 0, 1))
         self.assertEqual(len(client.reports()), 1)
         self.assertTrue(result["verified"])
+        self.assertEqual(result["advanced"], 0)
+        self.assertIn("进度仍未增长", result["stop_reason"])
+        self.assertEqual(len([c for c in client.calls if c[1] == "GetTaskList"]), 4)
+
+    def test_delayed_progress_is_confirmed_by_reads_without_resubmitting(self):
+        client = FakeAdClient([ad_task(TotalTimes=1)])
+        original_call = client._medal_call
+        stale_rows, remaining = [], 0
+
+        def delayed_call(module, method, param):
+            nonlocal stale_rows, remaining
+            if method == "CgiTaskReport":
+                stale_rows, remaining = deepcopy(client.rows), 2
+            result = original_call(module, method, param)
+            if method == "GetTaskList" and remaining:
+                remaining -= 1
+                return 0, {"Svip": False, "TaskList": deepcopy(stale_rows)}
+            return result
+
+        client._medal_call = delayed_call
+        result = card.complete_free_card_ad_reports(client, POOL)
+        self.assertEqual((result["attempted"], result["done"], result["pending"]),
+                         (1, 1, 0))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["advanced"], 1)
+        self.assertEqual(len(client.reports()), 1)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list],
+                         list(card._AD_PROGRESS_READ_DELAYS))
+
+    def test_partial_progress_reports_increment_and_why_processing_stopped(self):
+        class PartialClient(FakeAdClient):
+            def _medal_call(self, module, method, param):
+                if method == "CgiTaskReport":
+                    self.confirm = not self.reports()
+                return super()._medal_call(module, method, param)
+
+        client = PartialClient([ad_task(TotalTimes=8)])
+        result = card.complete_free_card_ad_reports(client, POOL)
+        self.assertEqual((result["attempted"], result["done"], result["pending"]),
+                         (2, 0, 1))
+        self.assertEqual(result["advanced"], 1)
+        self.assertIn("进度增加 1 次", result["msg"])
+        self.assertIn("1/8", result["msg"])
+        self.assertIn("已停止继续上报", result["msg"])
+        self.assertEqual(len(client.reports()), 2)
+        self.assertEqual(result["balance_after"], 29)
+
+    def test_unconfirmed_task_stops_other_reports_in_this_run(self):
+        second = ad_task(TaskID=18, UniqueID="second", ExtInfoStr="second-proof")
+        for rejected in (False, True):
+            client = FakeAdClient([ad_task(), second])
+            client.confirm = False
+            if rejected:
+                client.report_code = 20555
+            with self.subTest(rejected=rejected):
+                result = card.complete_free_card_ad_reports(client, POOL)
+            self.assertEqual(len(client.reports()), 1)
+            self.assertEqual(result["pending"], 1)
+            self.assertEqual(result["ok"], not rejected)
+
+    def test_failed_or_invalid_readback_does_not_repeat_write(self):
+        for mode in ("network", "identity", "overflow", "rollback"):
+            client = FakeAdClient([ad_task(AchievedTimes=1)])
+            original_call = client._medal_call
+
+            def broken_call(module, method, param):
+                result = original_call(module, method, param)
+                if method == "GetTaskList" and client.reports():
+                    if mode == "network":
+                        raise RuntimeError("PRIVATE-COOKIE")
+                    row = result[1]["TaskList"][0]
+                    if mode == "identity":
+                        row["UniqueID"] = "changed"
+                    elif mode == "overflow":
+                        row["AchievedTimes"] = 99
+                    else:
+                        row["AchievedTimes"] = 0
+                return result
+
+            client._medal_call = broken_call
+            with self.subTest(mode=mode):
+                result = card.complete_free_card_ad_reports(client, POOL)
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["verified"])
+            self.assertEqual(result["advanced"], 0)
+            self.assertEqual((result["done"], result["pending"]), (0, 1))
+            self.assertEqual(len(client.reports()), 1)
+            self.assertNotIn("PRIVATE", repr(result))
 
     def test_type2_rejected_report_records_failure_and_does_not_retry(self):
         client = FakeAdClient(); client.report_code = 20555
@@ -424,6 +520,7 @@ class CardAdReportTests(unittest.TestCase):
         self.assertEqual((result["attempted"], result["done"]), (1, 0))
         self.assertFalse(result["ok"])
         self.assertEqual(len(client.reports()), 1)
+        self.assertIn("20555", result["msg"])
         self.assertNotIn("PRIVATE", repr(result))
 
     def test_type2_ignores_other_types_and_duplicate_proofs_stop_before_write(self):

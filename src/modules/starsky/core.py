@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-import json
 import os
 from pathlib import Path
 import re

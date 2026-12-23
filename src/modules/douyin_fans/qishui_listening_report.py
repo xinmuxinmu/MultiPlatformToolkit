@@ -13,7 +13,7 @@ retried into a second attempt for the same session.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 import os
 import re
 import tempfile

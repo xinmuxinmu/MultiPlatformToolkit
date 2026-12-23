@@ -226,6 +226,9 @@ class SparkPage(QWidget):
         self._batch_busy = False
         self._browser_busy = False
         self._send_running = False
+        self._risk_paused = None
+        self._risk_loading = False
+        self._risk_resuming = False
         self._active_account_id = None
         self._accounts_state_loaded = False
         self._tasks_state_loaded = False
@@ -253,6 +256,14 @@ class SparkPage(QWidget):
         account_box.box.addLayout(account_row)
         self.status = _label("选择账号后登录，再添加每日消息任务。")
         account_box.box.addWidget(self.status)
+        risk_row = QHBoxLayout()
+        self.risk_status = _label("自动任务暂停状态尚未读取。")
+        self.risk_status.setTextFormat(Qt.TextFormat.PlainText)
+        risk_row.addWidget(self.risk_status, 1)
+        self.resume_button = _button("恢复自动任务", self.resume_risk, risk_row)
+        self.resume_button.setEnabled(False)
+        self.resume_button.setToolTip("清除暂停和连续失败计数，定时任务按原计划运行；本次未执行项不会自动补发。")
+        account_box.box.addLayout(risk_row)
         layout.addWidget(account_box)
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.content_splitter.setChildrenCollapsible(False)
@@ -399,6 +410,67 @@ class SparkPage(QWidget):
     def refresh(self):
         self.api.get("/spark/Api/Account/List", self._accounts_loaded)
         self.refresh_tasks()
+        self.refresh_risk_status()
+
+    def _update_risk_controls(self):
+        self.resume_button.setEnabled(self._risk_paused is True and not (
+            self._risk_loading or self._risk_resuming or self._browser_busy
+            or self._batch_busy or self._send_running))
+
+    def refresh_risk_status(self):
+        if self._risk_loading or self._risk_resuming:
+            return
+        self._risk_loading = True
+        self._update_risk_controls()
+        self.api.get("/spark/Api/GetRiskStatus", self._risk_loaded, quiet=True,
+                     error=self._risk_load_error, done=self._risk_load_finished)
+
+    def _risk_load_finished(self):
+        self._risk_loading = False
+        self._update_risk_controls()
+
+    def _risk_loaded(self, data):
+        value = _payload(data)
+        if not isinstance(value, dict) or not isinstance(value.get("paused"), bool):
+            self._risk_load_error("暂停状态响应格式无效")
+            return
+        self._risk_paused = value["paused"]
+        if self._risk_paused:
+            reason = str(value.get("pause_reason") or value.get("last_error") or "连续发送失败")
+            self.risk_status.setText("自动任务已暂停：" + reason
+                                     + "\n恢复后定时任务按原计划运行；本次未执行项不会自动补发。")
+        else:
+            self.risk_status.setText("自动任务未暂停。")
+        self._update_risk_controls()
+
+    def _risk_load_error(self, message):
+        self._risk_paused = None
+        self.risk_status.setText(f"无法读取自动任务暂停状态：{message}")
+        self._update_risk_controls()
+
+    def resume_risk(self):
+        self._update_risk_controls()
+        if not self.resume_button.isEnabled():
+            return
+        self._risk_resuming = True
+        self._update_risk_controls()
+        self.risk_status.setText("正在恢复自动任务…")
+        self.api.post("/spark/Api/ResumeRisk", self._risk_resumed,
+                      error=self._risk_resume_error, done=self._risk_resume_finished)
+
+    def _risk_resumed(self, data):
+        self._risk_paused = False
+        self._risk_resuming = False
+        self._show({"data": "自动任务已恢复，定时任务按原计划运行；本次未执行项不会自动补发。"})
+        self.risk_status.setText("自动任务已恢复，正在确认暂停状态…")
+        self.refresh_risk_status()
+
+    def _risk_resume_error(self, message):
+        self.risk_status.setText(f"恢复自动任务失败：{message}")
+
+    def _risk_resume_finished(self):
+        self._risk_resuming = False
+        self._update_risk_controls()
 
     def _accounts_loaded(self, data):
         value = _payload(data)
@@ -452,6 +524,7 @@ class SparkPage(QWidget):
         for button in (self.init_button, self.login_button, self.switch_button):
             button.setEnabled(not busy)
         self.accounts.setEnabled(not busy and self.accounts.count() > 0)
+        self._update_risk_controls()
 
     def _browser_error(self, message):
         self._login_pending = False
@@ -710,6 +783,7 @@ class SparkPage(QWidget):
         self._set_browser_busy(self._browser_busy)
         self._update_task_selection()
         self._show({"data": str(message)})
+        self.refresh_risk_status()
 
     def _batch_started(self, data):
         self._send_running = True
@@ -730,6 +804,7 @@ class SparkPage(QWidget):
             self._update_task_selection()
             if was_running and not self._send_running:
                 self.refresh_tasks()
+                self.refresh_risk_status()
         self.result.show_data(data)
 
     def delete_task(self):
@@ -793,6 +868,7 @@ class SparkPage(QWidget):
         # 这里只读任务进度；不刷新好友，不启动浏览器，不触发发送。
         self.api.get("/spark/Time/progress", self._progress_loaded, quiet=True,
                      done=lambda: setattr(self, "_polling", False))
+        self.refresh_risk_status()
         if self._login_pending:
             self.api.get("/spark/Api/Account/LoginState", self._login_loaded, quiet=True)
 

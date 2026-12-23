@@ -190,6 +190,47 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(out["auto"], 0)
         self.assertEqual(len(out["failed"]), 1)
         self.assertIn("20555", out["failed"][0])
+        self.assertIn("核对任务前置条件", out["failed"][0])
+        self.assertNotIn("观看对应视频", out["failed"][0])
+
+    def test_rejected_conditions_keep_failure_counts_and_offer_task_specific_steps(self):
+        cases = [
+            ("watch_ads_new", 20555, "观看对应视频"),
+            ("watch_ads_blind_box_singer", 20555, "观看对应视频"),
+            ("second_click_ads_singer", 20555, "观看对应视频"),
+            ("listen_song", 10014, "对应歌曲收听"),
+            ("mp_reward_light", 10014, "歌曲推广"),
+            ("ai_sing_singer", 10014, "演唱应援"),
+        ]
+        for kind, code, hint in cases:
+            with self.subTest(kind=kind):
+                before = task(kind, TotalTimes=3)
+                client = client_for([before])
+                client.report_task.return_value = (False, code)
+                out = core.complete_medal_tasks(client, "1")
+                client.report_task.assert_called_once_with("1", before)
+                self.assertEqual((out["auto"], out["fail"], out["skipped"]), (0, 1, 0))
+                self.assertEqual(out["pending"], [before["Title"]])
+                self.assertFalse(out["tasks"][0]["done"])
+                self.assertIn(f"code={code}", out["failed"][0])
+                self.assertIn(hint, out["failed"][0])
+
+    def test_unknown_report_code_keeps_the_original_error(self):
+        before = task("watch_ads_new")
+        client = client_for([before])
+        client.report_task.return_value = (False, 12345)
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual(out["failed"], ["免费任务（上报被拒绝（code=12345））"])
+
+    def test_rejected_report_can_only_be_counted_done_after_server_confirmation(self):
+        before = task("listen_song")
+        after = {**before, "Status": 2, "AchievedTimes": 1}
+        client = client_for([before], [after])
+        client.report_task.return_value = (False, 10014)
+        out = core.complete_medal_tasks(client, "1")
+        self.assertEqual((out["auto"], out["fail"]), (1, 0))
+        self.assertEqual(out["failed"], [])
+        self.assertTrue(out["tasks"][0]["done"])
 
     def test_super_box_only_task_is_paid_not_manual(self):
         task_row = task("watch_ads_spbox_singer", SuperBoxOnly=True)
@@ -221,6 +262,49 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(out["auto"], 0)
         self.assertEqual(len(out["failed"]), 1)
         self.assertIn("20555", out["failed"][0])
+        self.assertIn("观看对应视频", out["failed"][0])
+
+    def test_extra_tasks_respect_selected_types(self):
+        extra = task("watch_ads_lottery", TaskID="lottery-task")
+        client = Mock()
+        client.task_list.return_value = [task("sign_in")]
+        client.extra_tasks.return_value = [extra]
+        out = core.complete_medal_tasks(client, "1", selected=["listen_song"])
+        client.report_share.assert_not_called()
+        client.report_extra_task.assert_not_called()
+        self.assertEqual((out["auto"], out["fail"]), (0, 0))
+
+    def test_extra_tasks_skip_paid_hidden_or_unavailable_conditions(self):
+        cases = [
+            ({"SuperBoxOnly": True}, "paid"),
+            ({"Title": "开通超级会员领取奖励"}, "paid"),
+            ({"Status": 3}, "unavailable"),
+            ({"Status": 4}, "unavailable"),
+            ({"BtnState": 1}, "unavailable"),
+        ]
+        for values, bucket in cases:
+            with self.subTest(values=values):
+                extra = task("watch_ads_lottery", TaskID="lottery-task", **values)
+                client = Mock()
+                client.task_list.return_value = [task("sign_in")]
+                client.extra_tasks.return_value = [extra]
+                out = core.complete_medal_tasks(client, "1")
+                client.report_share.assert_not_called()
+                client.report_extra_task.assert_not_called()
+                self.assertEqual((out["auto"], out["fail"]), (0, 0))
+                self.assertEqual(len(out[bucket]), 1)
+
+    def test_extra_task_stops_when_next_step_becomes_unavailable(self):
+        before = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=3)
+        unavailable = {**before, "AchievedTimes": 1, "BtnState": 1}
+        client = Mock()
+        client.task_list.return_value = [task("sign_in")]
+        client.report_share.return_value = (True, 0)
+        client.extra_tasks.side_effect = [[before], [unavailable], [unavailable]]
+        out = core.complete_medal_tasks(client, "1")
+        client.report_share.assert_called_once_with("1", before)
+        self.assertEqual((out["auto"], out["fail"]), (0, 0))
+        self.assertIn("当前进度 1/3", out["action_messages"][0])
 
     def test_extra_ad_task_only_counts_after_server_readback(self):
         before = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=1)
@@ -535,6 +619,37 @@ class DrawCardTests(unittest.TestCase):
 
 
 class ConfigAndDispatchTests(unittest.TestCase):
+    def test_medal_results_preserve_every_detail_beyond_the_first_six(self):
+        categories = {
+            "remaining": ("info", "已选任务未完成"),
+            "failed": ("warn", "处理失败"),
+            "pending": ("info", "已处理但任务尚未完成"),
+            "manual": ("info", "需要手动完成"),
+            "paid": ("info", "付费任务已跳过"),
+            "unavailable": ("info", "任务暂未开放"),
+        }
+        details = {key: [f"{key}-任务-{index}" for index in range(15)]
+                   for key in categories}
+        result = {"total": 30, "done": 0, "auto": 0, "skipped": 15,
+                  "unfinished": 30, "unselected": 0, "fail": 15,
+                  "verify_error": "", "tasks": [], "card_pools": [], **details}
+        client = Mock()
+        client.medals.return_value = [{"id": "one", "name": "测试歌手"}]
+        client.medal_status.return_value = {"signed": True}
+        job = core.Task()
+        with patch.object(core, "MusicClient", return_value=client), \
+                patch.object(core, "load_state", return_value={}), \
+                patch.object(core, "complete_medal_tasks", return_value=result):
+            summary = job._run_medals("offline")
+        messages = {row["m"]: row["l"] for row in job.logs}
+        for key, (level, label) in categories.items():
+            for detail in details[key]:
+                with self.subTest(category=key, detail=detail):
+                    self.assertEqual(messages[f"测试歌手：{label} {detail}"], level)
+        self.assertEqual(summary["fail"], 15)
+        self.assertEqual(summary["medals"][0]["task_failed"], details["failed"])
+        self.assertEqual(summary["medals"][0]["task_pending"], details["pending"])
+
     def test_card_signin_runs_alone_without_signing_unselected_medals(self):
         cfg = {**core.DEFAULT_MUSIC, "cookie": "uin=123; qqmusic_key=offline",
                "sign_enable": False, "medal_enable": False, "card_pool_enable": True,

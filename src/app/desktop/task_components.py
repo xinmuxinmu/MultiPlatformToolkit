@@ -19,7 +19,7 @@ NAMES = {"workbuddy_ai": "WorkBuddy AI", "qwen": "千问办公", "zhipu": "智�
          "weibo": "微博超话", "pojie": "吾爱破解", "tieba": "百度贴吧",
          "trae": "Trae CN", "qoder": "Qoder 国际版", "qoder_cn": "Qoder 国内版",
          "workbuddy": "WorkBuddy", "doubao": "豆包", "minimax": "MiniMax Code",
-         "dumate": "百度搭子", "lobster": "LobsterAI", "xingchi": "星驰API公益站"}
+         "dumate": "百度搭子", "lobster": "LobsterAI"}
 FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
                 "moneytree_enable": "摇钱树普通免费签到",
                 "medal_selected_ids": "勋章选择", "bili_chat_account": "复用的 B站账号",
@@ -257,9 +257,6 @@ def overview_data(prefix, state, summary=None):
         out["account"], out["login"], out["detail"] = "AI 平台账号", "在 AI 账号与反代中管理", "一键签到会逐个平台处理已启用的账号；首次使用可导入本机登录态，旧版签到配置仍可继续使用。"
         enabled = config.get("platforms") or {}
         out["metrics"] = [("启用平台", sum(bool(v) for v in enabled.values())), ("每日定时", (config.get("schedule") or {}).get("time") if (config.get("schedule") or {}).get("enabled") else "关闭")]
-        xingchi_accounts = state.get("xingchi_accounts") or []
-        if xingchi_accounts:
-            out["metrics"].append(("星驰账号", f"{sum(bool(account.get('enabled')) for account in xingchi_accounts)}/{len(xingchi_accounts)} 启用"))
         states = {"success": "已签到", "already": "今日已签", "failed": "执行失败", "skipped": "已跳过"}
         for platform in platforms:
             pid = platform["id"]
@@ -417,10 +414,6 @@ class TaskSettingsEditor(QWidget):
                 if secret(key):
                     widget.setEchoMode(QLineEdit.EchoMode.Password)
                     account_controls.append(widget)
-                if key == "xingchi_token":
-                    widget.setPlaceholderText("星驰网站登录后的 auth_token")
-                elif key == "xingchi_refresh_token":
-                    widget.setPlaceholderText("同一登录会话的 refresh_token，可选，用于自动续期")
                 widget.setClearButtonEnabled(True)
                 reader = widget.text
                 widget.textChanged.connect(lambda *_args: self.changed.emit())

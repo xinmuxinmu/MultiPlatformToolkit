@@ -170,23 +170,9 @@ CFG = {
     "loop_grace": 20,                       # 提现完成后再多等几秒才开始算下一次
 }
 
-ENV_NAME = "KG_IOS"
-PLATFORM = "ios"            # 平台标识：android / ios（决定指纹、clienttime 单位、请求头风格；自检脚本据此分支）
 RE_MID = re.compile(r"^[0-9A-Fa-f]{25,45}$")  # iOS mid=40位hex；安卓39位纯数字也在hex字符集内
 
 # 账号配置由界面字段 accounts 下发（兼容原脚本备注#token#userid#openid#nickname 的写法）
-DEFAULT_ACCOUNTS = [
-    {
-        "remark": "本地调试",
-        "token": "填写",
-        "userid": "填写",
-        "mid": "填写",
-        "dfid": "填写",
-        "devid": "填写",
-        "openid": "填写",
-        "nickname": "花开富贵",
-    },
-]
 
 SALT = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
 HOST = "gateway.kugou.com"
@@ -382,7 +368,17 @@ def derive_dfid(token):
     return "".join(pool[int(h[i * 2:i * 2 + 2], 16) % len(pool)] for i in range(24))
 
 
-def parse_accounts():
+def parse_wechat_auth(raw):
+    """单独补填微信授权，避免重新输入已保存的 token。"""
+    result = {}
+    for line in str(raw or "").splitlines():
+        parts = [part.strip() for part in line.split("#")]
+        if len(parts) in (2, 3) and parts[0] and parts[1]:
+            result[parts[0]] = {"openid": parts[1], "nickname": parts[2] if len(parts) == 3 else ""}
+    return result
+
+
+def parse_accounts(wechat_auth=""):
     """解析账号配置（每行一个：备注#token#userid#openid#nickname，
     也兼容带 mid/dfid/devid 的老格式，自动识别）。"""
     raw = (_RAW_ACCOUNTS or "").strip()
@@ -392,7 +388,6 @@ def parse_accounts():
         if not line or line.startswith("#"):
             continue
         parts = [x.strip() for x in line.split("#")]
-        parts = [x for x in parts if x]
         if len(parts) < 2:
             log(f"! 跳过格式错误的行: {line[:40]}...")
             continue
@@ -419,35 +414,13 @@ def parse_accounts():
         acc["dfid"] = acc["dfid"] or derive_dfid(acc["token"])
         acc["remark"] = acc["remark"] or acc["userid"]
         accounts.append(acc)
+    auth = parse_wechat_auth(wechat_auth)
+    for acc in accounts:
+        saved = auth.get(acc["userid"])
+        if saved:
+            acc["openid"] = saved["openid"]
+            acc["nickname"] = saved["nickname"] or acc["nickname"]
     return accounts
-
-
-def acquire_lock():
-    if not CFG.get("lock", True):
-        return True
-    try:
-        if os.path.exists(LOCK_FILE):
-            age = time.time() - os.path.getmtime(LOCK_FILE)
-            if age < LOCK_TTL:
-                return False
-            log(f"发现过期锁({int(age)}秒)，强制接管")
-    except OSError:
-        pass
-    try:
-        with open(LOCK_FILE, "w") as f:
-            f.write(str(int(time.time())))
-        return True
-    except OSError:
-        return True
-
-
-def release_lock():
-    if not CFG.get("lock", True):
-        return
-    try:
-        os.remove(LOCK_FILE)
-    except OSError:
-        pass
 
 
 # ============================================================================
@@ -964,15 +937,6 @@ def build_tiers(d, balance=None):
 
 def tier_plan(tiers):
     return " → ".join(f"{t['coins']}(≈{t['money']:.2f}元)" for t in tiers) or "(无)"
-
-
-def pick_tier(tiers):
-    """取当前该打的档位：队列本身已是金额降序，跳过已判定无货/已成功的"""
-    for t in tiers:
-        if t["dead"] or t["done"]:
-            continue
-        return t
-    return None
 
 
 def classify(res):
@@ -1740,89 +1704,6 @@ def do_withdraw_all(force=False):
 
 
 # ============================================================================
-#  --info
-# ============================================================================
-def show_info():
-    off, rtt, d = sync_server_time()
-    log_time_sync(off, rtt)
-    if d is None:
-        d = get_levels()
-    acc = get_account()
-    a = acc.get("account") or {}
-    log(f"  余额 : {a.get('balance_coins')} 金币  (≈ {float(a.get('cash') or 0):.2f} 元)")
-    within, why, open_ts = check_window(d)
-    log(f"  时段 : {why}")
-    lead = float(CFG.get("fire_lead_ms", 50)) / 1000.0
-    log(f"  下场 : {fmt_bj(open_ts, ms=False)} 开窗 → 第一枪 {fmt_bj(open_ts - lead)}"
-        f"（提前 {lead * 1000:.0f}ms），间隔 {float(CFG['request_interval']) * 1000:.0f}ms")
-    _spread = str(CFG.get("target_mode", "stick")).lower() == "spread"
-    _mode = "全档轮换(spread)" if _spread else \
-        f"死磕单档 {float(CFG.get('tier_stick_seconds', 1.2)):g}s"
-    _probe = float(CFG.get("probe_interval", 0) or 0)
-    _probe_txt = f"探针每 {_probe:g}s 重读档位快照" if _probe > 0 else "探针已关闭"
-    log(f"  开抢 : {lane_count()} 通道并发 / {_mode} / {_probe_txt}")
-    _v = CFG.get("volley") or []
-    _nl = max(1, lane_count())
-    _fill = bool(CFG.get("volley_fill_lanes", True))
-
-    def _wt(cl):
-        q = [int(c) for c in cl]
-        if _fill and len(q) < _nl:
-            q = q + [q[0]] * (_nl - len(q))
-        if len(set(q)) == 1:
-            return f"{q[0] / 10000:g}元 × {len(q)} 枪"
-        return "/".join(f"{c / 10000:g}元" for c in q)
-
-    if _v:
-        _rep = float(CFG.get("volley_repeat_ms", 0) or 0)
-        log("  齐射 : " + "；".join(f"T{float(o):+.0f}ms {_wt(cl)}" for o, cl in _v[:6])
-            + ("…" if len(_v) > 6 else "")
-            + f"（{_nl} 条通道同时开火）"
-            + (f"，每 {_rep:g}ms 重排" if _rep > 0 else ""))
-    else:
-        log(f"  齐射 : 已关闭（第一枪 = 开窗时刻 - {lead * 1000:.0f}ms）")
-    _only = CFG.get("only_levels") or []
-    if _only:
-        log(f"  锁定 : 只提 {'/'.join(f'{int(c) / 10000:g}元' for c in _only)}"
-            f"（only_levels，其余档位不碰）")
-    elif CFG.get("level_priority"):
-        log(f"  优先 : {' → '.join(f'{int(c) / 10000:g}元' for c in CFG['level_priority'])}"
-            f"（level_priority 指定）")
-    log(f"  今日 : 已提 {d.get('day_apply_count')}/{d.get('max_apply_count')} 次")
-    log("  档位 :（★=第一个要抢的，顺序即提交顺序；✗=余额不够）")
-    balance = None
-    try:
-        balance = get_balance()
-    except Exception:                     # noqa: BLE001
-        pass
-    queued = [int(x.get("coins") or 0)
-              for x in level_queue(d, balance)] if balance is not None else []
-    for x in (d.get("list") or []):
-        coins = int(x.get("coins") or 0)
-        if balance is not None and coins > balance:
-            mark = "✗"
-        else:
-            mark = "★" if queued and coins == queued[0] else " "
-        log(f"        {mark} {coins:>7} 金币 (≈ {coins / 10000:.2f} 元) "
-            f"{level_mark(x):<5} tag={x.get('tag', '')} level_id={x.get('level_id')}"
-            + (f"  ← 余额差 {coins - balance}" if balance is not None and coins > balance else ""))
-    log(f"  提交顺序: {' → '.join(str(c) for c in queued) if queued else '(无)'}")
-    log(f"  openid: {ACC.get('openid') or '(空)'} / nickname: {ACC.get('nickname') or '(空)'}")
-
-    if not ACC.get("openid"):
-        log("  ! 未配置 openid —— 提现会返回 20010 参数错误 - openid")
-
-
-# ============================================================================
-#  常驻 / 账号调度
-# ============================================================================
-def seconds_to_next_prep():
-    """距下一个「开窗前 pre_open_seconds」还有多少秒（--loop 用）"""
-    pre = max(0, int(CFG.get("pre_open_seconds", 0)))
-    return max(0, int(next_open_ts() - pre - srv_now()))
-
-
-# ============================================================================
 #  福利签到适配层
 # ============================================================================
 NAME = "酷狗概念版提现"
@@ -1831,6 +1712,7 @@ DESCRIPTION = "酷狗概念版 iOS 提现：定点守候开窗、多通道齐射
 ADS_REMOVED: list[str] = []
 NOTES = [
     "账号格式：备注#token#userid#openid#nickname（每行一个，iOS 抓包的 h5 开头 token）。",
+    "扫码登录与微信授权是两步：openid 可在下方「微信授权」单独补填，无需重填已保存的 token。",
     "提现窗口为每天 0/8/12/16/20 点（北京时间）；距开窗 ≤ 守候阈值时会在范围内静默等待再开抢。",
     "档位填金币数，逗号分隔：10000=1 元、5000=0.5 元、50000=5 元、100000=10 元；留空=全部档位。",
 ]
@@ -1838,6 +1720,9 @@ NOTES = [
 FIELDS = [
     {"key": "accounts", "label": "账号（每行一个：备注#token#userid#openid#nickname）", "type": "textarea", "secret": True,
      "default": "", "placeholder": "iPhone1#h5414...token#2608203848#openid#昵称"},
+    {"key": "wechat_auth", "label": "微信授权（每行：userid#openid#昵称，昵称可省略）", "type": "textarea", "secret": True,
+     "default": "", "placeholder": "678586400#微信授权返回的openid#昵称",
+     "help": "先在酷狗概念版 App 完成提现页微信授权，再填写授权返回的 openid；此处留空保存会保留已存授权。"},
     {"key": "only_levels", "label": "只抢这些档位（金币数，逗号分隔）", "type": "text", "default": "10000"},
     {"key": "lanes", "label": "并发通道数", "type": "int", "default": 3},
     {"key": "fire_lead_ms", "label": "提前开抢毫秒数", "type": "int", "default": 0},
@@ -1875,7 +1760,7 @@ def run(config, log):
     global _LOG, _RAW_ACCOUNTS, ACC
     _LOG = log
     _RAW_ACCOUNTS = config.get("accounts", "")
-    accounts = parse_accounts()
+    accounts = parse_accounts(config.get("wechat_auth", ""))
     if not accounts:
         return {"ok": False, "summary": "未配置账号", "error": "请填写酷狗概念版 iOS 账号（备注#token#userid#openid#nickname）", "accounts": []}
     _apply_config(config)
@@ -1885,8 +1770,10 @@ def run(config, log):
         ACC = acc
         log(f"━━━ 账号 [{acc['remark']}] userid={acc['userid']} ━━━")
         if not acc.get("openid"):
-            log("  ! 未配置 openid，跳过（需先在 App 完成微信授权拿到 openid）")
-            results.append({"name": acc["remark"], "ok": False, "error": "缺少 openid"})
+            message = (f"缺少微信 openid：请先在酷狗概念版 App 提现页完成微信授权，"
+                       f"再在「微信授权」填写 {acc['userid']}#openid（无需重填 token）")
+            log("  ! " + message)
+            results.append({"name": acc["remark"], "ok": False, "error": message})
             continue
         hit = {"success": False}
 
@@ -1917,7 +1804,7 @@ def status(config, log):
     global _LOG, _RAW_ACCOUNTS, ACC
     _LOG = log
     _RAW_ACCOUNTS = config.get("accounts", "")
-    accounts = parse_accounts()
+    accounts = parse_accounts(config.get("wechat_auth", ""))
     if not accounts:
         raise ValueError("未配置账号")
     rows = []
@@ -1929,6 +1816,7 @@ def status(config, log):
             a = info.get("account") or {}
             within, why, open_ts = check_window(d)
             rows.append({"name": acc["remark"], "ok": True,
+                         "has_openid": bool(acc.get("openid")),
                          "balance": int(a.get("balance_coins") or 0),
                          "cash": float(a.get("cash") or 0),
                          "within_window": bool(within), "window": str(why),

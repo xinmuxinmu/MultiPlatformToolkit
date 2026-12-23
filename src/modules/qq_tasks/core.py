@@ -87,7 +87,6 @@ EXTRA_API_TASK_TYPES = (
 REPORT_MAX_ROUNDS = 20
 SHARE_REPORT_INTERVAL = 1.6
 
-AUTO_MEDAL_TASK_TYPES = (*REPORT_TASK_TYPES, *REPORT_ONLY_TASK_TYPES, "medal_praised_singer")
 PAID_TYPE_RE = re.compile(
     r"(?:^buy_|^open_.*vip|supvip|supersubscr|super_subscr|paid|payment|"
     r"^mp_light_activity$|_light_activity_|^song_reward$|^gather_stars_|"
@@ -831,6 +830,26 @@ def _attempt_report_only(task: dict) -> bool:
         or typ == "ai_sing_singer")
 
 
+def _report_rejection(task: dict, code) -> str:
+    message = f"上报被拒绝（code={code}）"
+    if code not in (20555, 10014):
+        return message
+    # 错误码本身不能证明具体缺少哪项条件；按任务类型提供官方处理入口，
+    # 不把拒绝误报成网络故障，也不承诺重复上报可以完成任务。
+    typ = str(task.get("TaskType") or "").strip()
+    if "watch_ad" in typ or typ.startswith("second_click_ads"):
+        hint = "请在QQ音乐官方入口完整观看对应视频并确认奖励后刷新"
+    elif "listen" in typ or typ.startswith("song_listening"):
+        hint = "请在QQ音乐官方客户端完成对应歌曲收听后刷新"
+    elif typ.startswith("mp_reward_light"):
+        hint = "请在QQ音乐官方入口完成歌曲推广并确认记录后刷新"
+    elif typ == "ai_sing_singer":
+        hint = "请在QQ音乐官方入口完成演唱应援并确认作品后刷新"
+    else:
+        hint = "请在QQ音乐官方入口核对任务前置条件后刷新"
+    return f"{message}；{hint}"
+
+
 def _payment_destination(url: str) -> bool:
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
@@ -1023,7 +1042,7 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     else:
                         ok, code = client.report_task(medal_id, current)
                     if not ok:
-                        raise QQError(f"上报被拒绝（code={code}）")
+                        raise QQError(_report_rejection(current, code))
                     sent += 1
                     if n + 1 < min(need, 20):
                         time.sleep(1.0)
@@ -1061,11 +1080,23 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
         typ = str(task.get("TaskType") or "").strip()
         if typ not in REPORT_ONLY_TASK_TYPES or _task_done(task):
             continue
+        if picked is not None and typ not in picked:
+            continue
+        capability, reason = _task_capability(task, allow_card_draw=allow_card_draw)
+        title = str(task.get("Title") or task.get("TaskName") or typ)
+        if capability != "auto":
+            row = f"{title}（{reason}）"
+            if capability == "paid":
+                paid.append(row)
+            elif capability == "unavailable":
+                unavailable.append(row)
+            else:
+                manual.append(row)
+            continue
         need = max(0, _number(task.get("TotalTimes"), 1)
                    - _number(task.get("AchievedTimes")))
         if not need:
             continue
-        title = str(task.get("Title") or typ)
         attempted.add(_task_identity(task))
         sent = 0
         original = task
@@ -1081,7 +1112,7 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                     ok, code = client.report_share(medal_id, task)
                 if not ok:
                     if not sent:
-                        raise QQError(f"上报被拒绝（code={code}）")
+                        raise QQError(_report_rejection(task, code))
                     break
                 sent += 1
                 if n + 1 >= rounds:
@@ -1091,6 +1122,9 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                 current = next((t for t in refreshed
                                 if _task_identity(t) == _task_identity(task)), None)
                 if current is None or _task_done(current):
+                    break
+                if (str(current.get("TaskType") or "").strip() != typ
+                        or _task_capability(current, allow_card_draw=allow_card_draw)[0] != "auto"):
                     break
                 if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
                     raise QQError("上报未计入任务进度，已停止继续上报")
@@ -1538,30 +1572,20 @@ class Task:
                         elif item["type"] == "farm_game_plant_fan_flower":
                             self.log("info", f"{name}：乐迷花进度 {item['finish']}/{item['need']} 朵"
                                              "（按服务器实际记录，免费种子用完后等待补充）")
-                    if tr["remaining"]:
-                        names = "、".join(tr["remaining"][:6])
-                        more = " 等" if len(tr["remaining"]) > 6 else ""
-                        self.log("info", f"{name}：已选任务未完成 {names}{more}")
-                    if tr.get("failed"):
-                        self.log("warn", f"{name}：处理失败 {('、'.join(tr['failed'][:6]))}")
+                    # 每项独立保留，避免只显示前六项或将全部失败挤在一行。
+                    for level, label, key in (
+                        ("info", "已选任务未完成", "remaining"),
+                        ("warn", "处理失败", "failed"),
+                        ("info", "已处理但任务尚未完成", "pending"),
+                        ("info", "需要手动完成", "manual"),
+                        ("info", "付费任务已跳过", "paid"),
+                        ("info", "任务暂未开放", "unavailable"),
+                    ):
+                        for detail in tr.get(key, []):
+                            self.log(level, f"{name}：{label} {detail}")
                     if tr.get("verify_error"):
                         self.log("warn", f"{name}：任务状态核对失败 {tr['verify_error']}"
                                          f"（保留上次确认进度，不记为完成，请稍后刷新）")
-                    if tr.get("pending"):
-                        self.log("info", f"{name}：已处理但任务尚未完成 "
-                                         f"{('、'.join(tr['pending'][:6]))}")
-                    if tr.get("manual"):
-                        names = "、".join(tr["manual"][:6])
-                        more = " 等" if len(tr["manual"]) > 6 else ""
-                        self.log("info", f"{name}：需要手动完成 {names}{more}")
-                    if tr.get("paid"):
-                        names = "、".join(tr["paid"][:6])
-                        more = " 等" if len(tr["paid"]) > 6 else ""
-                        self.log("info", f"{name}：付费任务已跳过 {names}{more}")
-                    if tr.get("unavailable"):
-                        names = "、".join(tr["unavailable"][:6])
-                        more = " 等" if len(tr["unavailable"]) > 6 else ""
-                        self.log("info", f"{name}：任务暂未开放 {names}{more}")
                     if tr["unselected"]:
                         self.log("info", f"{name}：未勾选 {tr['unselected']} 项")
                 except QQError as exc:

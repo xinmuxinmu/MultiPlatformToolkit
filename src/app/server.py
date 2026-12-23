@@ -1,4 +1,3 @@
-import asyncio
 import sys
 from contextlib import asynccontextmanager
 
@@ -46,7 +45,6 @@ async def lifespan(_app: FastAPI):
 
     import os
     from modules.ai_checkin import core as ai_core
-    from modules.ai_checkin.xingchi_login import LOGIN as xingchi_login
     from modules.qq_tasks import scheduler as qq_scheduler
     from modules.amap import scheduler as amap_scheduler
     from spark_backend import scheduler as spark_scheduler
@@ -62,7 +60,6 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         ai_core.stop_scheduler()
-        await asyncio.to_thread(xingchi_login.shutdown)
         qq_scheduler.stop_scheduler()
         amap_scheduler.stop_scheduler()
         await shutdown_douyin_accounts()

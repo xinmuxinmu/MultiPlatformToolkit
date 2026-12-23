@@ -104,6 +104,8 @@ def _read_varint(buf, i):
     r = 0
     s = 0
     while True:
+        if i >= len(buf) or s >= 64:
+            raise ValueError('invalid varint')
         c = buf[i]
         i += 1
         r |= (c & 0x7F) << s
@@ -119,17 +121,25 @@ def _parse_fields(buf):
         tag, i = _read_varint(buf, i)
         fn = tag >> 3
         wt = tag & 7
+        if fn == 0:
+            raise ValueError('invalid field number')
         if wt == 0:
             v, i = _read_varint(buf, i)
             out.append((fn, 0, v))
         elif wt == 2:
             length, i = _read_varint(buf, i)
+            if length > len(buf) - i:
+                raise ValueError('truncated field')
             out.append((fn, 2, buf[i:i + length]))
             i += length
         elif wt == 1:
+            if len(buf) - i < 8:
+                raise ValueError('truncated fixed64')
             out.append((fn, 1, buf[i:i + 8]))
             i += 8
         elif wt == 5:
+            if len(buf) - i < 4:
+                raise ValueError('truncated fixed32')
             out.append((fn, 5, buf[i:i + 4]))
             i += 4
         else:
@@ -199,8 +209,20 @@ def build_send_body(message, conv_id, conv_type, conv_short_id, seq=None, now_ms
     return body, cmid
 
 
-def parse_send_response(raw):
-    """解析 imapi 发送响应，返回 (ok, message, status_code)。"""
+def _status_message(value):
+    if isinstance(value, dict):
+        content = value.get('msg_content')
+        return str(content.get('tips') or '') if isinstance(content, dict) else ''
+    return str(value or '')
+
+
+def parse_send_response(raw, expected_client_message_id=None):
+    """校验消息业务回执，返回 (ok, message, status_code)。
+
+    外层 status_code=0 只代表 IM 请求被处理。必须同时有成功的
+    SendMessageResponseBody 和有效 server_message_id 才能记作发送成功。
+    无法确认的响应返回 False，不推断消息已发出或允许自动重发。
+    """
     if not raw:
         return False, '发送失败：响应为空', None
 
@@ -214,9 +236,9 @@ def parse_send_response(raw):
             code = data.get('status_code')
             msg = (data.get('status_msg') or data.get('msg')
                    or data.get('message') or '')
-            if code == 0:
-                return True, 'OK', 0
-            return False, msg or f'发送失败（status_code={code}）', code
+            if type(code) is int and code != 0:
+                return False, _status_message(msg) or f'发送失败（status_code={code}）', code
+            return False, '发送结果未确认：网关响应缺少消息回执', None
 
     try:
         fields = _parse_fields(raw)
@@ -225,9 +247,12 @@ def parse_send_response(raw):
 
     code = None
     msg = ''
-    inner_status = None
+    command = None
+    receipts = []
     for fn, wt, value in fields:
-        if fn == 3 and wt == 0:
+        if fn == 1 and wt == 0:
+            command = value
+        elif fn == 3 and wt == 0:
             code = value
         elif fn == 4 and wt == 2:
             msg = value.decode('utf-8', 'replace')
@@ -236,24 +261,77 @@ def parse_send_response(raw):
                 for fn2, wt2, value2 in _parse_fields(value):
                     if fn2 != 100 or wt2 != 2:
                         continue
-                    for fn3, wt3, value3 in _parse_fields(value2):
-                        if fn3 == 6 and wt3 == 2:
-                            inner_status = json.loads(value3.decode('utf-8', 'replace'))
+                    receipts.append(_parse_fields(value2))
             except Exception:
-                inner_status = None
+                return False, '发送结果未确认：消息回执解析失败', None
 
-    if code == 0:
-        return True, msg or 'OK', 0
-    if isinstance(inner_status, dict):
-        inner_code = inner_status.get('status_code')
-        inner_msg = inner_status.get('status_msg') or ''
-        if isinstance(inner_msg, dict):
-            inner_msg = (inner_msg.get('msg_content') or {}).get('tips') or ''
+    if len(receipts) != 1:
+        if code not in (None, 0):
+            return False, msg or f'发送失败（status_code={code}）', code
+        return False, '发送结果未确认：响应缺少唯一消息回执', None
+
+    receipt = {}
+    for fn, wt, value in receipts[0]:
+        if fn in receipt:
+            return False, '发送结果未确认：消息回执字段重复', None
+        receipt[fn] = (wt, value)
+    status = receipt.get(3, (None, None))
+    # 当前网页端实测回执：f4=client_message_id(string)，f5=check_code(int64)。
+    # 不可按旧的字段位置把 UUID 当作校验失败。
+    check_code = receipt.get(5, (0, 0))
+    reason = ''
+    extra = receipt.get(6)
+    if extra is not None:
+        try:
+            extra = json.loads(extra[1].decode('utf-8')) if extra[0] == 2 else None
+        except (ValueError, UnicodeError, AttributeError):
+            extra = None
+        if not isinstance(extra, dict):
+            return False, '发送结果未确认：消息业务状态无法解析', None
+        inner_code = extra.get('status_code')
+        reason = _status_message(extra.get('status_msg')) or _status_message(extra.get('tips'))
+        if 'status_code' in extra and type(inner_code) is not int:
+            return False, '发送结果未确认：消息业务状态格式异常', None
         if inner_code not in (None, 0):
-            return False, msg or str(inner_msg) or f'发送失败（status_code={inner_code}）', inner_code
-    if code is None:
-        return False, '发送失败：响应中缺少状态码', None
-    return False, msg or f'发送失败（status_code={code}）', code
+            inner_msg = _status_message(extra.get('status_msg') or extra.get('message'))
+            return False, inner_msg or reason or f'发送失败（status_code={inner_code}）', inner_code
+
+    # 先处理业务拒绝，不能让外层 OK 覆盖风控、权限等失败。
+    if status[0] == 0 and status[1] not in (None, 0):
+        return False, reason or f'消息被拒绝（status={status[1]}）', status[1]
+    if check_code[0] != 0 or check_code[1] != 0:
+        detail = f'消息校验未通过（check_code={check_code[1]}）' if check_code[0] == 0 else '发送结果未确认：消息校验码格式异常'
+        return False, reason or detail, check_code[1] if check_code[0] == 0 else None
+    if code not in (None, 0):
+        return False, msg or f'发送失败（status_code={code}）', code
+    if command not in (None, 100) or code != 0 or status != (0, 0):
+        return False, '发送结果未确认：缺少明确的消息成功状态', None
+
+    message_id = receipt.get(1, (None, None))
+    if message_id[0] != 0 or not message_id[1]:
+        return False, '发送结果未确认：缺少服务端消息 ID', None
+    client_id = receipt.get(4)
+    if expected_client_message_id and client_id is not None:
+        if client_id[0] != 2 or client_id[1].decode('utf-8', 'replace') != expected_client_message_id:
+            return False, '发送结果未确认：消息回执与本次发送不匹配', None
+    return True, msg or 'OK', 0
+
+
+def _send_result(ok, message, *, retry_safe=False):
+    result = TrueString(ok, message)
+    # 只有还未提交发送请求的失败才可安全回退，避免超时/缺回执时重复私信。
+    result.retry_safe = retry_safe
+    return result
+
+
+def _record_send_response(raw, *, account_id, client_message_id, http_status, ok, result_code, channel='http'):
+    """保存状态码来源，诊断失败不能改变发送结果。"""
+    try:
+        from spark_backend.send_diagnostics import record_send_response
+        record_send_response(raw, account_id=account_id, client_message_id=client_message_id,
+                             http_status=http_status, ok=ok, result_code=result_code, channel=channel)
+    except Exception:
+        pass
 
 
 # ── 账号 Cookie / 会话参数 ─────────────────────────────────────────────
@@ -428,32 +506,32 @@ def send_text(account_id, name, sec_uid, text):
     """纯 HTTP 发送一条文字私信，返回 TrueString。"""
     message = ' '.join(str(text or '').split())
     if not message:
-        return TrueString(False, '消息内容为空')
+        return _send_result(False, '消息内容为空', retry_safe=True)
 
     account_id = str(account_id or runtime.active_account_id or 'default')
     account = account_store.get_account(account_id)
     if not account:
-        return TrueString(False, '账号不存在，请先在账号管理里登录')
+        return _send_result(False, '账号不存在，请先在账号管理里登录', retry_safe=True)
 
     jar = _cookie_jar(account)
     if 'sessionid' not in jar:
-        return TrueString(False, '抖音未登录或登录已过期，请先扫码登录')
+        return _send_result(False, '抖音未登录或登录已过期，请先扫码登录', retry_safe=True)
 
     tid = resolve_target_id(account_id, name, sec_uid)
     if not tid:
-        return TrueString(False, f'未找到好友「{name}」，请刷新好友列表后重试')
+        return _send_result(False, f'未找到好友「{name}」，请刷新好友列表后重试', retry_safe=True)
 
     try:
         conv_id, conv_type, conv_short_id = _build_conv(account_id, account, tid, jar)
     except RuntimeError as e:
-        return TrueString(False, str(e) or '解析会话失败')
+        return _send_result(False, str(e) or '解析会话失败', retry_safe=True)
     except Exception as e:
-        return TrueString(False, f'解析会话失败：{str(e)[:80]}')
+        return _send_result(False, f'解析会话失败：{str(e)[:80]}', retry_safe=True)
 
     try:
-        body, _cmid = build_send_body(message, conv_id, conv_type, conv_short_id)
+        body, cmid = build_send_body(message, conv_id, conv_type, conv_short_id)
     except Exception as e:
-        return TrueString(False, f'构造消息请求失败：{str(e)[:80]}')
+        return _send_result(False, f'构造消息请求失败：{str(e)[:80]}', retry_safe=True)
 
     try:
         resp = requests.post(
@@ -464,14 +542,18 @@ def send_text(account_id, name, sec_uid, text):
             timeout=20,
         )
     except Exception as e:
-        return TrueString(False, f'纯 HTTP 发送失败：{str(e)[:80]}')
+        return _send_result(False, f'发送结果未确认：HTTP 请求异常（{str(e)[:80]}）')
 
     if resp.status_code != 200:
-        return TrueString(False, f'发送失败：HTTP {resp.status_code}')
+        _record_send_response(resp.content, account_id=account_id, client_message_id=cmid,
+                              http_status=resp.status_code, ok=False, result_code=None)
+        return _send_result(False, f'发送结果未确认：HTTP {resp.status_code}')
 
-    ok, msg, code = parse_send_response(resp.content)
+    ok, msg, code = parse_send_response(resp.content, expected_client_message_id=cmid)
+    _record_send_response(resp.content, account_id=account_id, client_message_id=cmid,
+                          http_status=resp.status_code, ok=ok, result_code=code)
     if ok:
-        return TrueString(True, msg or 'OK')
+        return _send_result(True, msg or 'OK')
     if code == 8 or '未登录' in (msg or ''):
-        return TrueString(False, '抖音登录已过期，请先重新扫码登录')
-    return TrueString(False, msg or '发送失败')
+        return _send_result(False, '抖音登录已过期，请先重新扫码登录')
+    return _send_result(False, msg or '发送结果未确认')

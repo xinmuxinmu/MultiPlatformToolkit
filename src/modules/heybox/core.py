@@ -62,6 +62,8 @@ SHARE_NAMES = {"1": "分享帖子", "19": "分享游戏", "31": "分享游戏评
 SHARE_KEYS = {"1": "share_post", "19": "share_game", "31": "share_comment"}
 # 轮询任务结算的间隔，和原项目一致
 POLL_DELAYS = (2.0, 3.0, 5.0, 10.0)
+# 推荐列表属于只读接口；被限流时本轮只等待后重读一次。
+SHARE_READ_RETRY_DELAY = 10.0
 
 
 class HeyboxError(Exception):
@@ -606,6 +608,12 @@ def parse_tasks(result: dict) -> dict:
     }
 
 
+def _sign_task_done(info: dict) -> bool:
+    return any(task.get("id") == "sign" and task.get("done")
+               and "签到" in str(task.get("title") or "")
+               for task in info.get("tasks", []))
+
+
 def validate_app_login_tasks(result: dict, account_id: str) -> dict:
     user = result.get("user") if isinstance(result, dict) else None
     if not isinstance(user, dict) or str(user.get("userid") or "") != str(account_id):
@@ -714,6 +722,8 @@ class HeyboxDaily:
     def __init__(self, cfg, log):
         self.cfg = cfg or {}
         self.log = log
+        self._share_games = None
+        self._share_games_error = None
 
     def _client(self) -> Client:
         if not app_login_ready(self.cfg):
@@ -726,11 +736,11 @@ class HeyboxDaily:
         time.sleep(random.uniform(min(a, b), max(a, b)))
 
     # ---- 只读
-    def refresh(self) -> dict:
-        client = self._client()
+    def refresh(self, client=None) -> dict:
+        client = client or self._client()
         info = parse_tasks(client.tasks())
         state = client.sign_state()
-        info["signed"] = signed_today(state)
+        info["signed"] = signed_today(state) or _sign_task_done(info)
         info["sign_raw"] = {k: state.get(k) for k in ("state", "signed_date") if k in state}
         info["fetched_at"] = int(time.time())
         save_state(info)
@@ -739,8 +749,11 @@ class HeyboxDaily:
     # ---- 执行
     def run(self) -> dict:
         client = self._client()
-        before = self.refresh()
+        self._share_games = self._share_games_error = None
+        before = self.refresh(client)
         done = fail = skipped = 0
+        sign_pending = False
+        sign_confirmed = bool(before.get("signed"))
 
         # 1) 签到
         if self.cfg.get("sign_enable", True):
@@ -748,18 +761,19 @@ class HeyboxDaily:
                 self.log("info", "今天已经签到过了")
                 skipped += 1
             else:
+                sign_pending = True
                 try:
                     client.sign()
                     self.log("info", "签到请求已提交，正在确认…")
                     if self._wait_sign(client):
                         self.log("success", "签到完成")
                         done += 1
+                        sign_confirmed = True
+                        sign_pending = False
                     else:
-                        self.log("warn", "签到提交了但没确认到账，等下再刷新看看")
-                        fail += 1
+                        self.log("warn", "签到暂未确认，执行结束时再核对，不重复提交")
                 except HeyboxError as exc:
-                    self.log("error", f"签到失败：{exc}")
-                    fail += 1
+                    self.log("warn", f"签到请求未确认：{exc}，执行结束时再核对")
                 self._sleep()
         else:
             self.log("info", "签到开关关着，跳过")
@@ -791,10 +805,23 @@ class HeyboxDaily:
                 except HeyboxError as exc:
                     self.log("error", f"{SHARE_NAMES[sid]}失败：{exc}")
                     fail += 1
+                self._sleep()
                 current = parse_tasks(client.tasks())
 
         after = parse_tasks(client.tasks())
-        after["signed"] = signed_today(client.sign_state())
+        try:
+            after["signed"] = (signed_today(client.sign_state()) or sign_confirmed
+                               or _sign_task_done(after))
+        except HeyboxError as exc:
+            after["signed"] = sign_confirmed or _sign_task_done(after)
+            self.log("warn", f"最终签到状态读取失败：{exc}")
+        if sign_pending:
+            if after["signed"]:
+                done += 1
+                self.log("success", "最终回读已确认签到完成")
+            else:
+                fail += 1
+                self.log("warn", "签到提交后仍未确认完成，请稍后刷新核对")
         after["fetched_at"] = int(time.time())
         save_state(after)
         if before.get("exp") is not None and after.get("exp") is not None:
@@ -812,7 +839,10 @@ class HeyboxDaily:
                     return True
             except HeyboxError:
                 continue
-        return False
+        try:
+            return _sign_task_done(parse_tasks(client.tasks()))
+        except HeyboxError:
+            return False
 
     def _do_share(self, client, sid: str) -> bool:
         content = self._select_share(client, sid)
@@ -842,7 +872,7 @@ class HeyboxDaily:
                     return {"src": "link", "link_id": str(lid), "h_src": item["h_src"]}
             raise HeyboxError("社区流里没有可分享的帖子")
 
-        games = _games_in(client.web("/game/all_recommend/v2"))
+        games = self._recommended_games(client)
         if not games:
             raise HeyboxError("推荐里没有可分享的游戏")
         if sid == "19":
@@ -863,6 +893,25 @@ class HeyboxDaily:
             if lid:
                 return {"src": "game_comment", "link_id": str(lid)}
         raise HeyboxError("没找到可分享的游戏评价")
+
+    def _recommended_games(self, client) -> list:
+        if self._share_games_error is not None:
+            raise HeyboxError(f"推荐列表本轮获取失败，未重复请求：{self._share_games_error}")
+        if self._share_games is None:
+            try:
+                try:
+                    result = client.web("/game/all_recommend/v2")
+                except HeyboxError as exc:
+                    if "请求过于频繁" not in str(exc):
+                        raise
+                    self.log("warn", "游戏推荐接口请求频繁，等待 10 秒后重读一次")
+                    time.sleep(SHARE_READ_RETRY_DELAY)
+                    result = client.web("/game/all_recommend/v2")
+                self._share_games = _games_in(result)
+            except HeyboxError as exc:
+                self._share_games_error = str(exc)
+                raise
+        return self._share_games
 
 
 # ---------------------------------------------------------------- App 短信登录

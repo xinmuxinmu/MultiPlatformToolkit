@@ -75,7 +75,7 @@ class _TeeStream:
 
 # 本项目模块
 from spark_backend.config import (
-    config, save_config, BASE_DIR, DIST_DIR, APP_HOME,
+    config, save_config, DIST_DIR, APP_HOME,
     normalize_browser_name, get_browser_label,
     clamp_int, normalize_message_templates, DEFAULT_MESSAGE_TEMPLATES,
     normalize_clock,
@@ -108,9 +108,8 @@ from spark_backend.utils import format_time, now_str
 from spark_backend.browser_manager import create_webdriver, check_driver, cleanup_on_exit
 from spark_backend.risk_control import (
     risk_state, prune_risk_state, save_risk_state,
-    pause_risk, resume_risk,
+    resume_risk,
     record_send_success, record_send_failure,
-    pick_message_content,
 )
 from spark_backend.auth import (
     hash_pwd, verify_pwd, generate_token, remove_token,
@@ -187,6 +186,7 @@ def _quit_browser():
         pass
     runtime.driver = None
     runtime.douyin = None
+    runtime.browser_account_id = None
     runtime.init = False
     runtime.Login_is_bool = False
     runtime.login_pending = None
@@ -399,6 +399,8 @@ def _try_auto_login_with_saved_cookies():
 
 def _start_browser_session(account_id=None):
     """按账号启动浏览器会话，返回响应 dict"""
+    session_account_id = str(account_id or runtime.active_account_id or 'default')
+    runtime.browser_account_id = None
     driver, err = _create_account_driver(account_id)
     if err:
         return err
@@ -407,6 +409,7 @@ def _start_browser_session(account_id=None):
         from spark_backend.douyin_core import Douyin
 
         runtime.douyin = Douyin(driver)
+        runtime.browser_account_id = session_account_id
         # 预置「昵称 -> 隐藏ID」：重启后还没刷新好友列表时，也能按 ID 找人
         runtime.douyin.load_cached_ids(load_friends())
         chat_ok = runtime.douyin.ensure_chat_page()
@@ -688,6 +691,7 @@ def account_browser_login(payload: dict = Body(default=None), authorization: str
         from spark_backend.douyin_core import Douyin
 
         runtime.douyin = Douyin(driver)
+        runtime.browser_account_id = str(account['id'])
         runtime.douyin.load_cached_ids(load_friends())
         runtime.init = True
         runtime.Login_is_bool = False
@@ -1113,7 +1117,7 @@ def Send(name: str, text: str, sec_uid: str = Query(None), authorization: str = 
     publish = True
     progress.begin('chat', 1, f'发送给 {name}')
     try:
-        # 文字优先走纯 HTTP（不依赖浏览器），失败且浏览器在线时自动回退界面发送
+        # 已有当前账号浏览器时优先网页发送，结果不明时不换通道重发。
         out = send_text_message(
             name, text, sec_uid or '',
             on_stage=(lambda stage: progress.update(current=name, stage=stage)) if publish else None)
@@ -1460,7 +1464,7 @@ def run_time_once(task_id: str, authorization: str = Header(None)):
     if not task:
         return {'code': 404, 'data': '任务不存在'}
     if risk_state.get('paused'):
-        return {'code': 400, 'data': '风控已暂停，请先在设置页恢复自动任务'}
+        return {'code': 400, 'data': '自动任务已暂停，请点击火花页面的「恢复自动任务」后再执行'}
     if progress.snapshot().get('running'):
         return {'code': 400, 'data': '批量发送正在进行，请等它结束再单独执行'}
     # 单发也把阶段写进进度状态，前端就能显示「正在打开会话 / 正在输入并发送」
@@ -1513,7 +1517,7 @@ def run_batch_once(payload: dict = Body(...), authorization: str = Header(None))
         if any(task_id not in scheduled_tasks for task_id in task_ids):
             return {'code': 404, 'data': '所选任务已变更，请刷新任务列表后重试'}
         if risk_state.get('paused'):
-            return {'code': 400, 'data': '风控已暂停，请先在设置页恢复自动任务'}
+            return {'code': 400, 'data': '自动任务已暂停，请点击火花页面的「恢复自动任务」后再执行'}
         if progress.snapshot().get('running'):
             return {'code': 400, 'data': '已有发送任务正在进行，请等它结束或先点「停止」'}
         job = progress.begin('batch', len(task_ids), f'共 {len(task_ids)} 个任务')
@@ -1526,13 +1530,18 @@ def _batch_send_worker(task_ids):
     total = len(task_ids)
     ok = fail = 0
     processed = 0
+    pause_reason = ''
     try:
         for idx, task_id in enumerate(task_ids):
             if progress.is_cancelled():
                 break
+            if risk_state.get('paused'):
+                pause_reason = risk_state.get('pause_reason') or '自动任务已暂停'
+                break
             task = scheduled_tasks.get(task_id)
             if not task:
                 fail += 1
+                processed += 1
                 progress.add_detail(str(task_id), False, '任务不存在')
                 progress.update(done=idx + 1, ok=ok, fail=fail, stage='任务不存在，已跳过')
                 continue
@@ -1561,6 +1570,9 @@ def _batch_send_worker(task_ids):
 
             processed += 1
             progress.update(done=idx + 1, ok=ok, fail=fail, stage='已完成')
+            if risk_state.get('paused'):
+                pause_reason = risk_state.get('pause_reason') or '自动任务已暂停'
+                break
             # 间隔发送，避免一次性连续操作触发风控
             if idx < total - 1 and not progress.is_cancelled():
                 progress.update(stage='间隔中，准备下一位', current='')
@@ -1570,6 +1582,9 @@ def _batch_send_worker(task_ids):
         summary = f'批量执行完成：成功 {ok} 个，失败 {fail} 个'
         if cancelled:
             summary += f'（已手动停止，还剩 {total - processed} 个未发送）'
+        elif pause_reason:
+            summary = f'批量执行已暂停：成功 {ok} 个，失败 {fail} 个'
+            summary += f'（风控暂停：{pause_reason}；还剩 {total - processed} 个未执行）'
         progress.finish(summary)
         try:
             save_tasks()

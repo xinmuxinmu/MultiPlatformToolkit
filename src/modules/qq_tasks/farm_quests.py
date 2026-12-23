@@ -9,7 +9,6 @@ _SUPPORT = "/singer_fans.SingerFansApi/GetSupportHome"
 _LIST_PARAM = {"cateGoryType": 1, "activityType": 0}
 _EXPECTED = ((2, 886, 10), (2, 1014, 10))
 _EXPECTED_17 = ((2, 886, 20), (2, 1014, 10))
-_EXPECTED_18 = ((2, 1014, 20), (100, 12, 2))
 _SUPPORT_FIELDS = ("supportValue", "level", "maxLevel",
                    "currentLevelValue", "nextLevelValue")
 _PROOF_PARTS = ("token", "proof", "credential", "signature", "verify",
@@ -330,118 +329,6 @@ def claim_free_quest16(farm, singer):
 def claim_free_quest17(farm, singer):
     """只领取已达标任务 17；单次写后只读回验，不执行收获或催熟。"""
     return _claim_free_quest(farm, singer, 17, 3, _EXPECTED_17)
-
-
-def _seed_counts(data):
-    if not isinstance(data, dict) or not isinstance(data.get("seeds"), list):
-        raise QuestRewardError("农场种子库存不完整，未重复领取")
-    counts = {}
-    for row in data["seeds"]:
-        if not isinstance(row, dict):
-            raise QuestRewardError("农场种子库存不完整，未重复领取")
-        pid, amount = _number(row.get("pId"), positive=True, integer_only=True), _number(row.get("num"))
-        counts[pid] = counts.get(pid, 0) + amount
-    return counts
-
-
-def claim_free_quest18(farm, singer):
-    """领取已完成的出售果实任务 18；出售条件必须已由独立流程完成。"""
-    quest_id, rewards = 18, _EXPECTED_18
-    try:
-        if type(singer) is not int or not 0 < singer <= 2_147_483_647:
-            raise QuestRewardError("农场守护歌手编号无效，未领取")
-        _same_singer(farm, singer)
-        binding, task = _quest_list(farm.request(_API + "GetQuestList", dict(_LIST_PARAM)))
-        if task["id"] != quest_id:
-            return _result("outside_verified_scope", verified=True, quest_id=quest_id, rewards=rewards)
-        if task["kind"] != 4 or task["param"] != "1" or task["liveness"] != 0:
-            raise QuestRewardError("农场任务 18 条件超出已核实范围，未领取")
-        if task["rewards"] != rewards:
-            raise QuestRewardError("农场任务 18 奖励超出已核实范围，未领取")
-        if task["claimed"] or task["over"] or task["finish"] < 1:
-            return _result("nothing_available", verified=True, quest_id=quest_id, rewards=rewards)
-        if task["finish"] != 1:
-            raise QuestRewardError("农场任务 18 进度超出已核实范围，未领取")
-        gold_before = _gold_assets(farm.request(_API + "RefreshItem", {"type": 8}))
-        support_before = _support_assets(farm.request(_SUPPORT, {}), singer)
-        seeds_before = _seed_counts(farm.request(_API + "SeedList", {}))
-        _same_singer(farm, singer)
-    except QuestRewardError as exc:
-        exc.farm_quest["quest_id"] = quest_id
-        raise
-    except Exception as exc:
-        safe = _safe_error(exc, "preview")
-        raise QuestRewardError("农场任务 18 领奖预检失败，未领取",
-                               error_source=safe.get("source"), error_code=safe.get("code"),
-                               quest_id=quest_id) from None
-
-    season, round_id = binding
-    payload = {"cateGoryType": 1, "activityType": 0, "seasonId": season,
-               "questId": quest_id, "currentValue": task["finish"], "round": round_id}
-    response_task, failure, shape = None, None, {"type": "unavailable"}
-    try:
-        response = farm.request(_API + "QuestFinishReward", payload)
-        shape = _response_shape(response)
-        response_task = _claim_response(response, rewards)
-    except Exception as exc:
-        failure = _safe_error(exc, "claim")
-
-    readback = {"complete": False, "singer_confirmed": False, "binding_confirmed": False,
-                "task_confirmed": False, "gold_unchanged": False,
-                "support_sticks_confirmed": False, "support_state_unchanged": False,
-                "seed_confirmed": False, "errors": []}
-    try:
-        _same_singer(farm, singer)
-        readback["singer_confirmed"] = True
-    except Exception as exc:
-        readback["errors"].append(_safe_error(exc, "singer_after"))
-    try:
-        after_binding, after_task = _quest_list(farm.request(_API + "GetQuestList", dict(_LIST_PARAM)))
-        readback["binding_confirmed"] = after_binding == binding
-        same_claimed = (after_task["id"] == quest_id and after_task["claimed"]
-                        and all(after_task[k] == task[k] for k in ("kind", "param", "liveness", "finish", "rewards")))
-        advanced = after_task["id"] > quest_id and not after_task["over"]
-        readback["task_transition"] = "claimed" if same_claimed else "advanced" if advanced else "unconfirmed"
-        readback["task_confirmed"] = (readback["binding_confirmed"] and response_task is not None
-                                       and after_task == response_task and (same_claimed or advanced))
-    except Exception as exc:
-        readback["errors"].append(_safe_error(exc, "quest_after"))
-    try:
-        gold_after = _gold_assets(farm.request(_API + "RefreshItem", {"type": 8}))
-        readback.update(gold_before=gold_before[886], gold_after=gold_after[886],
-                        gold_unchanged=gold_after == gold_before)
-    except Exception as exc:
-        readback["errors"].append(_safe_error(exc, "gold_after"))
-    try:
-        support_after = _support_assets(farm.request(_SUPPORT, {}), singer)
-        readback.update(support_sticks_before=support_before[0], support_sticks_after=support_after[0],
-                        support_sticks_delta=support_after[0] - support_before[0],
-                        support_sticks_confirmed=support_after[0] == support_before[0] + 20,
-                        support_state_unchanged=support_after[1] == support_before[1])
-    except Exception as exc:
-        readback["errors"].append(_safe_error(exc, "support_after"))
-    try:
-        seeds_after = _seed_counts(farm.request(_API + "SeedList", {}))
-        expected_seeds = dict(seeds_before)
-        expected_seeds[12] = expected_seeds.get(12, 0) + 2
-        readback.update(seed_before=seeds_before.get(12, 0), seed_after=seeds_after.get(12, 0),
-                        seed_confirmed=seeds_after == expected_seeds)
-    except Exception as exc:
-        readback["errors"].append(_safe_error(exc, "seed_after"))
-    readback["complete"] = (readback["singer_confirmed"] and readback["task_confirmed"]
-                            and readback["gold_unchanged"] and readback["support_sticks_confirmed"]
-                            and readback["support_state_unchanged"] and readback["seed_confirmed"]
-                            and not readback["errors"])
-    readback["response_shape"] = shape
-    if failure is not None or not readback["complete"]:
-        if failure is not None:
-            readback["errors"].insert(0, failure)
-        raise QuestRewardError("农场任务 18 领奖已提交，结果尚未完整确认，未重复领取",
-                               changed=True, readback=readback,
-                               error_source=(failure or {}).get("source"),
-                               error_code=(failure or {}).get("code"), quest_id=quest_id) from None
-    return _result("claimed", claimed=1, changed=True, verified=True, readback=readback,
-                   quest_id=quest_id, rewards=rewards)
 
 
 def _aggregate(results, state=None):
