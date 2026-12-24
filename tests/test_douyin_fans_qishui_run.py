@@ -26,7 +26,7 @@ class QishuiRunTests(unittest.TestCase):
             "comment_track_id": "", "share_track_id": "", "listening_track_id": ""}
         self.counts = {11004: 0, 11005: 0, 11003: 0}
         self.tracks = [{"id": str(i), "name": run.PREFERRED_TRACK if i == 3 else "offline-song-" + str(i),
-                        "artist_ids": ["123"]} for i in range(1, 7)]
+                        "artist_ids": ["123"], "duration_ms": 180000} for i in range(1, 7)]
         self.content = {"artist": {"id": "123", "anchor_uid": "456"}, "tracks": self.tracks}
         self.session = {"scope": "a" * 64, "services": {qishui.API_HOST: {}, qishui.TASK_HOST: {}}}
         self.patched(run, "_now", return_value=NOW)
@@ -38,12 +38,15 @@ class QishuiRunTests(unittest.TestCase):
         self.catalogue = self.patched(run.qishui_share_jobs, "_content", side_effect=lambda *_: deepcopy(self.content))
         self.comment = self.patched(run.qishui_jobs, "execute_comment", side_effect=self.comment_job)
         self.share = self.patched(run.qishui_share_action_jobs, "execute_share_action", side_effect=self.share_job)
-        self.listen = self.patched(run.qishui_listening_jobs, "execute_listening", side_effect=self.listening_job)
+        self.listen = self.patched(run.qishui_listening_jobs, "execute_listening",
+            side_effect=AssertionError("daily listening must go straight to HTTP reporting"))
         self.patched(__import__("httpx"), "Client", side_effect=AssertionError("unexpected network"))
         self.comments = []
         self.shares = []
-        self.listening = []
+        self.reports = []
         self.updates = []
+        self.real_report_listening = run._report_listening
+        self.report = self.patched(run, "_report_listening", side_effect=self.report_job)
 
     def patched(self, target, name, **kwargs):
         manager = patch.object(target, name, **kwargs)
@@ -86,12 +89,17 @@ class QishuiRunTests(unittest.TestCase):
         self.shares.append(dict(payload))
         return self.child("share", payload["request_id"])
 
-    def listening_job(self, config, payload, **kwargs):
-        self.assertTrue(kwargs["execution_allowed"]())
-        self.listening.append(dict(payload))
-        kwargs["on_update"]({"listening_job": {"request_id": payload["request_id"],
-                              "status": "listening_playing", "audio_muted": True}})
-        return self.child("listening", payload["request_id"], delta=400)
+    def report_job(self, config, content, observe, session, *, stop=None, on_update=None,
+                   old_count=0):
+        self.assertTrue(callable(stop))
+        self.reports.append({"old_count": old_count, "content": deepcopy(content)})
+        before = self.counts[11003]
+        self.counts[11003] = max(before, 1200)
+        if on_update is not None:
+            on_update({"segments": 1, "reported_seconds": self.counts[11003] - before,
+                       "measured": 60.0, "completed": self.counts[11003],
+                       "total": 1200, "stopped": False})
+        return {"ok": True, "reason": "官方听歌计数已通过真实时长上报推进。"}
 
     def execute(self, *, payload=None, allowed=None):
         return run.run(self.config, self.payload if payload is None else payload, journal_root=self.root,
@@ -116,16 +124,18 @@ class QishuiRunTests(unittest.TestCase):
     def test_remaining_tasks_use_real_jobs_and_default_artist_track_then_rotate(self):
         out = self.execute()
         self.assertEqual(out["run_job"]["status"], "run_complete")
-        self.assertEqual(out["run_job"]["steps_completed"], 9)
+        self.assertEqual(out["run_job"]["steps_completed"], 7)
         self.assertEqual(self.comments[0]["track_id"], "3")
         self.assertEqual(len({r["track_id"] for r in self.comments}), 4)
         self.assertTrue(all(r["text"] == run.DEFAULT_COMMENT for r in self.comments))
         self.assertEqual([r["track_id"] for r in self.shares], ["3", "1"])
-        self.assertEqual(len(self.listening), 3)
+        self.assertEqual(len(self.reports), 1)
+        self.assertEqual(self.reports[0]["content"]["tracks"][0]["id"], "3")
         self.assertTrue(any(x["run_job"]["active_listening_request_id"]
                             for x in self.updates if x["run_job"]["stage"] == "listening"))
         self.assertEqual(out["run_job"]["active_listening_request_id"], "")
         self.assertTrue(out["run_job"]["task_complete"])
+        self.listen.assert_not_called()
 
     def test_existing_progress_and_overshoot_are_not_repeated(self):
         self.counts.update({11004: 3, 11005: 2, 11003: 1224})
@@ -156,7 +166,7 @@ class QishuiRunTests(unittest.TestCase):
         self.assertEqual(out["run_job"]["status"], "run_complete")
         self.assertEqual(self.comments[0]["track_id"], "1")
         self.assertEqual(self.shares[0]["track_id"], "2")
-        self.assertEqual(self.listening[0]["track_id"], "4")
+        self.assertEqual(self.reports[0]["content"]["tracks"][0]["id"], "4")
 
     def test_same_request_never_repeats_and_cannot_change_defaults_or_target(self):
         first = self.execute()
@@ -207,7 +217,7 @@ class QishuiRunTests(unittest.TestCase):
         out = self.execute(payload={**self.payload, "comment_track_id": "777", "share_track_id": "888"})
         self.assertEqual(out["run_job"]["status"], "run_complete")
         self.comment.assert_not_called(); self.share.assert_not_called()
-        self.assertEqual(len(self.listening), 1)
+        self.assertEqual(len(self.reports), 1)
 
     def test_unreadable_history_directory_fails_closed_without_hiding_a_reservation(self):
         self.complete_other_tasks(11004)
@@ -375,42 +385,27 @@ class QishuiRunTests(unittest.TestCase):
         out = self.execute()
         self.assertEqual(len(self.comments), 1)
         self.assertEqual(len(self.shares), 2)
-        self.assertEqual(len(self.listening), 3)
+        self.assertEqual(len(self.reports), 1)
         self.assertEqual(out["run_job"]["status"], "run_unconfirmed")
 
-    def test_accepted_but_uncounted_listening_is_not_automatically_replayed(self):
+    def test_listening_http_report_failure_is_not_automatically_retried(self):
         self.complete_other_tasks(11003)
-        self.listen.side_effect = lambda c, p, **k: self.child("listening", p["request_id"], delta=0)
+        self.report.side_effect = None
+        self.report.return_value = {"ok": False, "reason": "上报未在限定时间内达到官方目标。"}
         out = self.execute()
-        self.assertEqual(self.listen.call_count, 1)
+        self.assertEqual(self.report.call_count, 1)
+        self.assertIn("上报未在限定时间内达到官方目标。", out["run_job"]["message"])
+        self.assertEqual(out["run_job"]["status"], "run_blocked")
+        self.listen.assert_not_called()
+
+    def test_listening_http_report_success_without_official_growth_is_unconfirmed(self):
+        self.complete_other_tasks(11003)
+        self.report.side_effect = None
+        self.report.return_value = {"ok": True, "reason": "官方听歌计数已通过真实时长上报推进。"}
+        out = self.execute()
+        self.assertEqual(self.report.call_count, 1)
         self.assertEqual(out["run_job"]["status"], "run_unconfirmed")
-
-    def test_short_official_segments_can_continue_past_forty_to_the_real_goal(self):
-        self.complete_other_tasks(11003)
-        self.listen.side_effect = lambda c, p, **k: self.child("listening", p["request_id"], delta=29)
-        out = self.execute()
-        self.assertEqual(self.listen.call_count, 42)
-        self.assertEqual(out["run_job"]["status"], "run_complete")
-        self.assertEqual(out["run_job"]["listening_seconds"], 1218)
-
-    def test_segment_budget_is_hard_and_does_not_report_completion(self):
-        self.complete_other_tasks(11003)
-        self.listen.side_effect = lambda c, p, **k: self.child("listening", p["request_id"], delta=1)
-        out = self.execute()
-        self.assertEqual(self.listen.call_count, 240)
-        self.assertEqual(out["run_job"]["status"], "run_blocked")
-        self.assertFalse(out["run_job"]["task_complete"])
-
-    def test_slow_official_growth_does_not_allow_unbounded_real_listening(self):
-        self.complete_other_tasks(11003)
-        def slow(config, payload, **kwargs):
-            child = self.child("listening", payload["request_id"], delta=1)
-            child["listening_job"]["measured_seconds"] = 600
-            return child
-        self.listen.side_effect = slow
-        out = self.execute()
-        self.assertEqual(self.listen.call_count, 3)
-        self.assertEqual(out["run_job"]["status"], "run_blocked")
+        self.listen.assert_not_called()
 
     def test_missing_post_send_snapshot_is_unconfirmed_and_not_retried(self):
         self.complete_other_tasks(11004)
@@ -490,11 +485,8 @@ class QishuiRunTests(unittest.TestCase):
         self.assertEqual(len(self.comments), 1)
         self.assertEqual(out["run_job"]["status"], "run_unconfirmed")
 
-    def test_listening_report_fallback_counts_as_a_confirmed_receipt(self):
+    def test_listening_http_report_counts_as_a_confirmed_receipt(self):
         self.complete_other_tasks(11003)
-        self.listen.side_effect = lambda config, payload, **kwargs: {
-            "listening_job": {"request_id": payload["request_id"], "status": "listening_blocked"},
-            "listed": self.listed()}
 
         def report(config, content, observe, session, *, stop=None, on_update=None, old_count=0):
             self.assertEqual(old_count, 0)
@@ -505,6 +497,7 @@ class QishuiRunTests(unittest.TestCase):
 
         with patch.object(run, "_report_listening", side_effect=report):
             out = self.execute()
+        self.listen.assert_not_called()
         self.assertEqual(out["run_job"]["status"], "run_complete")
         self.assertTrue(out["run_job"]["task_complete"])
         self.assertEqual(out["run_job"]["listening_seconds"], 1200)
@@ -513,9 +506,6 @@ class QishuiRunTests(unittest.TestCase):
 
     def test_listening_fallback_failure_names_why_nothing_was_sent(self):
         self.complete_other_tasks(11003)
-        self.listen.side_effect = lambda config, payload, **kwargs: {
-            "listening_job": {"request_id": payload["request_id"], "status": "listening_blocked"},
-            "listed": self.listed()}
         with patch.object(run, "_report_listening",
                           return_value={"ok": False, "reason": "没有可用的授权抓包"}), \
                 patch("modules.douyin_fans.qishui_client_player.ensure_device",
@@ -527,20 +517,13 @@ class QishuiRunTests(unittest.TestCase):
         self.assertIn("听歌没有送出可计入的时长", out["run_job"]["message"])
         self.assertIn("没有可用的授权抓包", out["run_job"]["message"])
         self.assertNotIn("device_unavailable", out["run_job"]["message"])
+        self.listen.assert_not_called()
         device.assert_not_called()
         player.assert_not_called()
 
     def test_listening_fallback_publishes_progress_and_stops_before_next_path(self):
         self.complete_other_tasks(11003)
         allowed = [True]
-
-        def blocked(config, payload, **kwargs):
-            self.assertTrue(kwargs["execution_allowed"]())
-            return {"listening_job": {"request_id": payload["request_id"],
-                                      "status": "listening_blocked"},
-                    "listed": self.listed()}
-
-        self.listen.side_effect = blocked
         seen = {}
 
         def report(config, content, observe, session, *, stop=None, on_update=None, old_count=0):
@@ -554,6 +537,7 @@ class QishuiRunTests(unittest.TestCase):
 
         with patch.object(run, "_report_listening", side_effect=report):
             out = self.execute(allowed=lambda: allowed[0])
+        self.listen.assert_not_called()
         self.assertEqual(out["run_job"]["status"], "run_stopped")
         self.assertIn("停止", out["run_job"]["message"])
         self.assertTrue(callable(seen["stop"]))
@@ -573,7 +557,7 @@ class QishuiRunTests(unittest.TestCase):
         with patch.object(run.qishui_listening_report, "report_listening", side_effect=report):
             content = {**self.content, "tracks": [{**row, "duration_ms": 180000}
                                                   for row in self.content["tracks"]]}
-            outcome = run._report_listening(self.config, content,
+            outcome = self.real_report_listening(self.config, content,
                 lambda listed: {11004: (4, 4), 11005: (2, 2), 11003: (1185, 1200)},
                 self.session, old_count=1185)
         self.assertFalse(outcome["ok"])

@@ -481,61 +481,49 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                             {"request_id": child_id, "track_id": track}, journal_root=root,
                             execution_allowed=permitted)
                     else:
-                        track = ordered[kind][index % len(ordered[kind])]["id"]
+                        # Daily listening goes straight to the plain HTTP
+                        # duration report.  It never starts the silent preview
+                        # child job or any emulator/client playback first.
+                        reported_only = True
+                        stop_requested = lambda: not permitted()
                         record["active_listening_request_id"] = child_id
-                        record["message"] = ("正在准备一次静音听歌：先核对今日计数、授权素材与输出设备，"
-                                             "不可用时改用真实时长上报。")
+                        record["message"] = ("正在通过 HTTP 上报听歌时长：官方 "
+                            f"{old_count}/{counts[kind][1]} 秒。可随时停止。")
                         save()
-                        def listening_update(value):
+
+                        def fallback_update(value):
+                            # Publish the seconds each segment actually sent,
+                            # so the page shows movement instead of a frozen
+                            # "正在执行" line for the whole 20 minutes.
                             accept(value)
-                            child_job = (value or {}).get("listening_job") if isinstance(value, dict) else None
-                            if isinstance(child_job, dict) and isinstance(child_job.get("message"), str):
-                                record["message"] = child_job["message"]
+                            sent = value.get("reported_seconds") if isinstance(value, dict) else None
+                            seen = value.get("completed") if isinstance(value, dict) else None
+                            if type(sent) in (int, float):
+                                record["message"] = ("正在听歌上报：本次累计已报 "
+                                    f"{int(sent)} 秒，官方 "
+                                    f"{seen if seen is not None else '未读到'}"
+                                    f"/{_TASKS['listening'][1]} 秒。可随时停止。")
                             save()
-                        child = qishui_listening_jobs.execute_listening(config,
-                            {"request_id": child_id, "track_id": track}, journal_root=root,
-                            on_update=listening_update, execution_allowed=permitted)
-                        record["active_listening_request_id"] = ""
-                        if (child.get("listening_job") or {}).get("status") == "listening_blocked":
-                            # Bounded child jobs can be blocked before playback.
-                            # Their long-running fallbacks must still honour a
-                            # queued stop and publish progress, or the run looks
-                            # stuck forever at the listening stage.
-                            reported_only = True
-                            stop_requested = lambda: not permitted()
 
-                            def fallback_update(value):
-                                # Publish the seconds each segment actually sent,
-                                # so the page shows movement instead of a frozen
-                                # "正在执行" line for the whole 20 minutes.
-                                accept(value)
-                                sent = value.get("reported_seconds") if isinstance(value, dict) else None
-                                seen = value.get("completed") if isinstance(value, dict) else None
-                                if type(sent) in (int, float):
-                                    record["message"] = ("正在听歌上报：本次累计已报 "
-                                        f"{int(sent)} 秒，官方 "
-                                        f"{seen if seen is not None else '未读到'}"
-                                        f"/{_TASKS['listening'][1]} 秒。可随时停止。")
-                                save()
-
-                            outcome = _report_listening(config, content, observe, session,
-                                stop=stop_requested, on_update=fallback_update, old_count=old_count)
-                            if stop_requested():
-                                raise _Stopped("已请求停止，听歌兜底已安全中断；未确认的时长不补报。")
-                            if not outcome["ok"]:
-                                raise _Blocked("听歌没有送出可计入的时长：" + str(outcome["reason"]))
-                            listed = qishui_share_jobs._tasks(config, session)
-                            counts = observe(listed)
-                            child = {**child, "listed": listed, "listening_job": {
-                                "request_id": child_id, "status": "listening_reported",
-                                "accepted": True, "ambiguous": False,
-                                "task_counter_increased": counts["listening"][0] > old_count,
-                                "task_complete": counts["listening"][0] >= counts["listening"][1],
-                                "counter_before": {"completed_num": old_count,
-                                                   "total_num": counts["listening"][1]},
-                                "counter_after": {"completed_num": counts["listening"][0],
-                                                  "total_num": counts["listening"][1]},
-                                "counter_comparable": True, "message": outcome["reason"]}}
+                        outcome = _report_listening(config,
+                            {**content, "tracks": ordered[kind]}, observe, session,
+                            stop=stop_requested, on_update=fallback_update, old_count=old_count)
+                        if stop_requested():
+                            raise _Stopped("已请求停止，听歌上报已安全中断；未确认的时长不补报。")
+                        if not outcome["ok"]:
+                            raise _Blocked("听歌没有送出可计入的时长：" + str(outcome["reason"]))
+                        listed = qishui_share_jobs._tasks(config, session)
+                        counts = observe(listed)
+                        child = {"listed": listed, "listening_job": {
+                            "request_id": child_id, "status": "listening_reported",
+                            "accepted": True, "ambiguous": False,
+                            "task_counter_increased": counts["listening"][0] > old_count,
+                            "task_complete": counts["listening"][0] >= counts["listening"][1],
+                            "counter_before": {"completed_num": old_count,
+                                               "total_num": counts["listening"][1]},
+                            "counter_after": {"completed_num": counts["listening"][0],
+                                              "total_num": counts["listening"][1]},
+                            "counter_comparable": True, "message": outcome["reason"]}}
                     accept(child)
                     record["steps_completed"] += 1
                     job = child.get({"comment": "comment_job", "share": "share_action_job",
