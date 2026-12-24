@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -46,7 +48,7 @@ class SigninTargetsTests(unittest.TestCase):
         else:
             request["callback"]({"logs": [], "summary": {}, **(logs or {})})
 
-    def test_task_records_only_accepted_batch_and_copies_callers_targets(self):
+    def test_task_starts_each_target_in_its_own_thread_without_blocking_others(self):
         task = core.Task()
         self.assertEqual(task.targets, [])
         targets = ["weibo"]
@@ -54,12 +56,53 @@ class SigninTargetsTests(unittest.TestCase):
             self.assertTrue(task.start(targets, {}))
             targets.append("tieba")
             self.assertEqual(task.targets, ["weibo"])
-            self.assertEqual(thread.call_args.kwargs["args"][0], ["weibo"])
-            self.assertFalse(task.start(["tieba"], {}))
-            self.assertEqual(task.targets, ["weibo"])
-            task.running = False
+            self.assertEqual(task.last_started, ["weibo"])
+            self.assertEqual(thread.call_args.kwargs["args"], ("weibo", {}))
+            self.assertEqual(thread.call_count, 1)
+            # 已在运行的平台不重复启动；其它平台不必等它结束，各自分线执行。
+            self.assertFalse(task.start(["weibo"], {}))
             self.assertTrue(task.start(["tieba"], {}))
-            self.assertEqual(task.targets, ["tieba"])
+            self.assertEqual(task.targets, ["weibo", "tieba"])
+            self.assertEqual(task.last_started, ["tieba"])
+            self.assertEqual(thread.call_count, 2)
+
+    def test_targets_run_in_parallel_and_complete_independently(self):
+        entered = {key: threading.Event() for key in ("weibo", "tieba")}
+        release = threading.Event()
+
+        def signer_for(key):
+            class FakeSigner:
+                def __init__(self, cfg, log):
+                    self.log = log
+
+                def run(self):
+                    self.log("info", "开始执行")
+                    entered[key].set()
+                    if not release.wait(5):
+                        raise RuntimeError("parallel timeout")
+                    return {"ok": 1}
+
+            return FakeSigner
+
+        fake = {key: (signer_for(key), label)
+                for key, label in (("weibo", "微博超话"), ("tieba", "百度贴吧"))}
+        task = core.Task()
+        with patch.dict(core.SIGNERS, fake):
+            self.assertTrue(task.start(["weibo", "tieba"], {}))
+            # 两个平台必须同时在跑，而不是等前一个结束才轮到下一个。
+            self.assertTrue(entered["weibo"].wait(3))
+            self.assertTrue(entered["tieba"].wait(3))
+            self.assertTrue(task.running)
+            self.assertEqual(sorted(task.targets), ["tieba", "weibo"])
+            release.set()
+            deadline = time.time() + 3
+            while task.running and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertFalse(task.running)
+        self.assertTrue(task.done)
+        self.assertEqual(task.targets, [])
+        self.assertEqual(sorted(task.summary), ["tieba", "weibo"])
+        self.assertEqual([row["m"] for row in task.logs if row["p"] == ""], ["全部完成"])
 
     def test_both_routes_return_independent_target_snapshots(self):
         task = core.Task()

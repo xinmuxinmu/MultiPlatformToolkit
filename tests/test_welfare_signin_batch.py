@@ -87,47 +87,47 @@ class WelfareSigninBatchTests(unittest.TestCase):
         self.assertIn("已关闭开关，已跳过：百度贴吧", self.page.status_label.text())
         self.assertFalse(self.page.signin_pages["tieba"]._starting)
 
-    def test_late_signer_waits_for_running_signer_then_runs_only_itself(self):
+    def test_late_signer_starts_immediately_while_other_signer_is_running(self):
         self.page.start_checkin(["weibo"])
         self.api.take("/signin/api/run")["callback"]({"ok": True})
 
         outcome = self.page.start_checkin(["tieba"])
 
+        # 微博仍在执行中，但贴吧不等它，自己一条独立线程立即启动。
         self.assertEqual(outcome, {"started": [], "pending": ["tieba"]})
-        self.assertEqual(self.page._checkin_launch["tieba"],
-                         {"state": "pending", "error": "", "queued": True})
-        self.assertEqual(self.api.calls("/signin/api/run"), [])
-        self.page._launch_queued_signin()
-        self.assertEqual(self.api.calls("/signin/api/run"), [])
-
-        self.page.signin_pages["weibo"]._running = False
-        self.page._launch_queued_signin()
-
         run = self.api.take("/signin/api/run")
         self.assertEqual(run["body"], {"targets": ["tieba"]})
         self.assertEqual(self.page._checkin_signin_queue, set())
         self.assertEqual(self.page._checkin_launch["tieba"],
                          {"state": "pending", "error": "", "queued": False})
-        run["callback"]({"ok": True})
+        run["callback"]({"ok": True, "targets": ["tieba"]})
         self.assertEqual(self.page._checkin_launch["tieba"], {"state": "started", "error": ""})
         self.assertEqual(self.page._checkin_launch["weibo"], {"state": "started", "error": ""})
+        self.assertTrue(self.page.signin_pages["weibo"]._running)
+        self.assertTrue(self.page.signin_pages["tieba"]._running)
 
-    def test_late_signers_coalesce_while_saving_and_report_actual_rejection(self):
-        self.page.signin_pages["weibo"]._saving_settings = True
+    def test_queued_signers_wait_only_for_their_own_settings_save(self):
+        self.page.signin_pages["tieba"]._saving_settings = True
         self.page.start_checkin(["tieba"])
         self.page.start_checkin(["pojie"])
-        self.assertEqual(self.api.calls("/signin/api/run"), [])
-        self.assertEqual(self.page._checkin_signin_queue, {"pojie", "tieba"})
-
-        self.page.signin_pages["weibo"]._saving_settings = False
-        self.page._launch_queued_signin()
-
+        # 吾爱破解自己没有在保存配置：立即独立提交，不等贴吧。
         run = self.api.take("/signin/api/run")
-        self.assertEqual(run["body"], {"targets": ["pojie", "tieba"]})
-        run["callback"]({"ok": False, "error": "签到服务拒绝启动"})
-        for key in ("pojie", "tieba"):
-            self.assertEqual(self.page._checkin_launch[key],
-                             {"state": "failed", "error": "签到服务拒绝启动"})
+        self.assertEqual(run["body"], {"targets": ["pojie"]})
+        self.assertEqual(self.page._checkin_signin_queue, {"tieba"})
+        self.assertEqual(self.page._checkin_launch["tieba"],
+                         {"state": "pending", "error": "", "queued": True})
+        run["callback"]({"ok": True, "targets": ["pojie"]})
+        self.assertEqual(self.page._checkin_launch["pojie"], {"state": "started", "error": ""})
+
+        # 贴吧自己的配置保存完成后才提交，被后端拒绝时如实记录。
+        self.page.signin_pages["tieba"]._saving_settings = False
+        self.page._launch_queued_signin()
+        tieba_run = self.api.take("/signin/api/run")
+        self.assertEqual(tieba_run["body"], {"targets": ["tieba"]})
+        self.assertEqual(self.page._checkin_signin_queue, set())
+        tieba_run["callback"]({"ok": False, "error": "签到服务拒绝启动"})
+        self.assertEqual(self.page._checkin_launch["tieba"],
+                         {"state": "failed", "error": "签到服务拒绝启动"})
         self.page._launch_queued_signin()
         self.assertEqual(self.api.calls("/signin/api/run"), [])
 

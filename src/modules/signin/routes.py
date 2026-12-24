@@ -74,7 +74,11 @@ def run(body: dict = Body(...)):
     if not targets:
         return JSONResponse({"ok": False, "error": "没有选中任何平台"}, status_code=400)
     started = core.TASK.start(targets, core.load_config())
-    return {"ok": started, "error": "" if started else "正在签到中，等它跑完"}
+    if not started:
+        return {"ok": False, "error": "所选平台正在执行中，未重复启动", "targets": []}
+    with core.TASK.lock:
+        accepted = [t for t in targets if t in core.TASK.last_started]
+    return {"ok": True, "error": "", "targets": accepted}
 
 
 @router.post("/api/pojie-login")

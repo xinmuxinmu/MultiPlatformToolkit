@@ -343,6 +343,45 @@ class PlatformTasksPageTests(unittest.TestCase):
         self.assertIn("执行被阻止", result)
         self.assertIn("听歌上报被拒绝：20555 看广告任务未完成", result)
 
+    def test_stale_interrupted_run_from_previous_process_does_not_block_checkin(self):
+        self.page.on_activate()
+        self.complete_bili_start_refresh()
+        self.page.platform_tabs.setCurrentIndex(2)
+        self.api.complete_post("/douyin-fans/api/config", {"ok": True})
+        fans = self.page.pages[2]
+        for historical in (True, False):
+            with self.subTest(historical=historical):
+                stale_job = {
+                    "status": "run_running",
+                    "message": "正在听歌上报：本次累计已报 366 秒，官方 243/1200 秒。",
+                    "comment_completed": 4, "comment_total": 4,
+                    "share_completed": 1, "share_total": 2,
+                    "listening_seconds": 243, "listening_total": 1200,
+                    "task_complete": False, "historical": historical,
+                    "task_date_is_today": not historical, "observed_date": "2026-12-23",
+                }
+                state = self.fans_state(running=False)
+                state["qishui"]["run_job"] = stale_job
+                state["last_result"] = {"status": "run_running", "message": stale_job["message"],
+                                        "run_job": stale_job}
+                fans._apply_state(state)
+                # 进程退出后残留的“运行中”日志不能再把页面卡在执行中，也不能让一键签到跳过它。
+                self.assertFalse(fans._running)
+                self.assertFalse(fans.checkin_busy())
+                self.assertEqual(fans.checkin_state(), "ready")
+                text = fans.result_view.toPlainText()
+                self.assertIn("上次执行已中断", text)
+                self.assertIn("听歌 243/1200 秒", text)
+                self.assertNotIn("执行中", text)
+
+                self.assertTrue(fans.start())
+                self.assertEqual(self.api.posts[-1]["path"], "/douyin-fans/api/checkin")
+                self.api.complete_post("/douyin-fans/api/checkin", {"ok": True, "started": True})
+                self.assertIn("正在执行抖音圈子签到", fans.result_view.toPlainText())
+                fans._starting = False
+                fans._running = False
+                fans._phase = ""
+
     def test_douyin_checkin_runs_alone_when_qishui_session_expired(self):
         self.page.on_activate()
         self.complete_bili_start_refresh()

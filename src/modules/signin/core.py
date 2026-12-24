@@ -2896,7 +2896,11 @@ def save_config(cfg: dict, *, mirror_credentials: bool = True):
             cookie_accounts.set_credentials(platform, values, source="settings")
 
 class Task:
-    """一次签到任务的运行状态 + 日志缓冲，前端轮询取增量。"""
+    """一次签到任务的运行状态 + 日志缓冲，前端轮询取增量。
+
+    每个平台各自在独立线程中执行（分线并行），互不等待：某个平台结束时它的
+    结果立刻写入 summary 并从 targets 移除，全部平台结束后 running 才变为 False。
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -2907,6 +2911,7 @@ class Task:
         self.targets = []
         self.summary = {}
         self.started_at = 0
+        self.last_started = []
 
     def log(self, platform, level, msg):
         with self.lock:
@@ -2920,57 +2925,74 @@ class Task:
             })
 
     def start(self, targets, cfg):
+        """为尚未在运行的平台各启动一条独立线程；所选平台全在运行中则返回 False。"""
+        requested = list(dict.fromkeys(str(t) for t in (targets or []) if str(t) in SIGNERS))
+        if not requested:
+            return False
         with self.lock:
-            if self.running:
+            self.last_started = []
+            fresh = [key for key in requested if key not in self.targets]
+            if not fresh:
                 return False
-            targets = list(targets)
-            self.targets = list(targets)
-            self.running = True
+            if not self.running:
+                self.logs = []
+                self.seq = 0
+                self.started_at = time.time()
+            self.last_started = list(fresh)
             self.done = False
-            self.logs = []
-            self.seq = 0
+            self.running = True
+            self.targets = list(self.targets) + fresh
             # Running another platform must not erase the previous platform's
             # outcome when its page is opened again.
-            self.summary = {key: value for key, value in self.summary.items() if key not in targets}
-            self.started_at = time.time()
-        threading.Thread(target=self._run, args=(targets, cfg), daemon=True).start()
+            self.summary = {key: value for key, value in self.summary.items() if key not in fresh}
+        for key in fresh:
+            label = SIGNERS[key][1]
+            self.log(key, "head", f"━━━ {label} ━━━")
+            threading.Thread(target=self._run_target, args=(key, cfg or {}),
+                             name=f"signin-{key}", daemon=True).start()
         return True
 
-    def _run(self, targets, cfg):
-        with self.lock:
-            results = dict(self.summary)
+    def _run_target(self, key, cfg):
+        res = {}
         try:
-            for key in targets:
-                cls, label = SIGNERS[key]
-                self.log(key, "head", f"━━━ {label} ━━━")
-                signer = cls(cfg.get(key, {}), lambda lv, m, k=key: self.log(k, lv, m))
-                t0 = time.time()
-                try:
-                    res = signer.run()
-                except SignError as exc:
-                    self.log(key, "error", str(exc))
-                    res = {"error": str(exc)}
-                except Exception as exc:  # noqa: BLE001
-                    self.log(key, "error", f"出了点意外：{exc}")
-                    res = {"error": str(exc)}
-                res["cost"] = round(time.time() - t0, 1)
-                results[key] = res
-
-                if "error" not in res:
-                    parts = []
-                    if res.get("ok"):
-                        parts.append(f"成功 {res['ok']}")
-                    if res.get("already"):
-                        parts.append(f"已签 {res['already']}")
-                    if res.get("fail"):
-                        parts.append(f"失败 {res['fail']}")
-                    self.log(key, "done", " · ".join(parts) if parts else "没有需要签到的项目")
+            cls, _label = SIGNERS[key]
+            platform_cfg = cfg.get(key, {}) if isinstance(cfg, dict) else {}
+            t0 = time.time()
+            try:
+                signer = cls(platform_cfg, lambda lv, m, k=key: self.log(k, lv, m))
+                res = signer.run()
+            except SignError as exc:
+                self.log(key, "error", str(exc))
+                res = {"error": str(exc)}
+            except Exception as exc:  # noqa: BLE001
+                self.log(key, "error", f"出了点意外：{exc}")
+                res = {"error": str(exc)}
+            if not isinstance(res, dict):
+                res = {}
+            res["cost"] = round(time.time() - t0, 1)
+            if "error" not in res:
+                parts = []
+                if res.get("ok"):
+                    parts.append(f"成功 {res['ok']}")
+                if res.get("already"):
+                    parts.append(f"已签 {res['already']}")
+                if res.get("fail"):
+                    parts.append(f"失败 {res['fail']}")
+                self.log(key, "done", " · ".join(parts) if parts else "没有需要签到的项目")
         finally:
+            if not isinstance(res, dict):
+                res = {}
             with self.lock:
+                results = dict(self.summary)
+                results[key] = res
                 self.summary = results
-                self.running = False
-                self.done = True
-            self.log("", "finish", "全部完成")
+                self.targets = [item for item in self.targets if item != key]
+                finished = not self.targets
+                if finished:
+                    self.running = False
+                    self.done = True
+            if finished:
+                self.log("", "finish", "全部完成")
 
 TASK = Task()
 

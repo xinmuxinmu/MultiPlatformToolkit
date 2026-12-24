@@ -147,7 +147,7 @@ def test_running_a_different_platform_keeps_previous_conclusion(monkeypatch):
     with patch.object(core.threading, "Thread"):
         assert task.start(["tieba"], {})
     assert task.summary == {"pojie": {"ok": 1, "fail": 0}}
-    task._run(["tieba"], {})
+    task._run_target("tieba", {})
     assert task.summary["pojie"]["ok"] == 1
     assert task.summary["tieba"]["already"] == 1
     assert "吾爱破解：成功 1" in _format_signin_result(task.summary, [], ["pojie"])

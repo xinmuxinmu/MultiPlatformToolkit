@@ -127,7 +127,7 @@ def _circle_checkin_line(data):
     return ""
 
 
-def _qishui_result_lines(job, result, qishui, probe):
+def _qishui_result_lines(job, result, qishui, probe, live=False):
     job = job if isinstance(job, dict) else {}
     result = result if isinstance(result, dict) else {}
     if not job and not result:
@@ -136,10 +136,12 @@ def _qishui_result_lines(job, result, qishui, probe):
     message = ((_result_message(result) if result else "") or _job_message(job)
                or str(job.get("message") or "")).strip()
     complete = job.get("task_complete") is True or result.get("task_complete") is True
+    active = status in _QISHUI_ACTIVE and bool(live)
     if complete:
         head = "今日任务完成"
     elif status in _QISHUI_ACTIVE:
-        head = "执行中"
+        # 进程重启后旧日志里的“运行中”不会再有线程推进，不能再当作正在执行。
+        head = "执行中" if active else "上次执行已中断"
     elif status == "run_blocked":
         head = "执行被阻止"
     elif status == "run_unconfirmed":
@@ -160,7 +162,7 @@ def _qishui_result_lines(job, result, qishui, probe):
             parts.append(f"{name} {done}/{total} {unit}")
     if parts:
         lines.append("进度：" + " · ".join(parts))
-    if status not in _QISHUI_ACTIVE and not complete:
+    if not active and not complete:
         notice = _qishui_access_notice(qishui if isinstance(qishui, dict) else {},
                                        probe if isinstance(probe, dict) else {})
         if notice:
@@ -183,7 +185,8 @@ def _format_douyin_fans_result(data):
         message = _result_message(last_result).strip()
         lines.append("汽水音乐：执行失败：" + (message or "未返回具体原因。"))
     else:
-        lines.extend(_qishui_result_lines(job, result, qishui, probe))
+        lines.extend(_qishui_result_lines(job, result, qishui, probe,
+                                          live=bool(data.get("running"))))
     return "\n".join(lines)
 
 
@@ -894,8 +897,11 @@ class DouyinFansSimplePage(SimplePlatformPage):
         if (not job and last_result.get("operation") != "circle_checkin"
                 and isinstance(last_result.get("run_job"), dict)):
             job = last_result["run_job"]
-        job_active = str(job.get("status") or "") in _QISHUI_ACTIVE
-        running = bool(data.get("running")) or job_active
+        live = bool(data.get("running"))
+        # 只有本进程确实有后台任务在跑时，日志里的运行中状态才算“执行中”；
+        # 应用退出/重启后残留的 run_running 记录属于上次中断，不能再挡住新一轮启动。
+        job_active = live and str(job.get("status") or "") in _QISHUI_ACTIVE
+        running = live
 
         if self._phase == "checkin":
             if running:

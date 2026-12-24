@@ -117,6 +117,8 @@ PC 会话由 `api.qishui.com/passport/account/info/v2/` 重新检查业务成功
 
 2026-12-22 独立圈子签到不再依赖旧的粉丝团抓包绑定文件（`native_auth_file`）。原生绑定会话存在且校验通过时仍优先使用；缺失或失效时改用抖音聊天模块当前登录的抖音账号 Cookie（与抖音 HTTP 刷新同源，按“当前账号优先、否则仅一个账号”选择，多个账号且无当前账号时不猜测、不提交）。两种来源都写入同一套 scope 校验，Cookie 变化后排队任务以 `circle_binding_changed` 停止；`circle_checkin.source` 标明 `account_bound_native_circle_session` 或 `shared_account_session`。实测 **2026-12-22T01:16:49+08:00** 以 `shared_account_session` 读取官方登录态、圈子资料与今日日历，确认已签到（3 次 GET，无 POST）。
 
+2026-12-24 修复应用退出后日志中残留的 `run_running` / `run_queued` 记录让「平台任务 → 抖音粉丝团」一直显示“执行中”、侧栏一键签到据此判定它仍在运行而跳过启动的问题：页面现在只在 `state.running=true`（本进程确有后台任务在跑）时才把运行中记录当作“执行中”，重启后残留记录显示为“上次执行已中断”并保留历史进度摘要，不再阻塞新一轮圈子签到与汽水任务启动。`state.qishui.run_job` 仍按原样保留历史执行记录，`/qishui-run/stop` 对残留记录的处理不变。
+
 2026-11-30 扫码生产实现通过隔离临时配置实测：真实取码 `waiting`、未扫码查询 `waiting`、取消 `cancelled`，返回有效 PNG，未读取现有账号凭据、未保存新会话、配置未变。另一次空 Cookie 官方账号检查返回业务未登录，不能因 HTTP 200 误判成功。尚未由本人扫码确认；扫码后的成功、失败和取消保存路径以合成 HTTP 响应及离屏 Qt 测试覆盖，不宣称真实账号全程登录已经通过。
 
 ### 预设与统一开始（2026-11-30）

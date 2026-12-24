@@ -346,30 +346,33 @@ class WelfarePage(QWidget):
                 for state in ("started", "pending")}
 
     def _launch_queued_signin(self):
-        if not self._checkin_signin_queue or any(
-                page.checkin_busy() or getattr(page, "_saving_settings", False)
-                for page in self.signin_pages.values()):
+        if not self._checkin_signin_queue:
             return
         signin_keys = [key for key in SIGNIN_TARGETS
                        if key in self._checkin_signin_queue and key in self.signin_pages]
-        self._checkin_signin_queue.clear()
-        for key in signin_keys:
+        # 只等自己正在保存配置的签到项；正在运行或保存配置的其它平台不再阻塞（分线并行）。
+        ready_keys = [key for key in signin_keys
+                      if not getattr(self.signin_pages[key], "_saving_settings", False)]
+        if not ready_keys:
+            return
+        for key in ready_keys:
+            self._checkin_signin_queue.discard(key)
             self._checkin_launch[key] = {"state": "pending", "error": "", "queued": False}
 
         def signin_started(outcome):
             accepted = set(outcome.get("started") or [])
             errors = outcome.get("errors") or {}
-            for key in signin_keys:
+            for key in ready_keys:
                 if SIGNIN_LABELS[key] in accepted:
                     self._checkin_launch[key] = {"state": "started", "error": ""}
                 else:
                     self._checkin_launch[key] = {"state": "failed", "error": errors.get(key)
                         or ("其他签到任务正在执行，请稍后重试" if outcome.get("busy") else "签到任务未启动")}
 
-        self._start_signin_batch(signin_keys, signin_started, notify=True)
+        self._start_signin_batch(ready_keys, signin_started, notify=True)
 
     def _start_signin_batch(self, keys, completed=None, *, notify=False):
-        """All three signers share one backend Task: submit them as one job."""
+        """Each signer runs in its own backend thread: busy signers are skipped, others start."""
         keys = [key for key in SIGNIN_TARGETS if key in {str(item) for item in keys}
                 and key in self.signin_pages]
         outcome = {"started": [], "busy": [], "refused": [], "disabled": [], "errors": {}}
@@ -377,15 +380,26 @@ class WelfarePage(QWidget):
             if completed:
                 completed(outcome)
             return []
-        pages = {key: self.signin_pages[key] for key in keys}
-        if any(page.checkin_busy() or getattr(page, "_saving_settings", False)
-               for page in self.signin_pages.values()):
-            outcome["busy"] = [SIGNIN_LABELS[key] for key in keys]
+        busy_keys = [key for key in keys if self.signin_pages[key].checkin_busy()
+                     or getattr(self.signin_pages[key], "_saving_settings", False)]
+        for key in busy_keys:
+            page = self.signin_pages[key]
+            reason = ("正在保存配置，请稍后重试" if getattr(page, "_saving_settings", False)
+                      and not page.checkin_busy() else "该平台正在执行中，未重复启动")
+            outcome["busy"].append(SIGNIN_LABELS[key])
+            outcome["errors"][key] = reason
+            if not page._starting and not getattr(page, "_saving_settings", False):
+                page._prefer_local_result = True
+                page._result_notice("未重复启动：" + reason)
+                page._update_controls()
+        keys = [key for key in keys if key not in busy_keys]
+        if not keys:
             if notify:
-                self.status_label.setText("签到任务正在执行或保存配置，请等当前任务结束后重试。")
+                self.status_label.setText("签到任务正在执行，未重复启动：" + "、".join(outcome["busy"]))
             if completed:
                 completed(outcome)
             return []
+        pages = {key: self.signin_pages[key] for key in keys}
 
         drafts = {}
         try:
@@ -438,17 +452,40 @@ class WelfarePage(QWidget):
             if not isinstance(data, dict) or data.get("ok") is not True:
                 failed(data.get("error") if isinstance(data, dict) else "响应格式异常")
                 return
-            outcome["started"] = [SIGNIN_LABELS[key] for key in keys]
-            for page in pages.values():
+            accepted = data.get("targets")
+            accepted_keys = ([key for key in keys if key in accepted]
+                             if isinstance(accepted, list) else list(keys))
+            rejected_keys = [key for key in keys if key not in accepted_keys]
+            outcome["started"] = [SIGNIN_LABELS[key] for key in accepted_keys]
+            for key in rejected_keys:
+                page = pages[key]
+                outcome["busy"].append(SIGNIN_LABELS[key])
+                outcome["errors"][key] = "该平台正在执行中，未重复启动"
+                page._starting = False
+                page._running = False
+                page._saving_settings = False
+                page.settings.setEnabled(True)
+                page.save_button.setEnabled(True)
+                page._prefer_local_result = True
+                page._result_notice("未重复启动：该平台正在执行中")
+                page._update_controls()
+            for key in accepted_keys:
+                page = pages[key]
                 page._starting = False
                 page._summary = {}
                 page._last_logs = []
                 page._running = True
-                page._set_result("已启动，正在依次执行所选签到任务…")
+                page._set_result("已启动，正在执行…")
                 page._update_controls()
                 page.poll()
             if notify:
-                self.status_label.setText("已启动签到任务：" + "、".join(outcome["started"]))
+                if outcome["started"]:
+                    text = "已启动签到任务：" + "、".join(outcome["started"])
+                    if outcome["busy"]:
+                        text += "；正在执行，未重复启动：" + "、".join(outcome["busy"])
+                    self.status_label.setText(text)
+                else:
+                    self.status_label.setText("签到任务正在执行，未重复启动：" + "、".join(outcome["busy"]))
             if completed:
                 completed(outcome)
 

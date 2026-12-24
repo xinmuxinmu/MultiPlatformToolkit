@@ -833,7 +833,7 @@ class SigninSimplePage(SimpleApiTaskPage):
             self.start_note.setText(f"按④配置执行{SIGNIN_LABELS[self.target]}签到与已启用的任务。")
         else:
             self.title = "一键签到"
-            self.start_note.setText("按④配置依次执行微博超话、吾爱破解、百度贴吧的签到任务。")
+            self.start_note.setText("按④配置并行执行微博超话、吾爱破解、百度贴吧的签到任务（各平台独立线程，互不等待）。")
         self._settings_loaded = False
         self._settings_dirty = False
         self.settings = TaskSettingsEditor(self.prefix)
