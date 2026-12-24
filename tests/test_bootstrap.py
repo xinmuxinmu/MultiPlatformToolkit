@@ -77,6 +77,7 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(bootstrap.prepare_environment(self.root), self.python)
         self.assertEqual(len(run.call_args_list), 2)
         self.assertIn("venv", run.call_args_list[0].args[0])
+        self.assertIn("--clear", run.call_args_list[0].args[0])
         self.assertIn("pip", run.call_args_list[1].args[0])
         for call in run.call_args_list:
             self.assert_hidden(call.kwargs)
@@ -118,7 +119,7 @@ class BootstrapTests(unittest.TestCase):
         marker = self.python.parent.parent / "toolkit-requirements.sha256"
         marker.write_text(digest, encoding="ascii")
         with (patch.object(bootstrap.sys, "executable", str(self.python)),
-              patch.object(bootstrap.sys, "version_info", (3, 12, 0)),
+              patch.object(bootstrap.sys, "version_info", (3, 15, 3)),
               patch.object(bootstrap, "interpreter_usable") as probe,
               patch.object(bootstrap, "dependencies_ready", return_value=True),
               patch.object(bootstrap.subprocess, "run") as run):
@@ -128,11 +129,22 @@ class BootstrapTests(unittest.TestCase):
 
     def test_different_or_unsupported_interpreter_keeps_version_probe(self):
         with (patch.object(bootstrap.sys, "executable", "C:/Python/python.exe"),
-              patch.object(bootstrap.sys, "version_info", (3, 12, 0))):
+              patch.object(bootstrap.sys, "version_info", (3, 15, 3))):
             self.assertFalse(bootstrap._current_interpreter_matches(self.python))
         with (patch.object(bootstrap.sys, "executable", str(self.python)),
-              patch.object(bootstrap.sys, "version_info", (3, 9, 9))):
+              patch.object(bootstrap.sys, "version_info", (3, 12, 0))):
             self.assertFalse(bootstrap._current_interpreter_matches(self.python))
+
+    def test_interpreter_probe_requires_python_315(self):
+        with patch.object(bootstrap.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertTrue(bootstrap.interpreter_usable(self.python))
+        self.assertIn("(3, 15)", run.call_args.args[0][2])
+
+    def test_python_312_is_rejected_by_main(self):
+        output = io.StringIO()
+        with patch.object(bootstrap.sys, "version_info", (3, 12, 0)), redirect_stdout(output):
+            self.assertEqual(bootstrap.main([]), 1)
+        self.assertIn("Python 3.15", output.getvalue())
 
     def test_dependency_removal_runs_probe_and_repairs_missing_packages(self):
         self.cache_environment()
@@ -202,7 +214,8 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(bootstrap._dependency_cache_path(self.python).exists())
 
     def test_check_argument_forces_environment_diagnostic(self):
-        with (patch.object(bootstrap, "prepare_environment", return_value=self.python) as prepare,
+        with (patch.object(bootstrap.sys, "version_info", (3, 15, 3)),
+              patch.object(bootstrap, "prepare_environment", return_value=self.python) as prepare,
               patch.object(bootstrap, "launch", return_value=0) as launch):
             self.assertEqual(bootstrap.main(["--check"]), 0)
         prepare.assert_called_once_with(force_check=True)
@@ -275,6 +288,7 @@ class BootstrapTests(unittest.TestCase):
 
     def test_main_without_stdout_or_stderr_records_failure_and_restores_streams(self):
         with (patch.object(bootstrap, "ROOT", self.root),
+              patch.object(bootstrap.sys, "version_info", (3, 15, 3)),
               patch.object(bootstrap.sys, "stdout", None),
               patch.object(bootstrap.sys, "stderr", None),
               patch.object(bootstrap, "prepare_environment", side_effect=RuntimeError("offline setup failure"))):

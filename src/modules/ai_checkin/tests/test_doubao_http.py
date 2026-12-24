@@ -4,6 +4,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from email.message import Message
 from unittest import TestCase
@@ -647,12 +648,13 @@ class DoubaoProfileSelectionTests(TestCase):
         for label, expires, token in [("Default", 999, "old-default"), ("Profile 2", 2000, "active-profile2")]:
             folder = self.root / label
             folder.mkdir()
-            with sqlite3.connect(folder / "Cookies") as db:
+            with closing(sqlite3.connect(folder / "Cookies")) as db:
                 db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB, path TEXT, is_secure INTEGER, is_httponly INTEGER, expires_utc INTEGER)")
                 db.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?)",
                            (".doubao.com", "sessionid", token.encode(), "/", 1, 1, int((expires + 11644473600) * 1_000_000)))
                 db.execute("INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?)",
                            (".doubao.com", "tracking", label.encode(), "/", 1, 1, 0))
+                db.commit()
 
     def _read(self, forced=""):
         def copy(source, target):

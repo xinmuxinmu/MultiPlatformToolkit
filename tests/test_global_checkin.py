@@ -149,14 +149,29 @@ class RemainingSwitchTests(TaskSwitchBase):
         ]}})
         self.assertEqual(page._selected_tasks(False), [])
 
-        # 一键签到：续火花默认全选并提交全部任务
+        # 一键签到：先打开浏览器，浏览器就绪前不提交续期任务，也不改动当前勾选
         result = page.start_checkin(["spark"])
-        self.assertEqual(result, {"started": ["spark"]})
-        self.assertEqual(page._selected_tasks(False), ["t1", "t2"])
+        self.assertEqual(result, {"started": [], "pending": ["spark"]})
+        self.assertEqual(page._selected_tasks(False), [])
         self.assertTrue(page.checkin_busy())
+        self.assertEqual(page.checkin_start_status(["spark"])["spark"]["state"], "pending")
+        self.assertEqual(page.start_checkin(["spark"]), {"started": []})
+        init_request = api.get.call_args
+        self.assertEqual(init_request.args[0], "/spark/Api/Init")
+        self.assertEqual(init_request.kwargs["params"], {"account_id": "a1"})
+        self.assertTrue(init_request.kwargs.get("quiet"))
+        api.post.assert_not_called()
+
+        # 浏览器已打开且已登录：再全选提交全部续期任务
+        init_request.args[1]({"code": 200, "data": "Edge 初始化成功，已恢复账号登录态",
+                              "initialized": True, "logged_in": True, "account_id": "a1"})
+        self.assertEqual(page._selected_tasks(False), ["t1", "t2"])
+        self.assertEqual(page.checkin_start_status(["spark"])["spark"]["state"], "pending")
         path, callback = api.post.call_args[0][:2]
         self.assertEqual(path, "/spark/Time/runBatch")
         self.assertEqual(api.post.call_args[1]["body"], {"task_ids": ["t1", "t2"]})
+        callback({"code": 200, "data": "已开始发送，共 2 个任务", "job_id": "job1"})
+        self.assertEqual(page.checkin_start_status(["spark"])["spark"]["state"], "started")
         page.deleteLater()
 
     def test_spark_without_cookie_or_tasks_is_unconfigured(self):
@@ -287,6 +302,9 @@ class FakeApiIo(DeferredApi):
                 return {"code": 200, "data": {
                     "accounts": [{"id": "sp1", "name": "火花主号", "has_cookies": True, "is_active": True}],
                     "active_id": "sp1", "login_pending": False}}
+            if path == "/spark/Api/Init":
+                return {"code": 200, "data": "Edge 初始化成功，已恢复账号登录态",
+                        "initialized": True, "logged_in": True, "account_id": "sp1"}
             if path == "/spark/Time/getlist":
                 return {"code": 200, "data": {"tasks": [
                     {"task_id": "st1", "name": "小明", "time": "08:00", "msg": "早", "send_type": "text"},
@@ -367,6 +385,32 @@ class FakeApiIo(DeferredApi):
                 return {"ok": True}
             return {"ok": True}
         return None
+
+
+class DelayedSparkInitApi(FakeApiIo):
+    """挂起火花浏览器初始化请求，模拟浏览器尚未打开。"""
+
+    def __init__(self):
+        super().__init__()
+        self.spark_init = None
+
+    def _request(self, method, path, body, params, callback, kwargs):
+        if method == "GET" and path == "/spark/Api/Init":
+            self.calls.append((method, path, copy.deepcopy(body), copy.deepcopy(params)))
+            self.spark_init = (callback, kwargs.get("done"), kwargs.get("error"))
+            return
+        super()._request(method, path, body, params, callback, kwargs)
+
+    def release_spark_init(self, data=None, error=None):
+        callback, done, error_callback = self.spark_init
+        self.spark_init = None
+        if error is not None:
+            if error_callback:
+                error_callback(error)
+        else:
+            callback(data)
+        if done:
+            done()
 
 
 class SidebarOneClickTests(unittest.TestCase):
@@ -497,6 +541,56 @@ class SidebarOneClickTests(unittest.TestCase):
         self.assertIn("开关已关闭，已跳过：酷狗音乐", text)
         self.assertEqual(window.side.one_click_button.text(), "一键签到")
         self.assertTrue(window.side.one_click_button.isEnabled())
+
+    def test_spark_one_click_opens_browser_before_starting_all_renewals(self):
+        api = DelayedSparkInitApi()
+        window = self.make_window(api)
+        api.calls.clear()
+        window.side.one_click_button.click()
+
+        spark = window._loaded_pages[self.page_index(window, "火花续期")]
+        self.assertIsNotNone(api.spark_init)
+        init_calls = [call for call in api.calls if call[:2] == ("GET", "/spark/Api/Init")]
+        self.assertEqual(len(init_calls), 1)
+        self.assertEqual(init_calls[0][3], {"account_id": "sp1"})
+        # 浏览器尚未打开：不提交续期任务，一键签到等待后台确认
+        self.assertEqual([call for call in api.calls
+                          if call[:2] == ("POST", "/spark/Time/runBatch")], [])
+        self.assertEqual(spark.checkin_start_status(["spark"])["spark"]["state"], "pending")
+        self.assertTrue(spark.checkin_busy())
+        self.assertIn("等待后台确认：续火花", window.toast_label.text())
+
+        api.release_spark_init(data={"code": 200, "data": "Edge 初始化成功，已恢复账号登录态",
+                                     "initialized": True, "logged_in": True, "account_id": "sp1"})
+        paths = [(call[0], call[1]) for call in api.calls]
+        self.assertLess(paths.index(("GET", "/spark/Api/Init")),
+                        paths.index(("POST", "/spark/Time/runBatch")))
+        batches = [call[2] for call in api.calls if call[:2] == ("POST", "/spark/Time/runBatch")]
+        self.assertEqual(batches, [{"task_ids": ["st1", "st2"]}])
+        self.assertEqual(spark._selected_tasks(False), ["st1", "st2"])
+        self.assertEqual(spark.checkin_start_status(["spark"])["spark"]["state"], "started")
+        window.global_checkin._tick()
+        self.assertIn("已启动：", window.toast_label.text())
+        self.assertIn("续火花", window.toast_label.text())
+        window.global_checkin.stop()
+
+    def test_spark_one_click_browser_failure_never_starts_renewals(self):
+        api = DelayedSparkInitApi()
+        window = self.make_window(api)
+        api.calls.clear()
+        window.side.one_click_button.click()
+        api.release_spark_init(error="浏览器驱动启动失败：测试")
+        self.assertEqual([call for call in api.calls
+                          if call[:2] == ("POST", "/spark/Time/runBatch")], [])
+        spark = window._loaded_pages[self.page_index(window, "火花续期")]
+        status = spark.checkin_start_status(["spark"])["spark"]
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("浏览器驱动启动失败", status["error"])
+        self.assertFalse(spark.checkin_busy())
+        window.global_checkin._tick()
+        self.assertIn("启动失败", window.toast_label.text())
+        self.assertIn("续火花", window.toast_label.text())
+        window.global_checkin.stop()
 
     def test_loading_states_wait_before_dispatch_and_unconfigured_pages_are_skipped(self):
         api = DeferredApi()

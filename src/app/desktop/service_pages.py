@@ -226,6 +226,8 @@ class SparkPage(QWidget):
         self._batch_busy = False
         self._browser_busy = False
         self._send_running = False
+        self._checkin_pending = False
+        self._checkin_launch = {}
         self._risk_paused = None
         self._risk_loading = False
         self._risk_resuming = False
@@ -661,7 +663,8 @@ class SparkPage(QWidget):
     def _update_task_selection(self):
         count = len(self._selected_tasks(False))
         self.task_selected_count.setText(f"已选 {count} 项")
-        self.run_button.setEnabled(bool(count) and not self._batch_busy and not self._send_running)
+        self.run_button.setEnabled(bool(count) and not self._batch_busy and not self._send_running
+                                  and not self._browser_busy and not self._checkin_pending)
 
     def select_tasks(self, mode):
         self._selection_customized = True
@@ -689,27 +692,91 @@ class SparkPage(QWidget):
         return "ready" if self._spark_configured() else "unconfigured"
 
     def checkin_busy(self) -> bool:
-        return bool(self._send_running or self._batch_busy)
+        return bool(self._send_running or self._batch_busy or self._checkin_pending)
 
     def checkin_tasks(self):
         return [CheckinTask("spark", "spark", self.SPARK_TASK_NAME,
                             self.checkin_state(), self.checkin_busy())]
 
+    def checkin_start_status(self, keys):
+        state = dict(self._checkin_launch) if self._checkin_launch else {}
+        return {str(key): dict(state) for key in keys}
+
     def start_checkin(self, keys):
-        """侧栏一键签到：续火花默认全选，直接提交全部定时任务。"""
-        if ("spark" not in keys or not self._spark_configured()
-                or self._batch_busy or self._send_running):
+        """侧栏一键签到：先打开浏览器，浏览器就绪后再全选提交全部续期任务。"""
+        if "spark" not in keys:
             return {"started": []}
+        if self._checkin_pending:
+            return {"started": []}
+        if not self._spark_configured() or self._browser_busy or self._batch_busy or self._send_running:
+            self._checkin_launch = {"state": "failed", "error": "当前无法启动续期，请稍后重试"}
+            return {"started": []}
+        account_id = str(self._active_account_id or "")
+        task_ids = list(self._task_ids)
+        if not account_id or not task_ids:
+            self._checkin_launch = {"state": "failed", "error": "没有可执行的续火花任务"}
+            return {"started": []}
+        self._checkin_pending = True
+        self._checkin_launch = {"state": "pending", "error": ""}
+        self._set_browser_busy(True)
+        self._update_task_selection()
+        self.status.setText("一键签到：正在打开浏览器，就绪后开始全部续期…")
+        try:
+            self.api.get("/spark/Api/Init", self._checkin_browser_ready,
+                         params={"account_id": account_id}, quiet=True,
+                         error=self._checkin_browser_error,
+                         done=lambda: self._set_browser_busy(False))
+        except Exception as exc:  # noqa: BLE001
+            self._checkin_browser_error(str(exc))
+            return {"started": []}
+        return {"started": [], "pending": ["spark"]}
+
+    def _checkin_browser_ready(self, data):
+        if not self._checkin_pending:
+            return
+        value = _payload(data)
+        if not isinstance(data, dict) or data.get("initialized") is not True:
+            self._checkin_browser_error(str(value or "浏览器初始化未完成"))
+            return
+        if data.get("logged_in") is not True:
+            self._checkin_browser_error("浏览器已打开，但抖音账号尚未登录，请先在火花续期页登录账号")
+            return
+        self._show(data)
+        self.refresh()
         task_ids = list(self._task_ids)
         if not task_ids:
-            return {"started": []}
+            self._checkin_browser_error("没有可执行的续火花任务")
+            return
         self.select_tasks("all")
         self._send_running = True
         self._set_browser_busy(self._browser_busy)
         self._update_task_selection()
-        self.api.post("/spark/Time/runBatch", self._batch_started,
-                      body={"task_ids": task_ids}, error=self._send_error)
-        return {"started": ["spark"]}
+        self.status.setText("一键签到：浏览器已打开，正在开始全部续期…")
+        try:
+            self.api.post("/spark/Time/runBatch", self._checkin_batch_started,
+                          body={"task_ids": task_ids}, quiet=True, error=self._checkin_batch_error)
+        except Exception as exc:  # noqa: BLE001
+            self._checkin_batch_error(str(exc))
+
+    def _checkin_browser_error(self, message):
+        reason = str(message or "浏览器初始化失败")
+        self._checkin_pending = False
+        self._checkin_launch = {"state": "failed", "error": reason}
+        self._set_browser_busy(False)
+        self._update_task_selection()
+        self._browser_error("一键签到启动失败：" + reason)
+
+    def _checkin_batch_started(self, data):
+        self._checkin_pending = False
+        self._checkin_launch = {"state": "started", "error": ""}
+        self._batch_started(data)
+
+    def _checkin_batch_error(self, message):
+        reason = str(message or "启动失败")
+        self._checkin_pending = False
+        self._checkin_launch = {"state": "failed", "error": reason}
+        self._send_error(reason)
+        self.status.setText("一键签到启动失败：" + reason)
 
     def select_friends(self, mode):
         self.friends.choose(mode)
@@ -769,7 +836,8 @@ class SparkPage(QWidget):
         step()
 
     def run_task(self):
-        if self._batch_busy or self._send_running or not self._require_active_account():
+        if (self._batch_busy or self._send_running or self._browser_busy
+                or self._checkin_pending or not self._require_active_account()):
             return
         task_ids = self._selected_tasks()
         if task_ids and _confirm(self, "立即发送", f"立即执行所选 {len(task_ids)} 项任务并向好友发送消息？"):

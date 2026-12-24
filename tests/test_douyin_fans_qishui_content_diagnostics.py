@@ -77,10 +77,13 @@ class CatalogueDiagnosticTests(unittest.TestCase):
                 self.assertEqual(attempt["response_bytes"], len(raw))
                 self.assertFalse(result["tracks_available"])
 
-    def test_excessively_nested_json_is_invalid_and_not_echoed(self):
+    def test_excessively_nested_json_is_not_adopted_or_echoed(self):
         raw = b"[" * 3000 + b"0" + b"]" * 3000
         result, attempt = self.fetch(httpx.Response(200, content=raw))
-        self.assertEqual(attempt["body_kind"], "invalid_json")
+        # Python 3.15 的 JSON 解码器不再对 3000 层嵌套抛 RecursionError；
+        # 解析成功后因顶层不是对象而不采用，也不回显正文。
+        self.assertEqual(attempt["body_kind"], "json")
+        self.assertEqual(attempt["message"], "内容 JSON 结构不能确认。")
         self.assertEqual(attempt["response_bytes"], len(raw))
         self.assertFalse(result["tracks_available"])
         self.assertNotIn("[[[[", str(result))

@@ -12,9 +12,12 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+MIN_PYTHON = (3, 15)
+MIN_PYTHON_TEXT = "3.15"
 _FALLBACK_OUTPUT = {}
 IMPORTS = ("fastapi", "uvicorn", "PySide6.QtWidgets", "playwright.sync_api", "Crypto", "apscheduler",
-           "cryptography", "httpx", "PIL", "pillow_heif", "truststore", "certifi", "selenium", "schedule", "requests")
+           "av", "qrcode", "cryptography", "httpx", "PIL", "pillow_heif", "truststore", "certifi",
+           "selenium", "schedule", "requests")
 _IMPORT_ENVIRONMENT = ("PYTHONPATH", "PYTHONHOME", "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONSAFEPATH")
 
 
@@ -156,7 +159,8 @@ print(json.dumps({path: stamp(path) for path in sorted(paths)}))
 
 def interpreter_usable(python):
     try:
-        result = subprocess.run([str(python), "-c", "import sys;sys.exit(0 if sys.version_info >= (3,10) else 1)"],
+        probe = f"import sys;sys.exit(0 if sys.version_info >= {MIN_PYTHON!r} else 1)"
+        result = subprocess.run([str(python), "-c", probe],
                                 capture_output=True, timeout=15, **_child_process_options(capture_output=True))
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -165,7 +169,7 @@ def interpreter_usable(python):
 
 def _current_interpreter_matches(python):
     """Trust the already-running interpreter when it is the selected venv Python."""
-    if sys.version_info < (3, 10):
+    if sys.version_info < MIN_PYTHON:
         return False
     try:
         current = os.path.normcase(os.path.realpath(sys.executable))
@@ -180,10 +184,10 @@ def prepare_environment(root=ROOT, *, force_check=False):
     if not python.is_file() or not (_current_interpreter_matches(python) or interpreter_usable(python)):
         print("正在创建 / 修复 Python 虚拟环境…", flush=True)
         base = getattr(sys, "_base_executable", None) or sys.executable
-        result = subprocess.run([base, "-m", "venv", str(environment)], cwd=root,
+        result = subprocess.run([base, "-m", "venv", "--clear", str(environment)], cwd=root,
                                 **_child_process_options())
         if result.returncode or not python.is_file() or not interpreter_usable(python):
-            raise RuntimeError("虚拟环境创建失败。请确认安装了完整的 Python 3.10+（包含 venv/pip），并查看上方错误。")
+            raise RuntimeError(f"虚拟环境创建失败。请确认安装了完整的 Python {MIN_PYTHON_TEXT}+（包含 venv/pip），并查看上方错误。")
     requirements = root / "requirements.txt"
     digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
     marker = environment / "toolkit-requirements.sha256"
@@ -270,8 +274,8 @@ def main(argv=None):
         for stream in (sys.stdout, sys.stderr):
             if stream and hasattr(stream, "reconfigure"):
                 stream.reconfigure(encoding="utf-8", errors="replace")
-        if sys.version_info < (3, 10):
-            print("需要 Python 3.10 或更新版本。", flush=True)
+        if sys.version_info < MIN_PYTHON:
+            print(f"需要 Python {MIN_PYTHON_TEXT} 或更新版本。", flush=True)
             return 1
         try:
             arguments = list(sys.argv[1:] if argv is None else argv)

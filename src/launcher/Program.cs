@@ -59,7 +59,7 @@ internal static class Program
                         return code;
                     }
                 }
-                throw new InvalidOperationException("未找到可用的 Python 3.10 或更新版本。请安装完整 Python 后重试。");
+                throw new InvalidOperationException("未找到可用的 Python 3.15 或更新版本。请安装完整 Python 后重试。");
             }
         }
         catch (Exception ex)
@@ -92,7 +92,7 @@ internal static class Program
         try
         {
             using (Process process = Process.Start(HiddenStart(python, prefix +
-                "-c " + QuoteArgument("import sys;sys.exit(0 if sys.version_info >= (3,10) else 1)"), root)))
+                "-c " + QuoteArgument("import sys;sys.exit(0 if sys.version_info >= (3,15) else 1)"), root)))
             {
                 process.StandardInput.Close();
                 // Drain both pipes even for a broken interpreter that emits a long diagnostic.

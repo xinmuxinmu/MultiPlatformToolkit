@@ -16,11 +16,11 @@ Windows 日常使用请双击桌面的 **MultiPlatformToolkit.exe**，直接打�
 
 桌面窗口和首页先显示，侧栏菜单及本机服务随后在后台初始化。期间可调整主题和全局设置；服务就绪后自动加载当前页面的数据并启用业务操作。启动失败时窗口会显示原因。火花续期的浏览器依赖在实际使用浏览器时加载，账号迁移和任务恢复仍按原顺序执行。
 
-需要 Python 3.10+，建议使用 Python 3.12，并安装 Chrome 或 Edge 供扫码登录与真实网页操作。没有本机浏览器时可用 `.venv\Scripts\python.exe -m playwright install chromium` 安装 Playwright Chromium。
+需要 Python 3.15+（当前使用 Python 3.15.3），并安装 Chrome 或 Edge 供扫码登录与真实网页操作。没有本机浏览器时可用 `.venv\Scripts\python.exe -m playwright install chromium` 安装 Playwright Chromium。
 
 ```powershell
 # 手动安装与启动
-python -m venv .venv
+py -3.15 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe src/main.py
 

@@ -2,6 +2,7 @@ import base64
 import json
 import sqlite3
 import time
+from contextlib import closing
 
 import httpx
 import pytest
@@ -95,10 +96,11 @@ def _profile(tmp_path, session, key):
     }))
     nonce = b"123456789012"
     encrypted = b"v10" + nonce + AESGCM(key).encrypt(nonce, json.dumps(session).encode(), None)
-    with sqlite3.connect(storage / "state.vscdb") as db:
+    with closing(sqlite3.connect(storage / "state.vscdb")) as db:
         db.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
         db.execute("INSERT INTO ItemTable VALUES (?, ?)", (codearts.SECRET_KEY,
                     json.dumps({"type": "Buffer", "data": list(encrypted)})))
+        db.commit()
     return profile
 
 
