@@ -518,13 +518,17 @@ class QishuiRunTests(unittest.TestCase):
             "listed": self.listed()}
         with patch.object(run, "_report_listening",
                           return_value={"ok": False, "reason": "没有可用的授权抓包"}), \
-                patch.object(run, "_client_listening",
-                             return_value={"ok": False, "reason": "客户端播放器未连接"}) as client:
+                patch("modules.douyin_fans.qishui_client_player.ensure_device",
+                      side_effect=AssertionError("HTTP report must not touch MuMu")) as device, \
+                patch("modules.douyin_fans.qishui_client_player.play_until",
+                      side_effect=AssertionError("HTTP report must not touch the client")) as player:
             out = self.execute()
         self.assertEqual(out["run_job"]["status"], "run_blocked")
         self.assertIn("听歌没有送出可计入的时长", out["run_job"]["message"])
         self.assertIn("没有可用的授权抓包", out["run_job"]["message"])
-        client.assert_called_once()
+        self.assertNotIn("device_unavailable", out["run_job"]["message"])
+        device.assert_not_called()
+        player.assert_not_called()
 
     def test_listening_fallback_publishes_progress_and_stops_before_next_path(self):
         self.complete_other_tasks(11003)
@@ -548,15 +552,12 @@ class QishuiRunTests(unittest.TestCase):
             allowed[0] = False
             return {"ok": False, "reason": "已请求停止，听歌上报已安全中断。"}
 
-        with patch.object(run, "_report_listening", side_effect=report), \
-                patch.object(run, "_client_listening",
-                             side_effect=AssertionError("stop must prevent the next fallback")) as client:
+        with patch.object(run, "_report_listening", side_effect=report):
             out = self.execute(allowed=lambda: allowed[0])
         self.assertEqual(out["run_job"]["status"], "run_stopped")
         self.assertIn("停止", out["run_job"]["message"])
         self.assertTrue(callable(seen["stop"]))
         self.assertTrue(seen["stop"]())
-        client.assert_not_called()
         self.assertTrue(any(item["run_job"].get("listening_seconds") == 300
                             for item in self.updates if item["run_job"].get("stage") == "listening"))
 

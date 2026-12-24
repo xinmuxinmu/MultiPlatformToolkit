@@ -16,7 +16,7 @@ import stat
 import time
 
 from . import qishui, qishui_actions, qishui_jobs, qishui_listening_jobs
-from . import (qishui_client_player, qishui_listening_report, qishui_login,
+from . import (qishui_listening_report, qishui_login,
                qishui_public_audio, qishui_share_action_jobs, qishui_share_jobs)
 
 DEFAULT_COMMENT = "只愿菌心似我心，定不负相思意！"
@@ -288,38 +288,6 @@ def _report_listening(config, content, observe, session, *, stop=None, on_update
     return {"ok": False, "reason": played.get("message") or "听歌上报未能推进官方计数。"}
 
 
-def _client_listening(config, content, track_id, observe, session, *, stop=None, on_update=None):
-    """Fall back to the client's own player when authorized media is stale.
-
-    Capture-derived media is bound to the token it was recorded with, so a new
-    session can never reuse it. The client still holds the native signature the
-    media endpoints require, so it plays and reports instead.
-    """
-    artist = ((content or {}).get("artist") or {}).get("name") or ""
-    if not isinstance(artist, str) or not artist.strip():
-        return {"ok": False, "reason": "实时目录没有可确认的目标歌手，未启动客户端播放。"}
-
-    def counter():
-        try:
-            return observe(qishui_share_jobs._tasks(config, session))["listening"]
-        except _Stopped:
-            raise
-        except Exception:
-            return None
-
-    try:
-        played = qishui_client_player.play_until(
-            config.get("qishui_client_serial", ""), artist.strip(), track_id,
-            counter, _TASKS["listening"][1], stop=stop, on_update=on_update)
-    except _Stopped:
-        raise
-    except Exception as exc:
-        return {"ok": False, "reason": _why(exc)}
-    if played.get("ok") is True:
-        return {"ok": True, "reason": "客户端播放已推进官方听歌计数。"}
-    return {"ok": False, "reason": played.get("message") or "客户端播放未能推进官方计数。"}
-
-
 def _wait(seconds, stop=None):
     """Interruptible pause so a queued stop is never hidden inside sleep()."""
     deadline = time.monotonic() + max(0.0, seconds)
@@ -552,17 +520,10 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
 
                             outcome = _report_listening(config, content, observe, session,
                                 stop=stop_requested, on_update=fallback_update, old_count=old_count)
-                            reasons = [] if outcome["ok"] else [str(outcome["reason"])]
-                            if not outcome["ok"] and not stop_requested():
-                                outcome = _client_listening(config, content, track, observe, session,
-                                    stop=stop_requested, on_update=fallback_update)
-                                if not outcome["ok"]:
-                                    reasons.append(str(outcome["reason"]))
                             if stop_requested():
                                 raise _Stopped("已请求停止，听歌兜底已安全中断；未确认的时长不补报。")
                             if not outcome["ok"]:
-                                raise _Blocked("听歌没有送出可计入的时长："
-                                               + "；".join(dict.fromkeys(reasons)))
+                                raise _Blocked("听歌没有送出可计入的时长：" + str(outcome["reason"]))
                             listed = qishui_share_jobs._tasks(config, session)
                             counts = observe(listed)
                             child = {**child, "listed": listed, "listening_job": {
