@@ -92,6 +92,9 @@ class QishuiRunTests(unittest.TestCase):
     def report_job(self, config, content, observe, session, *, stop=None, on_update=None,
                    old_count=0):
         self.assertTrue(callable(stop))
+        self.assertTrue(content["tracks"])
+        self.assertTrue(all(isinstance(row.get("duration_ms"), int)
+                            for row in content["tracks"]))
         self.reports.append({"old_count": old_count, "content": deepcopy(content)})
         before = self.counts[11003]
         self.counts[11003] = max(before, 1200)

@@ -505,8 +505,13 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                                     f"/{_TASKS['listening'][1]} 秒。可随时停止。")
                             save()
 
+                        order = {row["id"]: pos for pos, row in enumerate(ordered[kind])}
+                        listening_tracks = sorted(
+                            [row for row in (content.get("tracks") or [])
+                             if isinstance(row, dict) and row.get("id") in order],
+                            key=lambda row: order[row["id"]])
                         outcome = _report_listening(config,
-                            {**content, "tracks": ordered[kind]}, observe, session,
+                            {**content, "tracks": listening_tracks}, observe, session,
                             stop=stop_requested, on_update=fallback_update, old_count=old_count)
                         if stop_requested():
                             raise _Stopped("已请求停止，听歌上报已安全中断；未确认的时长不补报。")
