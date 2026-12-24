@@ -33,7 +33,12 @@ _TASKS = {"comment": (11004, 4), "share": (11005, 2), "listening": (11003, 1200)
 _MAX_LISTEN_SEGMENTS = 240  # 1200 seconds / the child player's 5-second minimum.
 _MAX_MEASURED_PLAYBACK_SECONDS = 1800
 _LISTEN_SEGMENT_SECONDS = 60     # one progress write per real minute
-_LISTEN_REPORT_SLACK = 60
+# Official credit lags about one 60-second segment, and each 60-second interval
+# costs ~64 seconds of wall time including its HTTP round trips.  A single
+# segment of slack ran out while the last seconds were still settling (2026-12-24
+# stopped at 1185/1200); four minutes leaves room for the final reports to land
+# and be re-read before giving up.
+_LISTEN_REPORT_SLACK = 240
 _LISTEN_REPORT_LIMIT = 3600
 _LABELS = {"comment": "评论", "share": "分享", "listening": "听歌"}
 _UNITS = {"comment": "条", "share": "次", "listening": "秒"}

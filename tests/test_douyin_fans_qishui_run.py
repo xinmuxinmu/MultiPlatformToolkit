@@ -560,6 +560,43 @@ class QishuiRunTests(unittest.TestCase):
         self.assertTrue(any(item["run_job"].get("listening_seconds") == 300
                             for item in self.updates if item["run_job"].get("stage") == "listening"))
 
+    def test_listening_report_budget_covers_official_credit_lag(self):
+        captured = {}
+
+        def report(config, session, *, tracks, counter, target, on_update=None,
+                   max_seconds, segment_seconds, stop=None):
+            captured["max_seconds"] = max_seconds
+            captured["segment_seconds"] = segment_seconds
+            return {"ok": False, "message": "尚未达标"}
+
+        with patch.object(run.qishui_listening_report, "report_listening", side_effect=report):
+            content = {**self.content, "tracks": [{**row, "duration_ms": 180000}
+                                                  for row in self.content["tracks"]]}
+            outcome = run._report_listening(self.config, content,
+                lambda listed: {11004: (4, 4), 11005: (2, 2), 11003: (1185, 1200)},
+                self.session, old_count=1185)
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(captured["segment_seconds"], 60)
+        self.assertGreaterEqual(captured["max_seconds"], 15 + 240)
+
+
+class ListeningReportSettlementTests(unittest.TestCase):
+    def test_report_loop_rechecks_official_counter_after_budget_expires(self):
+        from modules.douyin_fans import qishui_listening_report as listening_report
+
+        session = {"services": {qishui.API_HOST: {"headers": {"x-tt-token": "offline"}}}}
+        tracks = [{"id": "1", "duration_ms": 180000}]
+        with patch.object(listening_report, "load_reporting_context", return_value=object()):
+            done = listening_report.report_listening({}, session, tracks=tracks,
+                counter=lambda: (1200, 1200), target=1200, max_seconds=0)
+            pending = listening_report.report_listening({}, session, tracks=tracks,
+                counter=lambda: (1185, 1200), target=1200, max_seconds=0)
+        self.assertTrue(done["ok"])
+        self.assertEqual(done["completed"], 1200)
+        self.assertFalse(pending["ok"])
+        self.assertEqual(pending["completed"], 1185)
+        self.assertIn("未在限定时间内达到官方目标", pending["message"])
+
 
 class ListeningStopSmokeTests(unittest.TestCase):
     def test_client_playback_does_not_start_after_stop(self):

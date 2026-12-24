@@ -189,4 +189,12 @@ def report_listening(config, session, *, tracks, counter, target, on_update=None
                     pass
             if outcome.get("stopped") is True:
                 return result(False, "已请求停止，听歌上报已安全中断；未确认的时长不补报。")
+        # The last reported segment can still be settling when the wall-clock
+        # budget expires; read the official counter once more before failing.
+        seen = counter()
+        if seen is None:
+            raise ReportError("counter_unavailable", "未能读取官方听歌计数。")
+        last = seen
+        if seen[0] >= min(target, seen[1]):
+            return result(True, "官方听歌计数已达到目标。")
         return result(False, "上报未在限定时间内达到官方目标。")
