@@ -189,6 +189,40 @@ class QishuiRunTests(unittest.TestCase):
         self.comment.assert_not_called(); self.share.assert_not_called(); self.listen.assert_not_called()
         self.tasks.assert_not_called(); self.catalogue.assert_not_called()
 
+    def test_preflight_distinguishes_artist_and_task_reads_from_expired_login(self):
+        for stage, expected in (("artist_unavailable", "歌手资料"), ("artist_mismatch", "核对设置"),
+                                ("verification_failed", "今日粉丝任务"), ("session_expired", "重新登录")):
+            with self.subTest(stage=stage):
+                self.auth.return_value = {"stage": stage, "connected": False,
+                    "api_available": stage == "verification_failed", "tasks_available": False,
+                    "message": "private-response-token"}
+                out = self.execute(payload={**self.payload, "request_id": "offline-preflight-" + stage})
+                job = out["run_job"]
+                self.assertEqual(job["status"], "run_blocked")
+                self.assertIn(expected, job["message"])
+                self.assertEqual("重新登录" in job["message"], stage == "session_expired")
+                self.assertNotIn("private-response-token", str(out))
+        self.tasks.assert_not_called()
+        self.catalogue.assert_not_called()
+        self.comment.assert_not_called()
+        self.share.assert_not_called()
+        self.report.assert_not_called()
+
+    def test_artist_read_failure_after_task_read_is_blocked_before_any_writes(self):
+        self.catalogue.side_effect = ValueError("private-response-token")
+        out = self.execute()
+        job = out["run_job"]
+        self.assertEqual(job["status"], "run_blocked")
+        self.assertEqual(job["stage"], "preflight")
+        self.assertIn("歌手资料", job["message"])
+        self.assertNotIn("private-response-token", str(out))
+        self.assertEqual(job["steps_completed"], 0)
+        self.assertEqual(out["listed"], self.listed())
+        self.comment.assert_not_called()
+        self.share.assert_not_called()
+        self.report.assert_not_called()
+        self.assertEqual(list(self.root.rglob("*reserved-*")), [])
+
     def test_pc_only_session_never_attempts_tasks_or_child_jobs(self):
         self.session["services"] = {qishui.PC_API_HOST: {}}
         out = self.execute()

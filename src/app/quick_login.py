@@ -32,12 +32,14 @@ def _kill_port(port: int):
     """按调试端口找到进程并整树杀掉。Browser.close 不响应时的兜底。"""
     try:
         out = subprocess.run(["netstat", "-ano"], capture_output=True,
-                             text=True, timeout=10).stdout
+                             text=True, timeout=10,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         pids = {line.split()[-1] for line in out.splitlines()
                 if f":{port} " in line and "LISTENING" in line}
         for pid in pids:
             subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         pass
 
@@ -405,7 +407,8 @@ def read_profile_cookies(key: str, login_url: str, port: int = 0) -> list | None
             proc = subprocess.Popen(
                 [browser, f"--user-data-dir={profile}", f"--remote-debugging-port={probe_port}",
                  "--headless=new", "--no-first-run", "--no-default-browser-check", login_url],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             for _ in range(40):
                 if alive(probe_port):
                     break

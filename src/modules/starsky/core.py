@@ -90,7 +90,10 @@ def run_elevated(executable, args, timeout=180):
 def schedule_args(at):
     if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", at):
         raise ValueError("时间格式应为 HH:MM")
-    command = subprocess.list2cmdline([sys.executable, str(SCRIPT), "--quiet", "--home", str(HOME)])
+    # 计划任务由 Windows 直接启动，不能继承注册进程的 CREATE_NO_WINDOW。
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    python = str(pythonw) if os.name == "nt" and pythonw.is_file() else sys.executable
+    command = subprocess.list2cmdline([python, str(SCRIPT), "--quiet", "--home", str(HOME)])
     return ["/Create", "/TN", TASK_NAME, "/TR", command, "/SC", "DAILY", "/ST", at, "/RL", "HIGHEST", "/F"]
 
 
@@ -325,7 +328,8 @@ def run_checkin(quiet=False):
         if executable is None:
             log("失败：找不到 StarSky.exe，请填写软件路径", quiet)
             return 2
-        subprocess.Popen([str(executable)], cwd=str(executable.parent))
+        subprocess.Popen([str(executable)], cwd=str(executable.parent),
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         deadline = time.monotonic() + timeout
         while process is None and time.monotonic() < deadline:
             time.sleep(.25)

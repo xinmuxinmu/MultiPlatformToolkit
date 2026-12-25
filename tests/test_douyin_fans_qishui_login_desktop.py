@@ -177,6 +177,16 @@ class QishuiLoginDesktopTests(unittest.TestCase):
             self.assertEqual(self.posts(api, "/verify"), [])
             self.assertNotIn("private-", self.visible_text(dialog))
 
+    def test_artist_read_failure_does_not_prompt_for_login_or_echo_response(self):
+        for stage in ("artist_unavailable", "artist_mismatch"):
+            api, dialog = self.make(state(ok=False, configured=True, stage=stage,
+                                          message="private-response-token"))
+            self.assertIn("歌手资料", dialog.message.text())
+            self.assertNotIn("重新登录", dialog.message.text())
+            self.assertNotIn("private-", self.visible_text(dialog))
+            self.assertEqual(dialog.task_status.text(), "未确认")
+            self.assertEqual(self.posts(api, "/verify"), [])
+
     def test_expired_native_session_is_safe_and_not_logged_in(self):
         _api, dialog = self.make(state(connected=True, stage="session_expired",
             message="private-response-token", raw={"token": "private-cookie"}))

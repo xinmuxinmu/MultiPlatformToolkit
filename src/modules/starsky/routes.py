@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from . import accounts as account_store
 from .background import import_current_account
-from .core import resolve_exe
+from .core import resolve_exe, schedule_args
 
 DATA_ROOT = Path(os.environ.get("APP_DATA_DIR") or Path(__file__).resolve().parents[3] / "data")
 HOME = Path(os.environ.get("STARSKY_HOME") or DATA_ROOT / "starsky")
@@ -424,24 +424,7 @@ def create_schedule(body: dict):
         return JSONResponse({"ok": False, "error": "时间格式应为 HH:MM"}, status_code=400)
     if not PYTHON_SCRIPT.exists():
         return JSONResponse({"ok": False, "error": f"找不到脚本：{PYTHON_SCRIPT}"}, status_code=500)
-    tr = subprocess.list2cmdline([sys.executable, str(PYTHON_SCRIPT), "--quiet", "--home", str(HOME)])
-    code, out = _run_schtasks(
-        [
-            "/Create",
-            "/TN",
-            TASK_NAME,
-            "/TR",
-            tr,
-            "/SC",
-            "DAILY",
-            "/ST",
-            at,
-            "/RL",
-            "HIGHEST",
-            "/F",
-        ],
-        timeout=180,
-    )
+    code, out = _run_schtasks(schedule_args(at), timeout=180)
     if code == 1223:
         return JSONResponse(
             {"ok": False, "error": "已取消管理员授权（UAC），计划任务未创建"},

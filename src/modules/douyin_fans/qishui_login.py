@@ -335,11 +335,23 @@ def _check(document, config, *, transport=None):
                 # A heartbeat response, including a success or token headers,
                 # is not a login check or permission to save new credentials.
                 return out
-            metadata, _ = _json_get(client, f"/luna/artists/{artist}/info", params)
+            # The account is logged in. A transient empty artist page does not
+            # imply logout, and must never substitute for matching the target.
+            out.update(stage="artist_unavailable",
+                       message="汽水账号已通过登录检查，暂时无法核对歌手资料，请稍后重试。")
+            status, body, _ = qishui._read_artist_page(client, artist, params, limit=_MAX_RESPONSE)
+            if status != 200 or not body or len(body) > _MAX_RESPONSE:
+                return out
+            metadata = json.loads(body)
+            if (not isinstance(metadata, dict) or "status_code" in metadata
+                    and (type(metadata["status_code"]) is not int or metadata["status_code"] != 0)):
+                return out
             info = qishui.parse_artist(metadata, artist, secrets=qishui._service_secrets(api))
             if info.get("id") != artist or info.get("anchor_uid") != anchor:
+                out.update(stage="artist_mismatch", message="歌手资料与粉丝团目标未能匹配，请核对设置。")
                 return out
-        out["api_available"] = True
+        out.update(api_available=True, stage="verification_failed",
+                   message="汽水账号和歌手资料已核对，暂时无法确认今日粉丝任务，请稍后重试。")
         listed = fans_tasks.fetch_tasks({"artist_id": artist, "anchor_uid": anchor, "room_id": room},
             app_context="qishui", headers=task["headers"], cookies=task["cookies"],
             common_params=task["common_params"], transport=transport)

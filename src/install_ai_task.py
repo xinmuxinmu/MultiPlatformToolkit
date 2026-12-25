@@ -56,15 +56,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if os.name != "nt":
         parser.error("Windows 计划任务仅支持 Windows；其他系统可使用应用内定时。")
+    flags = 0 if sys.stdout and sys.stdout.isatty() else getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if args.remove:
-        return subprocess.call(["schtasks.exe", "/Delete", "/TN", args.task_name, "/F"])
+        return subprocess.call(["schtasks.exe", "/Delete", "/TN", args.task_name, "/F"], creationflags=flags)
     try: content = task_xml(args.time, args.wake)
     except ValueError as exc: parser.error(str(exc))
     handle, filename = tempfile.mkstemp(suffix=".xml", prefix="toolkit-task-")
     os.close(handle)
     try:
         Path(filename).write_text('<?xml version="1.0" encoding="UTF-16"?>\n' + content, encoding="utf-16")
-        result = subprocess.call(["schtasks.exe", "/Create", "/TN", args.task_name, "/XML", filename, "/F"])
+        result = subprocess.call(["schtasks.exe", "/Create", "/TN", args.task_name, "/XML", filename, "/F"],
+                                 creationflags=flags)
     finally:
         Path(filename).unlink(missing_ok=True)
     if result == 0: print(f"Python 每日签到任务已保存，时间 {args.time}。")

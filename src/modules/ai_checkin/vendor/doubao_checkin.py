@@ -645,6 +645,7 @@ def _windows_esentutl_copy(db: pathlib.Path, tmp: pathlib.Path) -> bool:
             [str(esentutl) if esentutl.is_file() else "esentutl",
              "/y", str(db), "/d", str(tmp), "/o"],
             capture_output=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         return False

@@ -2173,12 +2173,13 @@ def _http_json(url, timeout=2):
         return json.loads(r.read().decode("utf-8"))
 
 def launch_browser(browser, profile: Path, url: str, port=9333, keep_open=True):
-    """起一个独立 profile 的浏览器窗口，返回 (进程, 端口)。"""
+    """打开独立的浏览器窗口，返回进程。仅禁止创建控制台，保留登录界面。"""
     profile.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [browser, f"--user-data-dir={profile}", f"--remote-debugging-port={port}",
          "--no-first-run", "--no-default-browser-check", url],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     for _ in range(60):
         try:
             if _http_json(f"http://127.0.0.1:{port}/json/list"):
@@ -2191,7 +2192,8 @@ def launch_browser(browser, profile: Path, url: str, port=9333, keep_open=True):
 def kill_browser(proc):
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                       capture_output=True, timeout=10)
+                       capture_output=True, timeout=10,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         try:
             proc.terminate()

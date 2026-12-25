@@ -24,7 +24,8 @@ def main(argv=None):
             return 2
         args = core.schedule_args(options.schedule) if options.schedule else ["/Delete", "/TN", core.TASK_NAME, "/F"]
         if core.is_admin():
-            return subprocess.run(["schtasks.exe", *args]).returncode
+            flags = 0 if sys.stdout and sys.stdout.isatty() else getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            return subprocess.run(["schtasks.exe", *args], creationflags=flags).returncode
         code, message = core.run_elevated("schtasks.exe", args)
         if message:
             print(message)

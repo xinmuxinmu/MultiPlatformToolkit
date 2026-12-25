@@ -333,12 +333,51 @@ class LoginTests(unittest.TestCase):
                 self.assertTrue(all(request.method == "GET" for request in self.requests))
                 self.assertFalse((self.home / "qishui_sessions").exists())
 
+    def test_empty_artist_recovers_without_repeating_account_or_task_check(self):
+        self.configure_source()
+        seen = []
+        def handler(request):
+            seen.append(request.url.path)
+            if len(seen) == 2:
+                return httpx.Response(200, content=b"")
+            return self.handler(request)
+
+        with patch.object(qishui.time, "sleep") as wait:
+            result = login.verify(transport=httpx.MockTransport(handler))
+        self.assert_safe(result)
+        self.assertTrue(result["connected"])
+        wait.assert_called_once_with(1)
+        self.assertEqual(seen, ["/luna/user/settings", "/luna/artists/11/info",
+                                "/luna/artists/11/info", "/webcast/fansclub/homepage/"])
+
+    def test_unavailable_artist_is_not_logout_or_authorization_to_continue(self):
+        before = core.load_config()
+        for status, body, expected in ((200, b"", 3), (403, b"", 1), (200, b"bad", 1),
+                                       (200, b'{"status_code":1}', 1), (200, b"x" * (login._MAX_RESPONSE + 1), 1)):
+            with self.subTest(status=status, size=len(body)), patch.object(qishui.time, "sleep") as wait:
+                seen = []
+                def handler(request):
+                    if request.url.path == "/luna/user/settings":
+                        return self.handler(request)
+                    seen.append(request.url.path)
+                    return httpx.Response(status, content=body)
+                result = self.connect(transport=httpx.MockTransport(handler))
+                self.assert_safe(result)
+                self.assertEqual(seen, ["/luna/artists/11/info"] * expected)
+                self.assertEqual(wait.call_count, expected - 1)
+                self.assertEqual(result["stage"], "artist_unavailable")
+                self.assertFalse(result["connected"] or result["api_available"] or result["tasks_available"])
+                self.assertNotIn("重新登录", result["message"])
+                self.assertEqual(core.load_config(), before)
+
     def test_wrong_artist_or_anchor_does_not_contact_task_host(self):
         for field, value in (("id", "99"), ("user", {"id": "99"})):
             self.artist["artist_info"][field] = value
             self.requests.clear()
             result = self.connect()
             self.assertFalse(result["connected"])
+            self.assertEqual(result["stage"], "artist_mismatch")
+            self.assertEqual(len(self.requests), 2)
             self.assertTrue(all(r.url.host == qishui.API_HOST for r in self.requests))
             self.artist["artist_info"] = {"id": "11", "name": "Artist", "user": {"id": "22"}}
 

@@ -415,7 +415,15 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
         session = qishui_share_jobs._session(config)
         checked = qishui_login._check(session, config)
         if not all(checked.get(k) is True for k in ("connected", "api_available", "tasks_available")):
-            raise _Blocked("汽水 API 与今日任务登录尚未同时通过检查；请更新有效任务会话后再开始。")
+            if checked.get("stage") == "session_expired":
+                raise _Blocked("汽水登录已过期，请重新登录后再开始。")
+            if checked.get("stage") == "artist_unavailable":
+                raise _Blocked("汽水账号已通过登录检查，暂时无法核对歌手资料，未执行任务。请稍后重试。")
+            if checked.get("stage") == "artist_mismatch":
+                raise _Blocked("歌手资料与粉丝团目标未能匹配，未执行任务。请核对设置。")
+            if checked.get("api_available") is True:
+                raise _Blocked("暂时无法确认汽水今日粉丝任务，未执行任务。请稍后重试。")
+            raise _Blocked("汽水登录状态暂时无法确认，未执行任务。请检查登录状态后重试。")
         check()
         listed = qishui_share_jobs._tasks(config, session)
         counts = observe(listed)
@@ -425,7 +433,10 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                           message="官方今日评论、转发和听歌任务均已完成，没有重复执行。")
             save()
             return _bundle(record, latest)
-        content = qishui_share_jobs._content(config, session)
+        try:
+            content = qishui_share_jobs._content(config, session)
+        except ValueError:
+            raise _Blocked("已读取今日任务，但未能核对实时歌手资料与粉丝团目标，未执行任务。请稍后重试或核对设置。") from None
         latest["content"] = content
         latest["attempts"].extend(content.get("attempts") or [])
         ordered = {kind: _tracks(content, config, payload[kind + "_track_id"])

@@ -24,6 +24,8 @@ _MESSAGES = {
     "configuration_required": "请先关闭此窗口，保存汽水模式及有效的歌手、主播和直播间配置。",
     "session_invalid": "登录信息已失效，请重新登录。",
     "session_expired": "登录已过期，请重新登录。",
+    "artist_unavailable": "已通过账号检查，暂时无法核对歌手资料，请稍后重试。",
+    "artist_mismatch": "歌手资料与粉丝团目标未能匹配，请核对设置。",
     "invalid_request": "请选择本人的 JSON 或 ZIP 登录文件。",
     "capture_invalid": "文件中没有可用的登录信息，请重新选择。",
     "capture_ambiguous": "文件中有多个登录信息，请使用只含本人账号的文件。",

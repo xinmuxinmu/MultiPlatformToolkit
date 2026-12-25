@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -19,7 +20,7 @@ ARTIST_BODY = {"status_code": 0, "artist_info": {
 
 
 class CatalogueDiagnosticTests(unittest.TestCase):
-    def fetch(self, track_response):
+    def fetch(self, track_response, *, retries=0):
         seen = []
 
         def handler(request):
@@ -28,10 +29,11 @@ class CatalogueDiagnosticTests(unittest.TestCase):
                 return httpx.Response(200, json=ARTIST_BODY)
             return track_response
 
-        result = qishui.fetch_content(
-            ARTIST, SERVICE, transport=httpx.MockTransport(handler))
-        self.assertEqual(len(seen), 2)
-        self.assertEqual([request.method for request in seen], ["GET", "POST"])
+        with patch.object(qishui.time, "sleep") as wait:
+            result = qishui.fetch_content(
+                ARTIST, SERVICE, transport=httpx.MockTransport(handler))
+        self.assertEqual(wait.call_count, retries)
+        self.assertEqual([request.method for request in seen], ["GET"] + ["POST"] * (1 + retries))
         self.assertTrue(result["artist_available"])
         self.assertEqual(len(result["attempts"]), 2)
         self.assertNotIn(SECRET, str(result))
@@ -39,13 +41,36 @@ class CatalogueDiagnosticTests(unittest.TestCase):
 
     def test_zero_byte_success_is_empty_and_not_network_failure(self):
         result, attempt = self.fetch(httpx.Response(
-            200, content=b"", headers={"content-type": "application/json"}))
+            200, content=b"", headers={"content-type": "application/json"}), retries=2)
+        self.assertEqual(attempt["empty_retries"], 2)
         self.assertEqual(attempt["body_kind"], "empty")
         self.assertEqual(attempt["response_bytes"], 0)
         self.assertEqual(attempt["http_status"], 200)
         self.assertIsNone(attempt["business_code"])
         self.assertFalse(result["tracks_available"])
         self.assertEqual(result["tracks"], [])
+
+    def test_only_empty_artist_and_catalogue_reads_repeat_and_recover(self):
+        seen = []
+        def handler(request):
+            seen.append((request.method, request.url.path, request.content))
+            if len(seen) in (1, 2, 4):
+                return httpx.Response(200, content=b"")
+            if request.method == "GET":
+                return httpx.Response(200, json=ARTIST_BODY)
+            return httpx.Response(200, json={"tracks": [{"id": "456", "artists": [{"id": ARTIST}],
+                                                      "duration": 120000}]})
+
+        with patch.object(qishui.time, "sleep") as wait:
+            result = qishui.fetch_content(ARTIST, SERVICE, transport=httpx.MockTransport(handler))
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 3, 1])
+        self.assertEqual(seen[:3], [("GET", f"/luna/artists/{ARTIST}/info", b"")] * 3)
+        self.assertEqual(seen[3:], [seen[3]] * 2)
+        self.assertEqual(seen[3][:2], ("POST", f"/luna/artists/{ARTIST}/tracks"))
+        self.assertTrue(result["artist_available"] and result["tracks_available"])
+        self.assertEqual(result["tracks"][0]["duration_ms"], 120000)
+        self.assertEqual([a["empty_retries"] for a in result["attempts"]], [2, 1])
+        self.assertNotIn(SECRET, str(result))
 
     def test_valid_empty_catalogue_remains_available_json(self):
         response = httpx.Response(200, json={"status_code": 0, "tracks": []})

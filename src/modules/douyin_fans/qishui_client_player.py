@@ -61,7 +61,8 @@ def _run(executable, *args, timeout=_TIMEOUT):
     try:
         done = subprocess.run([executable, *args], capture_output=True, text=True,
                               timeout=timeout, encoding="utf-8", errors="replace",
-                              env=_environment())
+                              env=_environment(),
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout or ""

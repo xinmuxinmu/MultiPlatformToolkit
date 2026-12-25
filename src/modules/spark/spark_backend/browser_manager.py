@@ -10,6 +10,7 @@ from spark_backend.config import config, normalize_browser_name
 from spark_backend import runtime
 
 DRIVER_EXE = {'edge': 'msedgedriver.exe', 'chrome': 'chromedriver.exe'}
+_CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 # 共享浏览器的 CDP 调试端口：与抖音账号扫码登录（douyin_accounts.paths.SHARED_BROWSER_CDP_PORT）
 # 保持一致：账号登录优先接入这里初始化的浏览器；反过来初始化时也会接入同一个浏览器。
@@ -87,7 +88,7 @@ def _driver_major(exe_path):
     """读出驱动文件的主版本号"""
     try:
         out = subprocess.run([exe_path, '--version'], capture_output=True,
-                             text=True, timeout=8).stdout or ''
+                             text=True, timeout=8, creationflags=_CREATE_NO_WINDOW).stdout or ''
         m = re.search(r'(\d+)\.\d+\.\d+', out)
         return int(m.group(1)) if m else None
     except Exception:
@@ -210,13 +211,14 @@ def create_webdriver(account_id=None, force_visible=False):
             options = webdriver.ChromeOptions()
         options.debugger_address = f'127.0.0.1:{CDP_PORT}'
         options.add_argument('log-level=3')
-        if browser_name == 'edge':
-            return webdriver.Edge(options=options)
-        return webdriver.Chrome(options=options)
-    options = build_browser_options(account_id, force_visible)
+    else:
+        options = build_browser_options(account_id, force_visible)
+
+    # 新建和接入已有浏览器都要启动驱动服务，窗口可见性仍由浏览器选项决定。
+    popen_kw = {'creation_flags': _CREATE_NO_WINDOW}
     if browser_name == 'edge':
-        return webdriver.Edge(options=options)
-    return webdriver.Chrome(options=options)
+        return webdriver.Edge(options=options, service=webdriver.EdgeService(popen_kw=popen_kw))
+    return webdriver.Chrome(options=options, service=webdriver.ChromeService(popen_kw=popen_kw))
 
 def check_driver():
     """检查浏览器会话是否有效，无效则重置状态并返回错误响应"""

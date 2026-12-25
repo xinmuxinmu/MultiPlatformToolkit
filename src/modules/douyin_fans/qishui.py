@@ -207,6 +207,25 @@ def _track_rows(payload):
     return rows, wrapped
 
 
+def _read_artist_page(client, artist_id, params, *, tracks=False, limit=4 * 1024 * 1024):
+    """Retry only zero-byte 200s on these two fixed, read-only artist pages."""
+    path = f"/luna/artists/{artist_id}/" + ("tracks" if tracks else "info")
+    page = {"count": 50, "cursor": "", "sort_type": 0, "passthrough": {}}
+    delays = (0, 1, 3)
+    for retry, delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        with client.stream("POST" if tracks else "GET", path, params=params,
+                           **({"json": page} if tracks else {})) as response:
+            body = bytearray()
+            for chunk in response.iter_bytes(chunk_size=65536):
+                body.extend(chunk)
+                if len(body) > limit:
+                    break
+            if response.status_code != 200 or body or retry == len(delays) - 1:
+                return response.status_code, body, retry
+
+
 def fetch_content(artist_id, service, *, transport=None):
     """Fetch the first captured artist catalogue page; POST here is a read."""
     out = {"artist": {}, "tracks": [], "attempts": [], "catalogue_complete": False,
@@ -235,24 +254,25 @@ def fetch_content(artist_id, service, *, transport=None):
                        "response_bytes": None, "message": ""}
             out["attempts"].append(attempt)
             try:
-                response = client.request(method, path, params=params, **(
-                    {"json": {"count": 50, "cursor": "", "sort_type": 0, "passthrough": {}}} if method == "POST" else {}))
+                status, body, retries = _read_artist_page(client, artist_id, params, tracks=method == "POST")
             except httpx.HTTPError as exc:
                 attempt["message"] = "汽水内容请求未能核对：" + type(exc).__name__
                 continue
-            attempt.update(http_status=response.status_code, response_bytes=len(response.content))
-            if response.is_redirect or response.is_error:
-                attempt.update(body_kind="redirect" if response.is_redirect else "http_error",
+            attempt.update(http_status=status, response_bytes=len(body))
+            if retries:
+                attempt["empty_retries"] = retries
+            if status != 200:
+                attempt.update(body_kind="redirect" if 300 <= status < 400 else "http_error",
                                message="内容请求未通过，未采用响应。")
                 continue
-            if len(response.content) > 4 * 1024 * 1024:
+            if len(body) > 4 * 1024 * 1024:
                 attempt.update(body_kind="oversize", message="内容响应过大，未采用。")
                 continue
-            if not response.content:
+            if not body:
                 attempt.update(body_kind="empty", message="内容接口未返回正文，不能确认歌曲或任务完成。")
                 continue
             try:
-                payload = response.json()
+                payload = json.loads(body)
             except (ValueError, UnicodeError, RecursionError):
                 attempt.update(body_kind="invalid_json", message="内容响应不是可核对的 JSON，未采用。")
                 continue

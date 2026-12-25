@@ -74,7 +74,8 @@ def _run(adb, *args, timeout=_TIMEOUT):
     try:
         completed = subprocess.run([adb, *args], capture_output=True, text=True,
                                    timeout=timeout, encoding="utf-8", errors="replace",
-                                   env=environment)
+                                   env=environment,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         raise _Failure("adb_unavailable", "未能执行 adb，请确认已安装并加入 PATH。") from None
     return completed.stdout or ""
