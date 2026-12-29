@@ -807,11 +807,13 @@ class _WeiboLoginPanel(QWidget):
         self._start_inflight = False
         self._poll_inflight = False
         self._stage = "idle"
+        self._qr_key = "weibo"
+        self._request_generation = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 10, 4, 4)
         layout.setSpacing(10)
-        self.status = QLabel("点击下方按钮打开微博登录页，用微博 App 扫码并确认，登录成功后 Cookie 会自动保存。")
+        self.status = QLabel("微博网页登录与任务中心使用独立会话。点击「任务中心扫码」可直接获取官方二维码，用当前微博账号扫码确认后自动保存每日任务 Cookie。")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.status)
@@ -824,6 +826,13 @@ class _WeiboLoginPanel(QWidget):
         self.action_button = QPushButton("打开微博扫码登录")
         self.action_button.clicked.connect(self.start)
         actions.addWidget(self.action_button)
+        self.mobile_button = QPushButton("任务中心扫码")
+        self.mobile_button.clicked.connect(self.start_mobile)
+        actions.addWidget(self.mobile_button)
+        self.cancel_button = QPushButton("取消扫码")
+        self.cancel_button.clicked.connect(self._cancel_mobile)
+        self.cancel_button.setEnabled(False)
+        actions.addWidget(self.cancel_button)
         actions.addStretch()
         layout.addLayout(actions)
 
@@ -832,36 +841,54 @@ class _WeiboLoginPanel(QWidget):
         self.timer.timeout.connect(self._poll_status)
 
     def start(self):
+        self._start("weibo")
+
+    def start_mobile(self):
+        self._start("weibo-m")
+
+    def _start(self, key):
         if self._closed or self._start_inflight:
             return
-        if self._stage in {"launching", "waiting"}:
+        if self._stage in {"launching", "waiting", "confirm", "verifying"}:
             return
+        self._qr_key = key
+        self._request_generation += 1
+        generation = self._request_generation
         self._start_inflight = True
         self._stage = "launching"
         self.picture.clear()
         self.action_button.setEnabled(False)
-        self._set_status("正在打开微博登录页…", error=False)
+        self.mobile_button.setEnabled(False)
+        self.cancel_button.setEnabled(key == "weibo-m")
+        starting = "正在获取任务中心官方二维码…" if key == "weibo-m" else "正在打开微博登录页…"
+        self._set_status(starting, error=False)
 
         def loaded(data):
+            if generation != self._request_generation:
+                return
             self._start_inflight = False
             if self._closed:
+                if key == "weibo-m":
+                    self._cancel_mobile()
                 return
             data = data if isinstance(data, dict) else {}
             error = str(data.get("error") or "").strip()
             if data.get("ok") is False:
                 self._fail("打开微博登录页失败：" + (error or "平台未返回原因。"))
                 return
-            self._set_status(error or "正在打开微博登录页…", error=False)
+            self._set_status(error or starting, error=False)
             self.timer.start()
 
         def failed(message):
+            if generation != self._request_generation:
+                return
             self._start_inflight = False
             if self._closed:
                 return
             self._fail("打开微博登录页失败：" + str(message or "本机服务未返回原因。"))
 
         try:
-            self.api.post("/signin/api/weibo-qr-login", loaded, body={}, quiet=True, error=failed)
+            self.api.post(f"/signin/api/{key}-qr-login", loaded, body={}, quiet=True, error=failed)
         except Exception as exc:
             failed(str(exc))
 
@@ -869,8 +896,11 @@ class _WeiboLoginPanel(QWidget):
         if self._closed or self._poll_inflight:
             return
         self._poll_inflight = True
+        generation = self._request_generation
 
         def loaded(data):
+            if generation != self._request_generation:
+                return
             self._poll_inflight = False
             if self._closed:
                 return
@@ -880,7 +910,9 @@ class _WeiboLoginPanel(QWidget):
             qr = str(data.get("qr") or "").strip()
             if qr:
                 self._show_picture(qr)
-            if stage in {"launching", "waiting", "confirm"}:
+            elif self._qr_key == "weibo-m":
+                self.picture.clear()
+            if stage in {"launching", "waiting", "confirm", "verifying"}:
                 self._stage = stage
                 self._set_status(msg or "请用微博 App 扫码并在手机上确认。", error=False)
                 self.action_button.setEnabled(False)
@@ -888,19 +920,21 @@ class _WeiboLoginPanel(QWidget):
             if stage == "success":
                 self._success(msg or "微博登录成功，Cookie 已自动保存。")
                 return
-            if stage == "error":
+            if stage in {"error", "cancelled"}:
                 self._fail(msg or "微博扫码登录失败。")
                 return
             self._set_status(msg or "正在打开微博登录页…", error=False)
 
         def failed(message):
+            if generation != self._request_generation:
+                return
             self._poll_inflight = False
             if self._closed:
                 return
             self._fail("读取微博登录状态失败：" + str(message or "本机服务未返回原因。"))
 
         try:
-            self.api.get("/signin/api/weibo-qr-status", loaded, quiet=True, error=failed)
+            self.api.get(f"/signin/api/{self._qr_key}-qr-status", loaded, quiet=True, error=failed)
         except Exception as exc:
             failed(str(exc))
 
@@ -923,6 +957,8 @@ class _WeiboLoginPanel(QWidget):
         self.timer.stop()
         self._stage = "error"
         self.action_button.setEnabled(True)
+        self.mobile_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
         self.action_button.setText("重新打开微博扫码登录")
         self._set_status(str(message or "微博扫码登录失败。"), error=True)
 
@@ -930,6 +966,8 @@ class _WeiboLoginPanel(QWidget):
         self.timer.stop()
         self._stage = "success"
         self.action_button.setEnabled(True)
+        self.mobile_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
         self.action_button.setText("重新扫码登录")
         self._set_status(str(message or "微博登录成功，Cookie 已自动保存。"), error=False)
         if self.on_saved:
@@ -938,6 +976,23 @@ class _WeiboLoginPanel(QWidget):
     def stop(self):
         self._closed = True
         self.timer.stop()
+        if self._qr_key == "weibo-m" and self._stage in {"launching", "waiting", "confirm", "verifying"}:
+            self._cancel_mobile()
+
+    def _cancel_mobile(self):
+        if self._qr_key != "weibo-m":
+            return
+        self._request_generation += 1
+        self._start_inflight = False
+        self._poll_inflight = False
+        try:
+            self.api.post("/signin/api/weibo-m-qr-cancel", lambda _data: None,
+                          body={}, quiet=True, error=lambda _message: None)
+        except Exception:
+            pass
+        self.timer.stop()
+        self.picture.clear()
+        self._fail("已取消任务中心扫码登录。")
 
 
 class _PojieLoginPanel(QWidget):

@@ -161,6 +161,45 @@ class SimpleTaskPageTests(unittest.TestCase):
         self.assertEqual(saved[-1][0], "微博超话")
         panel.stop()
 
+    def test_weibo_mobile_qr_uses_http_routes_and_marks_saved_after_verification(self):
+        dialog = SigninLoginDialog(self.api)
+        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.deleteLater)
+        panel = dialog.weibo_panel
+        panel.start_mobile()
+        self.api.deliver(self.api.take_post("/signin/api/weibo-m-qr-login"), {"ok": True})
+        for stage in ("waiting", "confirm", "verifying"):
+            panel._poll_status()
+            self.api.deliver(self.api.take_get("/signin/api/weibo-m-qr-status"),
+                             {"stage": stage, "msg": "任务中心扫码中", "qr": ""})
+            self.assertFalse(dialog.saved)
+            self.assertFalse(panel.mobile_button.isEnabled())
+            self.assertTrue(panel.cancel_button.isEnabled())
+        panel._poll_status()
+        self.api.deliver(self.api.take_get("/signin/api/weibo-m-qr-status"),
+                         {"stage": "success", "msg": "任务中心 Cookie 已核验并保存", "qr": ""})
+        self.assertTrue(dialog.saved)
+        self.assertTrue(panel.mobile_button.isEnabled())
+        self.assertFalse(panel.cancel_button.isEnabled())
+        self.assertFalse(any(item["path"] == "/signin/api/weibo-qr-login" for item in self.api.posts))
+
+    def test_weibo_mobile_cancel_discards_stale_poll_response(self):
+        dialog = SigninLoginDialog(self.api)
+        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.deleteLater)
+        panel = dialog.weibo_panel
+        panel.start_mobile()
+        self.api.deliver(self.api.take_post("/signin/api/weibo-m-qr-login"), {"ok": True})
+        panel._poll_status()
+        stale = self.api.take_get("/signin/api/weibo-m-qr-status")
+        panel._cancel_mobile()
+        self.api.take_post("/signin/api/weibo-m-qr-cancel")
+        self.api.deliver(stale, {"stage": "success", "msg": "旧请求", "qr": ""})
+        self.assertFalse(dialog.saved)
+        self.assertIn("已取消", panel.status.text())
+        self.assertTrue(panel.mobile_button.isEnabled())
+        self.assertFalse(panel.timer.isActive())
+
     def test_tieba_login_panel_auto_grabs_saved_session(self):
         dialog = SigninLoginDialog(self.api)
         self.addCleanup(dialog.close)

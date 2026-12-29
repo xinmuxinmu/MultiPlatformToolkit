@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from modules.signin import core
+from modules.signin.mobile_login import MOBILE_QR
 
 UI_PATH = Path(__file__).resolve().parents[2] / "web_ui" / "modules" / "signin" / "ui.html"
 
@@ -41,6 +42,22 @@ def state():
 @router.get("/api/weibo-qr-status")
 def weibo_qr_status():
     return core.QR.snapshot()
+
+
+@router.get("/api/weibo-m-qr-status")
+def weibo_mobile_qr_status():
+    return JSONResponse(MOBILE_QR.snapshot(), headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/weibo-m-qr-login")
+def weibo_mobile_qr_login():
+    started = MOBILE_QR.start()
+    return {"ok": True, "error": "" if started else "任务中心扫码已在进行中"}
+
+
+@router.post("/api/weibo-m-qr-cancel")
+def weibo_mobile_qr_cancel():
+    return {"ok": True, "cancelled": MOBILE_QR.cancel()}
 
 
 @router.get("/api/logs")

@@ -41,6 +41,7 @@ LABELS = {
     "comment_count": "评论数量", "comment_texts": "评论文案", "like_enable": "点赞任务",
     "like_chaohua": "点赞超话", "mtask_enable": "微博任务中心", "mtask_cookie": "任务中心 Cookie",
     "mtask_follow_enable": "任务中心关注", "mtask_hot_search_enable": "任务中心热搜",
+    "mtask_like_enable": "任务中心推荐点赞", "mtask_external_enable": "任务中心外部访问",
     "fans_enable": "粉丝任务", "fans_blogger_uid": "博主 UID", "fans_fans_uid": "粉丝 UID",
     "group_enable": "群聊任务", "group_name": "群聊名称", "group_text": "群消息",
     "dm_enable": "私聊任务", "dm_target": "私聊对象", "dm_morning": "早间文案",
