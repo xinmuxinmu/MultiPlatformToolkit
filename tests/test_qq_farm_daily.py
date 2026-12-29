@@ -15,6 +15,12 @@ def task(**fields):
 
 
 class FarmDailyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(core.Task, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}))
+        self.enterContext(patch.object(core.Task, '_run_luckgod', return_value={'state': 'completed'}))
+        self.enterContext(patch.object(core.Task, '_run_golden_egg', return_value={
+            'state': 'already_signed', 'changed': False, 'verified': True}))
+
     def test_incomplete_signin_response_still_reads_status_and_stock_once(self):
         fake = FakeFarm()
         fake.sign_state, fake.sign_count = False, 0

@@ -52,6 +52,10 @@ class ScheduledReviewTests(unittest.TestCase):
         self.client.grow_free_fan_flowers.return_value = {
             "ok": True, "harvested": 0, "stop_reason": "暂无普通种子"}
         self.constructor = self.enterContext(patch.object(core, "MusicClient", return_value=self.client))
+        self.enterContext(patch.object(core.Task, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}))
+        self.enterContext(patch.object(core.Task, '_run_luckgod', return_value={'state': 'completed'}))
+        self.enterContext(patch.object(core.Task, '_run_golden_egg', return_value={
+            'state': 'already_signed', 'changed': False, 'verified': True}))
         self.enterContext(patch.object(core, "STATE_PATH", self.root / "state.json"))
         self.enterContext(patch.object(core, "load_music", side_effect=lambda: deepcopy(self.config)))
         self.enterContext(patch.object(scheduler, "_SCHEDULER", self.subject))

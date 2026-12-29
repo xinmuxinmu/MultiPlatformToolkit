@@ -89,6 +89,7 @@ EXTRA_API_TASK_TYPES = (
     "extra_download_new_user",
 )
 CLIENT_VIDEO_TYPES = frozenset({"watch_ads_new", "watch_ads_blind_box_singer",
+                                "watch_ads_spbox_singer",
                                 "second_click_ads_singer", "npickone_task_extra_watch_ad",
                                 "blind_task_extra_watch_ad", "extra_download_watch_ads",
                                 "watch_ad_pick_one_reward"})
@@ -405,7 +406,17 @@ class MusicClient:
             {"From": 1, "MedalID": str(medal_id)})
         if code != 0 or not isinstance(data, dict):
             raise QQError(f"拉取勋章任务失败（code={code}）")
-        return _flatten_tasks(data)
+        # The production page uses this response-level flag for the current
+        # medal's deluxe-box entitlement. It is separate from Super VIP.
+        enabled = data.get("SuperBoxEnabled")
+        tasks = []
+        for row in _flatten_tasks(data):
+            task = dict(row)
+            task.pop("_SuperBoxEnabled", None)
+            if _enabled(task.get("SuperBoxOnly")) and type(enabled) is bool:
+                task["_SuperBoxEnabled"] = enabled
+            tasks.append(task)
+        return tasks
 
     def report_task(self, medal_id: str, task: dict) -> tuple[bool, int]:
         code, _ = self._medal_call(
@@ -869,11 +880,11 @@ def _linkless_browsed(task: dict) -> bool:
 
 def _client_requirement(typ: str) -> str:
     if typ in ("extra_download_active_user", "extra_download_new_user"):
-        return "请在 QQ 音乐限时惊喜任务中核对新老用户资格及活动条件"
+        return "免费限时惊喜任务，需广告 SDK 核对新老用户资格及真实安装、激活或浏览结果，当前 HTTP 流程尚未接通"
     if typ in CLIENT_VIDEO_TYPES or typ.startswith("second_click_ads"):
         return "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
     if "listen" in typ or typ.startswith("song_listening"):
-        return "请在 QQ 音乐客户端完整收听对应歌手的歌曲"
+        return "免费完整收听任务，当前尚未验证 HTTP 收听计入对应歌手勋章进度的流程"
     if typ.startswith("mp_reward_light"):
         return "免费歌曲推广任务，当前 HTTP 执行器尚未接入对应广告播放和奖励验证"
     if typ == "ai_sing_singer":
@@ -930,9 +941,11 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
             or _payment_destination(_task_url(task))):
         return "paid", "付费、购买或兑换类任务不自动执行"
     if _enabled(task.get("SuperBoxOnly")):
-        # 例如 watch_ads_spbox_singer（福利任务得乐迷值）SuperBoxOnly=true，
-        # 上报一直返回 20555，实际是超级会员专享而非广告未完成。
-        return "paid", "超级会员专享任务，普通账号无法完成"
+        enabled = task.get("_SuperBoxEnabled")
+        if enabled is False:
+            return "paid", "当前勋章未解锁豪华宝箱权益，解锁需要付款，未执行"
+        if enabled is not True:
+            return "manual", "当前勋章的豪华宝箱权益状态未确认，保留待核对"
     if _number(task.get("Status")) in (3, 4):
         return "unavailable", "服务端已隐藏或结束此任务"
     if _number(task.get("BtnState")) == 1 and not _task_done(task):
@@ -979,7 +992,7 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
                 except TowerGameError:
                     return "manual", "此游戏尚未验证纯 HTTP 流程"
                 return "auto", "HTTP 免费开局，按实际时间计算盖楼轨迹并结算；不支持的规则停止提交"
-            return "auto", "HTTP 免费开局，运行官方合成物理规则后结算并核对任务；不购买或看广告"
+            return "auto", "HTTP 免费开局，运行官方合成物理规则后结算并核对任务，广告恢复体力仍待接入"
         return "auto", "HTTP 开局、按规则逐步配对及结算，核对免费次数和奖励"
     # 活动页的推广标题可能提到分享；实际勋章任务仍可只是浏览。
     # 与官方 handleCommonTask/handlePostTask 一致，仅放行服务端明确
@@ -1514,6 +1527,89 @@ class Task:
                     self.log("info", f"摇钱树：{reason}，本次未提交签到")
                     skipped += 1
 
+            if mc.get("auto_all_free", True) is True and cookie:
+                gold = result["golden_egg"] = self._run_golden_egg(cookie)
+                if gold.get("state") == "signed" and gold.get("verified") is True:
+                    delta = (gold.get("readback") or {}).get("expected_coin_increase")
+                    self.log("success", f"砸金蛋：普通免费签到已核实，金币 +{delta}")
+                    done += 1
+                elif gold.get("state") in ("unconfirmed", "error"):
+                    self.log("warn", "砸金蛋：普通签到结果未确认，未重复提交")
+                    fail += 1
+                elif gold.get("state") == "already_signed":
+                    self.log("info", "砸金蛋：当前 UTC 任务日已签到")
+                    skipped += 1
+                elif gold.get("state") == "all_days_signed":
+                    self.log("info", "砸金蛋：七档普通签到均已领取")
+                    skipped += 1
+                else:
+                    self.log("info", "砸金蛋：普通签到资格或金币奖励未核实，保留免费待办")
+                    skipped += 1
+                game = gold.get("game")
+                if isinstance(game, dict):
+                    result["golden_egg_game"] = game
+                    if game.get("state") == "claimed" and game.get("verified") is True:
+                        self.log("success", f"砸金蛋免费局：首份奖励已核实，金币 +{game.get('reward')}")
+                        done += 1
+                    elif game.get("state") in ("unconfirmed", "error"):
+                        self.log("warn", "砸金蛋免费局：结果尚未确认，未重开或重复领奖")
+                        fail += 1
+                    else:
+                        message = {"quota_exhausted": "今天的免费游戏次数已用完",
+                                   "existing_game": "已有进行中牌局，本次未改动",
+                                   "signin_unconfirmed": "普通签到结果未确认，本次未开局",
+                                   "previous_submission": "当前任务日已有提交记录，未重开",
+                                   "awaiting_ad_revive": "本次选中失败蛋，广告复活仍为免费待办，未放弃牌局"}
+                        self.log("info", "砸金蛋免费局：" + message.get(game.get("state"),
+                                 "免费资格或规则未核实，保留待办"))
+                        skipped += 1
+
+            if mc.get("auto_all_free", True) is True and cookie:
+                luck = result["luckgod"] = self._run_luckgod(cookie)
+                confirmed = sum(1 for action in luck.get("actions", [])
+                                if action.get("verified") is True)
+                if confirmed:
+                    self.log("success", f"迎财神普通签到 {luck.get('signed', 0)} 次，"
+                             f"免费抽取 {luck.get('draws', 0)} 次，金币 +{luck.get('reward', 0)}，均已核实")
+                    done += confirmed
+                if luck.get("state") in ("unconfirmed", "error", "previous_submission"):
+                    self.log("warn", "迎财神存在结果未确认或未结束的提交，未重复执行")
+                    fail += 1
+                elif luck.get("state") == "completed":
+                    if not confirmed:
+                        self.log("info", "迎财神普通签到已完成，已有免费抽取次数已用完")
+                        skipped += 1
+                else:
+                    self.log("info", "迎财神剩余免费任务待后续核验或接续，未使用广告或金币次数")
+                    skipped += 1
+
+            if mc.get("auto_all_free", True) is True and cookie:
+                rain = result["redpacket_rain"] = self._run_redpacket_rain(cookie)
+                reconciled = [row for row in rain.get("reconciled", []) if row.get("verified") is True]
+                if reconciled:
+                    amount = sum(row.get("reward", 0) for row in reconciled)
+                    self.log("success", f"红包雨此前延迟到账的 {amount} 金币已补核验，未重复游戏或领奖")
+                    done += len(reconciled)
+                confirmed = sum(1 for action in rain.get("actions", [])
+                                if action.get("verified") is True)
+                if confirmed:
+                    self.log("success", f"红包雨已核实 {confirmed} 局的扣次与奖励，"
+                             f"金币 +{rain.get('reward', 0)}")
+                    done += confirmed
+                if rain.get("pending_coin_increase", 0):
+                    self.log("warn", f"红包雨游戏已结算，另有 {rain.get('pending_coin_increase')} 金币"
+                             "响应与到账存在差额，未重发结算")
+                if rain.get("state") in ("unconfirmed", "error", "previous_submission"):
+                    self.log("warn", "红包雨存在结果未确认或未结束的提交，未重复开局或领奖")
+                    fail += 1
+                elif not confirmed or rain.get("state") == "batch_limit":
+                    messages = {"quota_exhausted": "红包雨当前时段的已有免费次数已用完",
+                                "not_available": "红包雨当前没有已核实的免费资格",
+                                "batch_limit": "红包雨本批次已核实，剩余免费次数待接续"}
+                    self.log("info", messages.get(rain.get("state"),
+                             "红包雨免费资格或游戏规则尚未核实，保留待办"))
+                    skipped += 1
+
             # 乐迷勋章：逐枚签到，单枚失败不影响其他勋章
             discovered_pools, pool_errors = [], []
             if not mc.get("medal_enable", True):
@@ -1672,6 +1768,58 @@ class Task:
             return {"state": "error", "changed": getattr(exc, "changed", False) is True,
                     "verified": False, "msg": str(exc), "at": int(time.time())}
 
+    def _run_golden_egg(self, cookie: str) -> dict:
+        from modules.qq_tasks.golden_egg import GoldenEggError, perform_free_sign_in
+        from modules.qq_tasks.golden_egg_game import perform_free_game
+        try:
+            client = MusicClient(cookie)
+            result = perform_free_sign_in(client)
+            if not isinstance(result, dict):
+                raise GoldenEggError("金蛋返回状态未确认")
+            result = {**result, "at": int(time.time())}
+            if result.get("state") == "unconfirmed":
+                result["game"] = {"state": "signin_unconfirmed", "verified": False,
+                                  "changed": False, "reward": 0}
+                return result
+            try:
+                game = perform_free_game(client)
+                if not isinstance(game, dict):
+                    raise GoldenEggError("金蛋免费局返回状态未确认")
+                result["game"] = game
+            except (QQError, GoldenEggError, OSError):
+                result["game"] = {"state": "error", "verified": False,
+                                  "reward": 0, "msg": "金蛋免费局结果未确认"}
+            return result
+        except (QQError, GoldenEggError, OSError) as exc:
+            return {"state": "error", "changed": getattr(exc, "changed", False) is True,
+                    "verified": False, "msg": "金蛋读取或签到结果未确认", "at": int(time.time())}
+
+    def _run_luckgod(self, cookie: str) -> dict:
+        from modules.qq_tasks.golden_egg import GoldenEggError
+        from modules.qq_tasks.luckgod import perform_free_tasks
+        try:
+            result = perform_free_tasks(MusicClient(cookie))
+            if not isinstance(result, dict):
+                raise GoldenEggError("迎财神结果未确认")
+            return {**result, "at": int(time.time())}
+        except (QQError, GoldenEggError, OSError):
+            return {"state": "error", "verified": False, "actions": [],
+                    "signed": 0, "draws": 0, "reward": 0,
+                    "msg": "迎财神读取或执行结果未确认", "at": int(time.time())}
+
+    def _run_redpacket_rain(self, cookie: str) -> dict:
+        from modules.qq_tasks.golden_egg import GoldenEggError
+        from modules.qq_tasks.redpacket_rain import perform_free_tasks
+        try:
+            result = perform_free_tasks(MusicClient(cookie))
+            if not isinstance(result, dict):
+                raise GoldenEggError("红包雨结果未确认")
+            return {**result, "at": int(time.time())}
+        except (QQError, GoldenEggError, OSError):
+            return {"state": "error", "verified": False, "actions": [],
+                    "played": 0, "reward": 0, "msg": "红包雨读取或执行结果未确认",
+                    "at": int(time.time())}
+
     def _run_redpack(self, cookie: str, medal_ids: list[str]) -> dict:
         """荣誉榜抢红包：只在有剩余次数时抢可抢红包。"""
         from modules.qq_tasks.red_pack import RedPackError, grab_red_packs
@@ -1684,7 +1832,11 @@ class Task:
             except (QQError, RedPackError) as exc:
                 self.log("warn", f"荣誉榜红包 {mid}：{exc}")
                 fail += 1
-                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                partial = getattr(exc, "partial", {})
+                confirmed = len(partial.get("grabbed") or [])
+                total += confirmed
+                done += int(confirmed > 0)
+                rows.append({"medal_id": mid, **partial, "ok": False, "error": str(exc)})
                 continue
             rows.append({"medal_id": mid, **result})
             total += len(result.get("grabbed") or [])
@@ -1839,6 +1991,29 @@ class Task:
                         self.log("info", f"{name}：回读后补做了 {tr['followup_count']} 项新开放的免费浏览任务")
                     for message in tr.get("action_messages", []):
                         self.log("info", f"{name}：{message}")
+                    if monthly_rewards and not tr["verify_error"]:
+                        from .promotion_rewards import Error as PromotionRewardError, claim_earned_rewards
+                        task_types = _selected_task_types(selected)
+                        promotion = [row for row in tr["tasks"]
+                                     if row.get("type") == "mp_reward_light" and row.get("free") is True]
+                        if (len(promotion) == 1 and
+                                (task_types is None or "mp_reward_light" in task_types)):
+                            try:
+                                resource = claim_earned_rewards(client, mid, promotion[0])
+                                m["promotion_rewards"] = resource
+                                # Resource claims do not change the medal's task counters.
+                                done += sum(receipt["reward_verified"] is True
+                                            for receipt in resource.get("receipts", []))
+                                fail += int(not resource["ok"])
+                                self.log("info" if resource["ok"] else "warn",
+                                         f"{name}：{resource['msg']}，独唱推广勋章进度另行核对")
+                            except (PromotionRewardError, OSError) as exc:
+                                code = getattr(exc, "error_code", None)
+                                detail = f"（code={code}）" if type(code) is int else ""
+                                m["promotion_rewards"] = {"ok": False, "reward_verified": False,
+                                                          "error_code": code}
+                                self.log("warn", f"{name}：电力值奖励状态或领取未确认{detail}，未重试")
+                                fail += int(getattr(exc, "error_source", None) != "request")
                     if farm_rewards and not tr["verify_error"]:
                         from .farm_signin import run_selected_rewards
                         rewards = run_selected_rewards(client, tr["tasks"], selected, farm_checked)
@@ -1887,6 +2062,30 @@ class Task:
                 except QQError as exc:
                     self.log("warn", f"{name}：卡池入口读取失败 {exc}")
 
+            if tasks_enable and monthly_rewards:
+                # 签到完成不代表其广告加奖已领取。欧气盲盒只使用真实已有票。
+                from .blind_box import BlindBoxError, claim_free_medal_box
+                from .free_status import daily_guard_status, medal_box_task_status
+                activity = m["free_activity"] = {}
+                try:
+                    activity["daily_guard"] = daily_guard_status(client, mid)
+                    self.log("info", f"{name}：{activity['daily_guard']['msg']}")
+                except (QQError, BlindBoxError):
+                    activity["daily_guard"] = {"verified": False, "error": "每日守护广告奖励回读失败"}
+                    self.log("warn", f"{name}：每日守护广告奖励回读失败，保留待核对")
+                try:
+                    activity["blind_progress"] = progress = medal_box_task_status(client, mid, m.get("tasks"))
+                    self.log("info" if progress["verified"] else "warn", f"{name}：{progress['msg']}")
+                except (QQError, BlindBoxError):
+                    activity["blind_progress"] = {"verified": False, "error": "欧气盲盒内部阶段回读失败"}
+                    self.log("warn", f"{name}：欧气盲盒内部阶段回读失败，票数和领取仍单独核对")
+                try:
+                    activity["blind"] = box = claim_free_medal_box(client, mid)
+                    self.log("info" if box.get("ok") else "warn", f"{name}：{box['msg']}")
+                except (QQError, BlindBoxError, OSError):
+                    activity["blind"] = {"verified": False, "error": "欧气盲盒资格或提交状态未确认"}
+                    self.log("warn", f"{name}：欧气盲盒资格或提交状态未确认，未重试")
+
             if not m.get("name"):
                 m["name"] = f"勋章 {mid}"
 
@@ -1930,7 +2129,7 @@ class Task:
             self.log("warn", error)
         for pool in pools:
             row = {"pool": pool, "signin": None, "visits": None, "flip": None,
-                   "match": None, "miner": None}
+                   "match": None, "miner": None, "blind": None, "collect": None, "status": None}
             try:
                 row["signin"] = client.card_pool_signin(pool)
                 if row["signin"].get("already"):
@@ -1964,6 +2163,18 @@ class Task:
                     row["visits"] = {"ok": False, "error": str(exc)}
                     self.log("warn", f"抽卡页 {pool}：{exc}")
                     result["fail"] += 1
+                from .blind_box import BlindBoxError, claim_free_card_box
+                from .card_tasks import CardTaskError
+                try:
+                    row["blind"] = box = claim_free_card_box(client, pool)
+                    result["done"] += int(box.get("reward_verified") is True)
+                    result["pending"] += int(box.get("changed") is True
+                                              and box.get("reward_verified") is not True)
+                    self.log("success" if box.get("reward_verified") else "info"
+                             if box.get("ok") else "warn", f"抽卡页 {pool}：{box['msg']}")
+                except (QQError, BlindBoxError, CardTaskError, OSError):
+                    row["blind"] = {"ok": False, "error": "歌词卡盲盒资格或提交状态未确认"}
+                    self.log("warn", f"抽卡页 {pool}：歌词卡盲盒资格或提交状态未确认，未重试")
                 try:
                     row["flip"] = client.flip_card_challenge(pool)
                     flip = row["flip"]
@@ -2026,7 +2237,45 @@ class Task:
             else:
                 row["flip"] = {"ok": False, "manual": True,
                                "reason": "开启全部免费任务后可自动使用免费翻卡次数"}
+            if play_free_games:
+                from .free_status import card_pool_status
+                from .card_collect import CollectError, claim_available as claim_collect_rewards
+                from .card_tasks import CardTaskError
+                try:
+                    collect = row["collect"] = claim_collect_rewards(client, pool)
+                    result["done"] += len(collect["claimed"])
+                    result["pending"] += collect["pending"]
+                    result["fail"] += int(collect["ok"] is not True)
+                    self.log("warn" if collect["ok"] is not True else
+                             "success" if collect["claimed"] else "info",
+                             f"抽卡页 {pool}：{collect['msg']}")
+                except (QQError, CollectError, CardTaskError, OSError):
+                    row["collect"] = {"ok": False, "error": "歌词卡收集奖励读取或核验失败"}
+                    self.log("warn", f"抽卡页 {pool}：收集奖励读取或核验失败，未重复领取")
+                    result["fail"] += 1
+                try:
+                    status = row["status"] = card_pool_status(
+                        client, pool, executions={"match": row["match"], "miner": row["miner"]})
+                    self.log("info", f"抽卡页 {pool}：免费任务进度 {status['free_done']}/{status['free_total']}"
+                             f"，仍有 {status['free_remaining']} 项未完成或待核对")
+                    for item in status["tasks"]:
+                        if item["free"] and not item["done"]:
+                            progress = (f"{item['finish']}/{item['need']}"
+                                        if item["need"] else "专用游戏进度")
+                            self.log("info", f"抽卡页 {pool}待办 {item['name']}（{progress}），{item['reason']}")
+                    for error in status["errors"]:
+                        self.log("warn", f"抽卡页 {pool}：{error}")
+                    collect = status.get("collect") or {}
+                    if collect.get("claimable"):
+                        self.log("info", f"抽卡页 {pool}：仍有 {collect['claimable']} 项收集奖励可领取，详见领奖结果及核验限制")
+                except (QQError, BlindBoxError, CardTaskError):
+                    row["status"] = {"ok": False, "verified": False, "error": "歌词卡完整任务回读失败"}
+                    self.log("warn", f"抽卡页 {pool}：完整任务回读失败，未确认全部完成")
             result["pools"].append(row)
+        result["free_remaining"] = sum((r.get("status") or {}).get("free_remaining", 0)
+                                         for r in result["pools"])
+        result["status_verified"] = bool(result["pools"]) and all(
+            (r.get("status") or {}).get("verified") is True for r in result["pools"])
         result["at"] = int(time.time())
         return result
 

@@ -1,0 +1,641 @@
+{
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "scope": {
+    "medal": "974436",
+    "pool": "974419-1",
+    "http_only": true,
+    "miner_browser_enable": false,
+    "configuration_unchanged": true
+  },
+  "resource_validation": {
+    "at": "2026-12-29T18:14:40.005109+08:00",
+    "read_rpcs": 13,
+    "reward_write_requests": 1,
+    "new_verified_rewards": 1,
+    "new_verified_draws": 0,
+    "errors": [],
+    "cards": [
+      {
+        "pool": "974419-1",
+        "balance_before": 642,
+        "collection_result": {
+          "ok": true,
+          "changed": false,
+          "attempted": 0,
+          "claimed": [],
+          "reward": 0,
+          "pending": 0,
+          "error_code": null,
+          "reward_verified": false,
+          "before": {
+            "finish": 64,
+            "need": 64,
+            "reward_tasks": 0,
+            "claimable": 0,
+            "supported_claimable": 0,
+            "unsupported_claimable": 0,
+            "unclaimed": 0,
+            "unknown": 0,
+            "verified": true,
+            "tasks": []
+          },
+          "after": {
+            "finish": 64,
+            "need": 64,
+            "reward_tasks": 0,
+            "claimable": 0,
+            "supported_claimable": 0,
+            "unsupported_claimable": 0,
+            "unclaimed": 0,
+            "unknown": 0,
+            "verified": true,
+            "tasks": []
+          },
+          "balance_after": null,
+          "msg": "当前没有已核实可自动领取的收集抽卡奖励"
+        },
+        "status": {
+          "ok": true,
+          "verified": true,
+          "tasks": [
+            {
+              "name": "本页面开通超级会员，享专属权益",
+              "type": 1,
+              "finish": 0,
+              "need": 1,
+              "done": false,
+              "free": false,
+              "completion_verified": true,
+              "verified": true,
+              "state": "paid",
+              "reason": "开通会员需要付款，未执行"
+            },
+            {
+              "name": "看视频，赢抽卡机会",
+              "type": 2,
+              "finish": 8,
+              "need": 8,
+              "done": true,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "done",
+              "reason": "服务端任务进度已完成"
+            },
+            {
+              "name": "看视频，开歌词卡盲盒",
+              "type": 7,
+              "finish": 0,
+              "need": 1,
+              "done": false,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "pending",
+              "reason": "广告子进度 0/4，可用盲盒票 0",
+              "blind": {
+                "tickets": 0,
+                "drawn_today": false,
+                "finish": 0,
+                "need": 4
+              }
+            },
+            {
+              "name": "小红书带“年度音乐诗篇”话题分享海报",
+              "type": 6,
+              "finish": 1,
+              "need": 1,
+              "done": true,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "done",
+              "reason": "服务端任务进度已完成"
+            },
+            {
+              "name": "参与星光矿工挑战，赢抽卡机会",
+              "type": 16,
+              "finish": 0,
+              "need": 0,
+              "done": false,
+              "free": true,
+              "completion_verified": false,
+              "verified": true,
+              "state": "pending",
+              "reason": "星光矿工使用专用体力，0/0 不表示已完成"
+            },
+            {
+              "name": "挑战卡了个卡，赢惊喜奖品",
+              "type": 15,
+              "finish": 0,
+              "need": 0,
+              "done": false,
+              "free": true,
+              "completion_verified": false,
+              "verified": true,
+              "state": "pending",
+              "reason": "卡了个卡使用专用游戏次数，0/0 不表示已完成"
+            },
+            {
+              "name": "参与翻卡挑战，赢抽卡机会",
+              "type": 14,
+              "finish": 3,
+              "need": 6,
+              "done": false,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "pending",
+              "reason": "翻卡免费次数与广告增加次数单独核对"
+            },
+            {
+              "name": "收听封茗囧菌歌曲10分钟",
+              "type": 3,
+              "finish": 0,
+              "need": 10,
+              "done": false,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "pending",
+              "reason": "尚未验证网页收听计入此任务的流程"
+            },
+            {
+              "name": "收藏封茗囧菌歌曲",
+              "type": 4,
+              "finish": 1,
+              "need": 1,
+              "done": true,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "done",
+              "reason": "服务端任务进度已完成"
+            },
+            {
+              "name": "邀请好友首次抽卡",
+              "type": 5,
+              "finish": 0,
+              "need": 100,
+              "done": false,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "pending",
+              "reason": "需要真实好友首次抽卡，不创建虚假受邀账号"
+            },
+            {
+              "name": "关注“QQ音乐歌词卡”小红书",
+              "type": 6,
+              "finish": 1,
+              "need": 1,
+              "done": true,
+              "free": true,
+              "completion_verified": true,
+              "verified": true,
+              "state": "done",
+              "reason": "服务端任务进度已完成"
+            }
+          ],
+          "balance": 642,
+          "collect": {
+            "finish": 64,
+            "need": 64,
+            "reward_tasks": 0,
+            "claimable": 0,
+            "supported_claimable": 0,
+            "unsupported_claimable": 0,
+            "unclaimed": 0,
+            "unknown": 0,
+            "verified": true,
+            "tasks": []
+          },
+          "free_total": 10,
+          "free_done": 4,
+          "free_remaining": 6,
+          "free_unknown": 2,
+          "all_free_done": false,
+          "errors": []
+        },
+        "balance_after": 642
+      }
+    ],
+    "medal": {
+      "finish": 14,
+      "need": 37
+    },
+    "merge_read_requests": 1,
+    "merge": {
+      "current": 0,
+      "max": 1,
+      "ad_recovery": {
+        "remaining": 2,
+        "gain": 1,
+        "verified": true
+      }
+    },
+    "daily_guard": {
+      "signed": true,
+      "ad_bonus_done": false,
+      "ad_bonus_value": 6,
+      "reward_verified": false,
+      "msg": "每日守护广告奖励未领取，配置为 6 乐迷值，HTTP 广告流程尚未接通"
+    },
+    "redpack": {
+      "left": 0,
+      "packs": 0,
+      "status": 1
+    },
+    "monthly_box": {
+      "state": "nothing_available",
+      "exp": 70,
+      "next": 100,
+      "msg": "当月宝箱暂无可领的普通乐迷值，经验 70/100"
+    },
+    "family": {
+      "honor": 6460,
+      "cur_level": 2,
+      "chance": 0,
+      "claimable": 0
+    },
+    "moneytree_http_requests": 9,
+    "moneytree": {
+      "state": "claimed",
+      "changed": true,
+      "verified": true,
+      "rewards": [
+        {
+          "rewardId": 2489,
+          "rewardCount": 50
+        }
+      ],
+      "readback": {
+        "date": "2026-12-29",
+        "week_day": 2,
+        "wait_before": 3,
+        "unit": "water",
+        "asset_id": 800,
+        "inventory_before": 1200,
+        "expected_delta": 50,
+        "response_reward_matches": true,
+        "wait_after": 4,
+        "inventory_after": 1250,
+        "inventory_delta": 50,
+        "day_state_after": 1
+      }
+    },
+    "configuration_unchanged": true,
+    "new_verified_water": 50,
+    "counter_correction": "汇总补入同次运行中已由库存独立核实的摇钱树小时奖励"
+  },
+  "main_list_delta": {
+    "at": "2026-12-29T18:15:39.985196+08:00",
+    "reads": 1,
+    "writes": 0,
+    "previous_count": 35,
+    "current_count": 37,
+    "added_or_renamed": [
+      {
+        "type": "page_browsed",
+        "title": "小红书分享你抽到的开年好运系列盲盒！赢灵隐文创周边",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "auto",
+        "reason": "按服务端声明访问任务网页后上报，再核对进度"
+      },
+      {
+        "type": "page_browsed",
+        "title": "小红书分享你抽到的彩虹绵绵系列盲盒！赢泡泡玛特盲盒",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "auto",
+        "reason": "按服务端声明访问任务网页后上报，再核对进度"
+      }
+    ],
+    "all_pending": [
+      {
+        "type": "open_medal_quarter_supvip_singer",
+        "title": "【限量5000份】开通超会年卡! 得4款皮肤+实体奖品+2499乐迷值+4款评论铭牌+装扮等",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "watch_ads_new",
+        "title": "看视频得大额乐迷值✨",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "manual",
+        "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+      },
+      {
+        "type": "watch_ads_spbox_singer",
+        "title": "福利任务得乐迷值",
+        "finish": 0,
+        "need": 10,
+        "done": false,
+        "capability": "paid",
+        "reason": "当前勋章未解锁豪华宝箱权益，解锁需要付款，未执行"
+      },
+      {
+        "type": "watch_ads_blind_box_singer",
+        "title": "看视频，开乐迷值盲盒",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "manual",
+        "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+      },
+      {
+        "type": "open_medal_week_supvip_singer",
+        "title": "限时！开超会双周卡快速心动❤",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "open_medal_day_supvip_singer",
+        "title": "限时！开超会天卡快速心动❤",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "farm_game_plant_fan_flower",
+        "title": "在农场守护TA，收获乐迷花☀️",
+        "finish": 1,
+        "need": 3,
+        "done": false,
+        "capability": "auto",
+        "reason": "同歌手使用已有或每日免费领取的普通乐迷花种子，自然成熟并实际收获后核对进度"
+      },
+      {
+        "type": "mini_game_singer",
+        "title": "参与翻卡挑战，赢乐迷值",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "auto",
+        "reason": "HTTP 开局、按规则逐步配对及结算，核对免费次数和奖励"
+      },
+      {
+        "type": "listen_song",
+        "title": "完整收听歌曲",
+        "finish": 0,
+        "need": 6,
+        "done": false,
+        "capability": "manual",
+        "reason": "免费完整收听任务，当前尚未验证 HTTP 收听计入对应歌手勋章进度的流程"
+      },
+      {
+        "type": "mini_game_singer",
+        "title": "参与合成勋章挑战，赢乐迷值",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "auto",
+        "reason": "HTTP 免费开局，运行官方合成物理规则后结算并核对任务；不购买或看广告"
+      },
+      {
+        "type": "page_browsed",
+        "title": "开通超级会员天卡！领取心动鱼你+乐迷值+扭蛋券",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "page_browsed",
+        "title": "小红书分享你抽到的开年好运系列盲盒！赢灵隐文创周边",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "auto",
+        "reason": "按服务端声明访问任务网页后上报，再核对进度"
+      },
+      {
+        "type": "page_browsed",
+        "title": "小红书分享你抽到的彩虹绵绵系列盲盒！赢泡泡玛特盲盒",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "auto",
+        "reason": "按服务端声明访问任务网页后上报，再核对进度"
+      },
+      {
+        "type": "buy_product_singer",
+        "title": "付邮得QQ音乐生日勋章",
+        "finish": 0,
+        "need": 2,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "open_medal_month_supvip_singer",
+        "title": "开超会双周卡！得连续心动补签卡",
+        "finish": 0,
+        "need": 2,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "buy_product_singer",
+        "title": "「上新」购买超级会员月卡送圣诞冰箱贴",
+        "finish": 0,
+        "need": 5,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "buy_product_singer",
+        "title": "「上新」购买心动鱼你项链送599乐迷值+超会双周卡",
+        "finish": 0,
+        "need": 2,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "buy_product_singer",
+        "title": "「上新」购买超级会员月卡送链条卡包套餐",
+        "finish": 0,
+        "need": 3,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "buy_product_singer",
+        "title": "「上新」购买超级会员5月卡送双层包+包挂杯套餐",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "mp_reward_light",
+        "title": "看视频助力TA推广歌曲(独唱)",
+        "finish": 0,
+        "need": 2,
+        "done": false,
+        "capability": "manual",
+        "reason": "免费歌曲推广任务，当前 HTTP 执行器尚未接入对应广告播放和奖励验证"
+      },
+      {
+        "type": "mp_light_activity",
+        "title": "付费助力推广TA的歌曲(独唱)",
+        "finish": 0,
+        "need": 3,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "buy_new_song_singer",
+        "title": "支持1首TA的单曲(独唱)",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "capability": "paid",
+        "reason": "付费、购买或兑换类任务不自动执行"
+      },
+      {
+        "type": "ai_sing_singer",
+        "title": "去唱TA的歌为TA应援",
+        "finish": 0,
+        "need": 3,
+        "done": false,
+        "capability": "manual",
+        "reason": "请在 QQ 音乐核实免费制作资格并完成演唱应援，程序不上传或发布作品"
+      }
+    ],
+    "configuration_unchanged": true
+  },
+  "new_browse_execution": {
+    "at": "2026-12-29T18:16:40.552852+08:00",
+    "read_rpcs": 6,
+    "condition_writes": 2,
+    "tasks": [
+      {
+        "title": "小红书分享你抽到的开年好运系列盲盒！赢灵隐文创周边",
+        "page_visited": true,
+        "submitted": true,
+        "completed": true,
+        "response_accepted": true,
+        "finish": 1,
+        "need": 1
+      },
+      {
+        "title": "小红书分享你抽到的彩虹绵绵系列盲盒！赢泡泡玛特盲盒",
+        "page_visited": true,
+        "submitted": true,
+        "completed": true,
+        "response_accepted": true,
+        "finish": 1,
+        "need": 1
+      }
+    ],
+    "new_tasks_confirmed": 2,
+    "reward_assets_independently_verified": false,
+    "before": {
+      "finish": 14,
+      "need": 37
+    },
+    "monthly_before": {
+      "state": "nothing_available",
+      "exp": 70,
+      "next": 100,
+      "msg": "当月宝箱暂无可领的普通乐迷值，经验 70/100"
+    },
+    "after": {
+      "finish": 16,
+      "need": 37
+    },
+    "monthly_after": {
+      "state": "nothing_available",
+      "exp": 70,
+      "next": 100,
+      "msg": "当月宝箱暂无可领的普通乐迷值，经验 70/100"
+    },
+    "configuration_unchanged": true,
+    "preflight_page_visits": 2,
+    "executor_page_visits": 2,
+    "total_page_visit_calls": 4,
+    "visit_count_note": "首次验证脚本预访问后又由既有执行器各访问一次，共 4 次只读访问。脚本现已改为单次访问后直接上报，没有重跑任务。"
+  },
+  "offline": {
+    "tests": 694,
+    "subtests": 1263,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "ok": true,
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_web_rpc"
+    ],
+    "network_blocked": true,
+    "browser_and_device_entry_points_blocked": true
+  },
+  "public_source_snapshots": {
+    "draw_cards_current.js": {
+      "sha256": "fe91a02627c0ba71275b6bf57dc0a71ea4a7a6011584993d633d4bb6ef84ddf1"
+    },
+    "merge_bundle.js": {
+      "sha256": "c583d04fe0e56aa90c85afd8122f705651112fbc971bdcf15ad07f1c2d19cbb6"
+    },
+    "star.js": {
+      "sha256": "52e091740a7cf3961cb7c350255f5ca482fda9090aaeb2c415fe9f9ae3552e9f"
+    },
+    "redpack_rules.html": {
+      "sha256": "37e689776a69bf16a6fca067c5dd2087ca4180c9d7a8980ac4c5e6764251c950"
+    },
+    "redpack_rules.js": {
+      "sha256": "32043ba6dc4332c473a4aea9800bb5ee99ee85acd30e802bda7c0186041b4215"
+    },
+    "redpack_rules.png": {
+      "sha256": "99c16e3e8293489b32dbb5bfae5b35a7ac0e932323b152d938ac4589daf1f271"
+    }
+  },
+  "redpack_rule_source": {
+    "official_url": "https://y.qq.com/forest/uxOmQDTnlfC9NkWV/index.html",
+    "daily_user_max": 3,
+    "text_read_from_official_rule_image": true,
+    "advert_replenishment_path_found": false,
+    "zero_quota_proves_current_day_successes": false
+  },
+  "implementation": {
+    "collection_draw_reward_type": 6,
+    "collection_claim_journal": "account_pool_type_step",
+    "collection_journal_persists_across_days": true,
+    "independent_draw_balance_verification": true,
+    "collection_unknown_prevents_verified_status": true,
+    "merge_optional_ad_recovery_visible": true
+  },
+  "limitations": {
+    "positive_collection_claim_live_verified": false,
+    "other_collection_reward_claims_implemented": false,
+    "ad_consumption_and_reward_chain_implemented": false,
+    "listening_credit_implemented": false,
+    "new_browse_reward_assets_independently_verified": false
+  },
+  "git_committed": false,
+  "github_pushed": false
+}

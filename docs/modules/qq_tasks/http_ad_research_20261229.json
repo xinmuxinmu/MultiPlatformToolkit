@@ -1,0 +1,377 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "scope": "saved_selected_singer_medal",
+  "device_control_used": false,
+  "application_source_changed": false,
+  "actions": {
+    "farm_business_preflight_count": 1,
+    "advertisement_loads": 0,
+    "watch_completion_reports": 0,
+    "reward_claims": 0,
+    "new_rewards_verified": 0,
+    "farm_ad_free_card_query_http500_count": 2
+  },
+  "farm_preflight": {
+    "scene": 6,
+    "goods_id": 130001,
+    "seed_id": 111,
+    "server_is_free": false,
+    "business_ticket_present": true,
+    "inventory_before": 0,
+    "inventory_after": 0
+  },
+  "readback": {
+    "main_ads": [
+      {
+        "type": "watch_ads_new",
+        "Status": 0,
+        "GotTimes": 0,
+        "AchievedTimes": 0,
+        "TotalTimes": 1
+      },
+      {
+        "type": "watch_ads_blind_box_singer",
+        "Status": 0,
+        "GotTimes": 0,
+        "AchievedTimes": 0,
+        "TotalTimes": 1
+      },
+      {
+        "type": "mp_reward_light",
+        "Status": 0,
+        "GotTimes": 0,
+        "AchievedTimes": 0,
+        "TotalTimes": 2
+      },
+      {
+        "type": "watch_ads",
+        "Status": 2,
+        "GotTimes": 10,
+        "AchievedTimes": 10,
+        "TotalTimes": 10
+      }
+    ],
+    "pick_one": {
+      "code": 0,
+      "module_status": 1,
+      "task": {
+        "Status": 0,
+        "GotTimes": 0,
+        "AchievedTimes": 0,
+        "TotalTimes": 4
+      }
+    },
+    "blind_box": {
+      "code": 0,
+      "drawn_today": false,
+      "tickets": 0
+    },
+    "merge_stamina": {
+      "CurrentStamina": 0,
+      "MaxStamina": 1,
+      "AdvertRecoverLeftTimes": 2,
+      "AdvertRecoverStamina": 1
+    },
+    "farm_ad_limits": [
+      {
+        "id": 3,
+        "used": 0,
+        "limit": 99
+      },
+      {
+        "id": 6,
+        "used": 0,
+        "limit": 999
+      },
+      {
+        "id": 7,
+        "used": 0,
+        "limit": 500
+      },
+      {
+        "id": 11,
+        "used": 0,
+        "limit": 50
+      },
+      {
+        "id": 12,
+        "used": 0,
+        "limit": 20
+      }
+    ],
+    "flip": {
+      "code": 0,
+      "config": {
+        "dailyFreePlayCount": 3,
+        "dailyAdPlayCount": null,
+        "dailyAdDoubleCount": null
+      },
+      "state": {
+        "todayFreePlayUsed": 3,
+        "todayAdPlayUsed": null,
+        "todayRemainCount": 0,
+        "globalTodayRemainCount": 57
+      }
+    }
+  },
+  "validation": {
+    "downloaded_source_count": 21,
+    "cached_source_count": 4,
+    "source_hashes_read_back": true,
+    "offline_exemption_gate_passed": true,
+    "application_regression_run": false
+  },
+  "sources": [
+    {
+      "name": "blind.html",
+      "url": "https://y.qq.com/m/client/medal_blind_box/index.html",
+      "bytes": 4865,
+      "sha256": "1f57d46c670ab7139e44a2028a61a39ddec12472d698aa5e1fd197041b8433b9",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "farm.html",
+      "url": "https://game.y.qq.com/tmegames/plantgrow_qm/index.html",
+      "bytes": 44926,
+      "sha256": "576cdc7ac406b1a7f61f44be60d0092afbb6e4aee846ed43337799f3d1bb3df9",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "flip.html",
+      "url": "https://y.qq.com/m/client/starlight_game/index.html",
+      "bytes": 6975,
+      "sha256": "a6e693abe1dfbdd6f1eb950745302cd77efed1858082c8ff339b2edf69be0c77",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "merge.html",
+      "url": "https://game.y.qq.com/tmegames/qm_merge_arena/index.html",
+      "bytes": 12474,
+      "sha256": "51a45cce0cadf948487f03e5dd92a84d1ae89f445c71319911b8bd230d65d0b2",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "promotion.html",
+      "url": "https://y.qq.com/tmead/promotion/h5/fans-medal",
+      "bytes": 3375,
+      "sha256": "2e4f54d6afe9098dbccebfac153db62e0b3e187e0c0d4cee961c5769aac9469d",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "blind.js",
+      "url": "https://y.qq.com/m/client/medal_blind_box/index.929882ed4.js?max_age=604800",
+      "bytes": 270094,
+      "sha256": "558e292588aa60700a90102bc2ada4b4bacffd1e4a6ca1ed5bf98b92721e640d",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "flip.js",
+      "url": "https://y.qq.com/m/client/starlight_game/index.94cf2f21d.js?max_age=604800",
+      "bytes": 161562,
+      "sha256": "bd232c8d8c7099fd6a7a6723440a12be52447b6cebfc64a1b6ed1c2e9f4ed6e2",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "flip_common.js",
+      "url": "https://y.qq.com/m/client/starlight_game/img/common.bundle.979634b61.js?max_age=604800",
+      "bytes": 96579,
+      "sha256": "d411fcca3676eb8691a0c2f06a08f1fe144bb6641adc7b933f7759f31d499d7a",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "farm_settings.js",
+      "url": "https://game.y.qq.com/tmegames/plantgrow_qm/src/settings.06edc.js?tbundle=kg_plantgrow_game_index",
+      "bytes": 583,
+      "sha256": "1b553c672f1a4ee6c650c0b5613420e13e398e89262c466452e72456e8a0faed",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "farm_main.js",
+      "url": "https://game.y.qq.com/tmegames/plantgrow_qm/main.794e5.js?tbundle=kg_plantgrow_game_index",
+      "bytes": 18332,
+      "sha256": "c22f45a0fb5baeca0e5d04e93a4e380253c5118ad11f4e3f22a237f61d14e56c",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "merge_settings.js",
+      "url": "https://game.y.qq.com/tmegames/qm_merge_arena/src/settings.e5d99.js",
+      "bytes": 334,
+      "sha256": "7f0dbd8b6795d0c519ede2a07723965561e24bf85ed92747af4da12946ffb4d0",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "merge_main.js",
+      "url": "https://game.y.qq.com/tmegames/qm_merge_arena/main.da637.js",
+      "bytes": 5861,
+      "sha256": "efb5bcef8f1a912670442dba3e436fadd1c5cc16c14845b0a4a81e7ef1934e33",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "promotion_main.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/main-ByOWeV6r.js",
+      "bytes": 556954,
+      "sha256": "43e41c4dc948a809a8ca9cd9bf69c5878a3661fbfa117379b9ab2d3483768029",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "farm_bundle.js",
+      "url": "https://game.y.qq.com/tmegames/plantgrow_qm/assets/main/index.f76ab.js",
+      "bytes": 4293405,
+      "sha256": "b326baa59d31145f060d52e5d357688f8b548cd4845d9f72a5a85b4d8d895e06",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "farm_common.js",
+      "url": "https://game.y.qq.com/tmegames/plantgrow_qm/assets/bundle_common/index.18c1f.js",
+      "bytes": 3600160,
+      "sha256": "6dc646738090f13ce77ab76c9514cafb5db40d6c2eb2228ad8d43ded57e01eb7",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "farm_sdk.js",
+      "url": "https://game.y.qq.com/tmegames/common/tmegame-ext-gift-qm-v9.7.0-ff17b533-release.js",
+      "bytes": 583914,
+      "sha256": "5b2f40141bfa4a8d4b55587880950d0e5adf0f4301fbd962e6d45a90028a07e9",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "merge_bundle.js",
+      "url": "https://game.y.qq.com/tmegames/qm_merge_arena/assets/main/index.6cfa1.js",
+      "bytes": 293304,
+      "sha256": "c583d04fe0e56aa90c85afd8122f705651112fbc971bdcf15ad07f1c2d19cbb6",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "merge_sdk.js",
+      "url": "https://game.y.qq.com/tmegames/common/tmegame-ext-gift-qm-v9.0.9-58190814-release.js",
+      "bytes": 548003,
+      "sha256": "79c1f2ade6af1e0b74edad80937404f7ac447f5203ce01c4ba450ff535a5e10b",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "promotion_entry.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-CYEC18So.js",
+      "bytes": 3209,
+      "sha256": "25078d03542ad355048310581ab9878d3491ca46da5e054c8b0d9594ed411ae1",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "promotion_detail.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-EmS_6sY0.js",
+      "bytes": 80484,
+      "sha256": "667287e3bae5c8d1e75f2c4d22a048c3446650bff3736589b56ecf536b7a2d66",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "promotion_free.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/FreeLight-Cli1LzT8.js",
+      "bytes": 4030,
+      "sha256": "11f8f8e5a22dc7dcacfc3874e0d3b1b8e2527b0a72f65829c5f952f5cf9e5d0e",
+      "acquisition": "this_round"
+    },
+    {
+      "name": "star.js",
+      "url": "https://y.qq.com/n3/medal_collection/pages/medal_collection_v3/star_detail.4951b30533c7ae2859f0.bundle.js?max_age=6048000",
+      "bytes": 1156142,
+      "sha256": "52e091740a7cf3961cb7c350255f5ca482fda9090aaeb2c415fe9f9ae3552e9f",
+      "acquisition": "earlier_same_day_cache"
+    },
+    {
+      "name": "unisdk.js",
+      "url": "https://y.qq.com/tmead/h5/unisdk/h5unisdk-1.5.js",
+      "bytes": 31702,
+      "sha256": "4a16df7b0b4584e676923b6c58d76917753c6818d0562f4abef7d14ec5dcfb7b",
+      "acquisition": "earlier_same_day_cache"
+    },
+    {
+      "name": "miner.js",
+      "url": "https://game.y.qq.com/tmegames/web_pages/qm_star_miner/js/index.web.105681.6683a6d0.js",
+      "bytes": 475891,
+      "sha256": "240f07af3447348f435301cee8d983959a44f43b68bd131fe8311fac55f2f8c9",
+      "acquisition": "earlier_same_day_cache"
+    },
+    {
+      "name": "game_sdk.js",
+      "url": "https://game.y.qq.com/tmegames/common/tmegame-ext-money-qm-v9.0.40-19afcefa-release.js",
+      "bytes": 460238,
+      "sha256": "c4713600a11c488b8134d4008cfd00ce2124a662ab1a2f3d5d5a2cc30f3f64cd",
+      "acquisition": "earlier_same_day_cache"
+    }
+  ],
+  "legacy_no_ad_token_readonly_check": {
+    "date": "2026-12-29",
+    "account_getter_requests": 5,
+    "business_writes": 0,
+    "advertisement_load_requests": 0,
+    "new_rewards_verified": 0,
+    "device_control_used": false,
+    "legacy_no_ad_token_paths_already_enabled": true,
+    "state": {
+      "medal_id": "974436",
+      "scope_checked": true,
+      "business_writes": 0,
+      "advertisement_requests": 0,
+      "reward_verified": false,
+      "main": [
+        {
+          "TaskType": "watch_ads_new",
+          "Status": 0,
+          "AchievedTimes": 0,
+          "TotalTimes": 1
+        },
+        {
+          "TaskType": "watch_ads_spbox_singer",
+          "Status": 0,
+          "AchievedTimes": 0,
+          "TotalTimes": 10
+        },
+        {
+          "TaskType": "watch_ads_blind_box_singer",
+          "Status": 0,
+          "AchievedTimes": 0,
+          "TotalTimes": 1
+        },
+        {
+          "TaskType": "mp_reward_light",
+          "Status": 0,
+          "AchievedTimes": 0,
+          "TotalTimes": 2
+        },
+        {
+          "TaskType": "watch_ads",
+          "Status": 2,
+          "AchievedTimes": 10,
+          "TotalTimes": 10
+        }
+      ],
+      "legacy_lottery_read_code": 0,
+      "legacy_lottery": {
+        "TaskType": "watch_ads_lottery",
+        "Status": 2,
+        "AchievedTimes": 4,
+        "TotalTimes": 4
+      },
+      "card_pools": [
+        {
+          "pool_id": "974419-1",
+          "balance": 642,
+          "type2_progress": [
+            {
+              "TaskType": 2,
+              "AchievedTimes": 8,
+              "TotalTimes": 8
+            }
+          ]
+        }
+      ],
+      "lottery_assets": {
+        "normal": 0,
+        "super": 0
+      }
+    },
+    "new_signed_proof_bypass_attempted": false,
+    "production_source_changed": false
+  }
+}

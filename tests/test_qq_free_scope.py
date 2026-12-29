@@ -44,7 +44,7 @@ class FreeScopeTests(unittest.TestCase):
         client.visit_task.assert_not_called()
         client.miner_challenge.assert_not_called()
 
-    def test_all_known_client_ads_are_free_unless_the_server_requires_membership(self):
+    def test_all_known_client_ads_respect_verified_deluxe_box_entitlement(self):
         for kind in core.CLIENT_VIDEO_TYPES:
             with self.subTest(kind=kind):
                 view = core._task_view(task(kind, kind))
@@ -52,9 +52,16 @@ class FreeScopeTests(unittest.TestCase):
                 self.assertTrue(view["client_required"])
                 self.assertFalse(view["done"])
                 self.assertFalse(view["auto"])
-                member = core._task_view(task(kind, kind, SuperBoxOnly=True))
+                member = core._task_view(task(kind, kind, SuperBoxOnly=True, _SuperBoxEnabled=False))
                 self.assertFalse(member["free"])
                 self.assertEqual(member["capability"], "paid")
+                owned = core._task_view(task(kind, kind, SuperBoxOnly=True, _SuperBoxEnabled=True))
+                self.assertTrue(owned["free"])
+                self.assertTrue(owned["client_required"])
+                self.assertFalse(owned["auto"])
+                unknown = core._task_view(task(kind, kind, SuperBoxOnly=True))
+                self.assertTrue(unknown["free"])
+                self.assertEqual(unknown["capability"], "manual")
 
     def test_pending_extra_views_do_not_expose_task_ids_or_proofs(self):
         shared = task("watch_ads_new", "private-main-id")
@@ -134,6 +141,13 @@ class FreeScopeTests(unittest.TestCase):
 
 
 class HttpOnlyTests(unittest.TestCase):
+    def setUp(self):
+        patch.object(core.Task, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}).start()
+        patch.object(core.Task, '_run_luckgod', return_value={'state': 'completed'}).start()
+        patch.object(core.Task, '_run_golden_egg', return_value={
+            'state': 'already_signed', 'changed': False, 'verified': True}).start()
+        self.addCleanup(patch.stopall)
+
     def test_browser_settings_do_not_gate_or_change_http_free_game_mode(self):
         missing = object()
         for mode, browser in ((missing, True), (True, True), (0, True),

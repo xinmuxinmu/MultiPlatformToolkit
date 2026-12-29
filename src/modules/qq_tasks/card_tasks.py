@@ -24,9 +24,10 @@ _AD_PROGRESS_READ_DELAYS = (1.0, 2.0)
 
 
 class CardTaskError(Exception):
-    def __init__(self, message, *, changed=False):
+    def __init__(self, message, *, changed=False, code=None):
         super().__init__(message)
         self.changed = changed
+        self.code = code if type(code) is int else None
 
 
 def _text(value, maximum):
@@ -63,7 +64,7 @@ def _call(client, module, method, param, *, read=True):
         # Transport exceptions and backend text can contain URLs or task proof.
         raise CardTaskError("歌词卡HTTP请求未确认，已停止且未重试") from None
     if code != 0:
-        raise CardTaskError(f"歌词卡HTTP请求被拒绝（code={code}），已停止且未重试")
+        raise CardTaskError(f"歌词卡HTTP请求被拒绝（code={code}），已停止且未重试", code=code)
     return data
 
 

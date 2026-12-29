@@ -8,6 +8,8 @@ import hmac
 import json
 from pathlib import Path
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -28,8 +30,8 @@ def info(*, count=0, last=0, ts=NOW):
 
 
 def config(*, kind=2429, unit=1):
-    # Synthetic supported currency fixture. The real observed giftPlatType=128
-    # is deliberately covered separately and MUST fail closed before a write.
+    # Legacy source enum fixture. Platform type 128 also needs the real
+    # shared-coin metadata and is covered separately.
     return {"gm": {"2429": {"rewardId": "2429", "giftPlatType": str(kind),
                                 "giftNum": str(unit)}}}
 
@@ -97,7 +99,28 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(result["readback"]["balance_after"], 45)
         self.assertEqual(result["readback"]["free_plays_after"], 1)
 
-    def test_actual_observed_gift_type_128_is_unsupported_without_write(self):
+    def test_raw_http_rewards_container_requires_the_same_exact_preview(self):
+        http = FakeHTTP()
+        http.response = {'rewards': deepcopy(REWARDS)}
+        result = http.run()
+        self.assertEqual(result['state'], 'signed')
+        self.assertTrue(result['readback']['response_rewards_confirmed'])
+        self.assertEqual(len(http.writes()), 1)
+
+    def test_malformed_raw_http_rewards_container_still_reads_both_states(self):
+        for response in ({'rewards': None}, {'rewards': []},
+                         {'rewards': [{'rewardId': 2429, 'num': 56}]},
+                         {'rewards': deepcopy(REWARDS), 'code': 20555}):
+            with self.subTest(response=response):
+                http = FakeHTTP()
+                http.response = response
+                result = http.run()
+                self.assertEqual(result['state'], 'unconfirmed')
+                self.assertTrue(result['readback']['sign_in_confirmed'])
+                self.assertTrue(result['readback']['balance_confirmed'])
+                self.assertEqual(len(http.writes()), 1)
+
+    def test_type_128_without_coin_metadata_is_unsupported_without_write(self):
         http = FakeHTTP()
         http.config = config(kind=128)
         result = http.run()
@@ -115,13 +138,18 @@ class ClaimTests(unittest.TestCase):
         self.assertTrue(result["verified"])
         self.assertEqual([method for method, _ in http.calls], ["SignInInfo"])
 
-    def test_later_day_never_automatically_continues_seven_day_sequence(self):
+    def test_next_day_uses_its_actual_preview_and_only_claims_once(self):
         http = FakeHTTP()
         http.before = info(count=1, last=NOW - 86400)
+        http.after = info(count=2, last=NOW)
+        http.response = [{"rewardId": "2429", "num": "38"}]
+        for data in (http.before, http.after):
+            data['signIns'][1]['rewards'] = deepcopy(http.response)
+        http.status_after['coinCnt'] = '55'
         result = http.run()
-        self.assertEqual(result["reason"], "only_day_one_supported")
-        self.assertEqual(http.writes(), [])
-        self.assertEqual(len(http.calls), 1)
+        self.assertEqual(result['state'], 'signed')
+        self.assertEqual(result['readback']['claim_day'], 2)
+        self.assertEqual(http.writes(), [{'type': 1, 'rewards': '2429,38', 'ad': None}])
 
     def test_frontend_utc_day_does_not_use_beijing_date(self):
         http = FakeHTTP()
@@ -129,10 +157,85 @@ class ClaimTests(unittest.TestCase):
         today = (NOW // 86400) * 86400
         http.now = today + 3600
         http.before = info(count=1, last=today - 3600, ts=http.now)
+        http.after = info(count=2, last=http.now, ts=http.now)
         result = http.run()
-        self.assertEqual(result["state"], "unsupported")
-        self.assertEqual(result["reason"], "only_day_one_supported")
-        self.assertFalse(result["verified"])
+        self.assertEqual(result['state'], 'signed')
+        self.assertEqual(result['readback']['claim_day'], 2)
+
+    def test_all_seven_days_complete_does_not_restart_or_claim(self):
+        http = FakeHTTP()
+        http.before = info(count=7, last=NOW - 86400)
+        result = http.run()
+        self.assertEqual(result['state'], 'all_days_signed')
+        self.assertEqual(http.calls, [('SignInInfo', {})])
+
+    def test_shared_qq_coin_config_is_recognized_by_metadata(self):
+        http = FakeHTTP()
+        http.config = config(kind=128, unit=2)
+        http.config['gm']['2429'].update(giftName='金币', giftId='PR-Cloud-offline')
+        http.status_after['coinCnt'] = '73'
+        result = http.run()
+        self.assertEqual(result['state'], 'signed')
+        self.assertEqual(result['readback']['expected_coin_increase'], 56)
+
+    def test_current_shared_coin_default_id_uses_the_exact_config_map_key(self):
+        http = FakeHTTP()
+        http.config = config(kind=128)
+        http.config['gm']['2429'].update(rewardId=0, giftName='金币',
+                                        giftId='PR-Cloud-offline')
+        result = http.run()
+        self.assertEqual(result['state'], 'signed')
+        self.assertEqual(http.writes(), [{'type': 1, 'rewards': '2429,28', 'ad': None}])
+
+    def test_missing_conflicting_or_legacy_default_config_ids_never_submit(self):
+        for configured_id, kind in ((None, 128), (True, 128), (2430, 128),
+                                    (-1, 128), (0, 2429)):
+            with self.subTest(configured_id=configured_id, kind=kind):
+                http = FakeHTTP()
+                http.config = config(kind=kind)
+                http.config['gm']['2429'].update(rewardId=configured_id, giftName='金币',
+                                                giftId='PR-Cloud-offline')
+                self.assertEqual(http.run()['state'], 'unsupported')
+                self.assertEqual(http.writes(), [])
+
+    def test_shared_coin_default_id_does_not_fall_back_to_another_map_key(self):
+        http = FakeHTTP()
+        http.config = {'gm': {'2430': {'rewardId': 0, 'giftPlatType': 128,
+                       'giftName': '金币', 'giftId': 'PR-Cloud-offline', 'giftNum': 1}}}
+        self.assertEqual(http.run()['state'], 'unsupported')
+        self.assertEqual(http.writes(), [])
+
+    def test_unknown_or_conflicting_platform_128_metadata_never_submits(self):
+        for name, gift_id, kind in (('水滴', 'PR-Cloud-offline', 128),
+                                    ('金币', 'another-prefix', 128),
+                                    ('金币', None, 128), ('金币', 'PR-Cloud-offline', 129),
+                                    (None, 'PR-Cloud-offline', 128)):
+            with self.subTest(name=name, gift_id=gift_id, kind=kind):
+                http = FakeHTTP()
+                http.config = config(kind=kind)
+                http.config['gm']['2429'].update(giftName=name, giftId=gift_id)
+                self.assertEqual(http.run()['state'], 'unsupported')
+                self.assertEqual(http.writes(), [])
+
+    def test_all_supported_days_read_and_verify_the_corresponding_preview(self):
+        for previous in range(7):
+            with self.subTest(previous=previous):
+                http = FakeHTTP()
+                http.before = info(count=previous, last=NOW-86400 if previous else 0)
+                http.after = info(count=previous+1, last=NOW)
+                self.assertEqual(http.run()['state'], 'signed')
+                self.assertEqual(len(http.writes()), 1)
+
+    def test_submission_reservation_denial_or_failure_never_writes(self):
+        for reserve in (lambda day: False, lambda day: 1,
+                        lambda day: (_ for _ in ()).throw(OSError('PRIVATE'))):
+            with self.subTest(reserve=reserve):
+                http = FakeHTTP()
+                result = gold.claim_free_sign_in(http, clock=lambda: NOW, reserve=reserve)
+                self.assertFalse(result['changed'])
+                self.assertFalse(result['verified'])
+                self.assertEqual(http.writes(), [])
+                self.assertNotIn('PRIVATE', str(result))
 
     def test_bad_or_stale_info_never_submits(self):
         cases = [{"ts": str(NOW - 301)}, {"ts": str(NOW + 301)},
@@ -201,14 +304,25 @@ class ClaimTests(unittest.TestCase):
                 http.config = config(kind=kind)
                 self.assertEqual(http.run()["state"], "signed")
 
-    def test_active_game_or_different_free_play_state_never_submits(self):
-        for update in ({"status": 1}, {"dayFreePlayCnt": 0}, {"dayFreePlayCnt": 2},
+    def test_active_game_or_invalid_free_play_state_never_submits(self):
+        for update in ({"status": 1}, {"dayFreePlayCnt": -1}, {"dayFreePlayCnt": True},
                        {"coinCnt": "-1"}, {"status": False}):
             with self.subTest(update=update):
                 http = FakeHTTP()
                 http.status_before.update(update)
                 self.assertEqual(http.run()["state"], "unsupported")
                 self.assertEqual(http.writes(), [])
+
+    def test_signin_is_independent_of_available_game_quota(self):
+        for free in (0,2):
+            with self.subTest(free=free):
+                http=FakeHTTP()
+                http.status_before['dayFreePlayCnt']=free
+                http.status_after['dayFreePlayCnt']=free
+                result=http.run()
+                self.assertEqual(result['state'],'signed')
+                self.assertEqual(result['readback']['free_plays_before'],free)
+                self.assertEqual(result['readback']['free_plays_after'],free)
 
     def test_clock_crossing_day_or_going_backwards_before_write_never_submits(self):
         for next_time in (((NOW // 86400) + 1) * 86400, NOW - 1, NOW + 301):
@@ -225,6 +339,16 @@ class ClaimTests(unittest.TestCase):
                 http.now = value
                 self.assertEqual(http.run()["state"], "unsupported")
                 self.assertEqual(http.calls, [])
+
+    def test_persistent_reservation_crossing_utc_midnight_never_submits(self):
+        http=FakeHTTP()
+        def reserve(day):
+            http.now=(day+1)*86400
+            return True
+        result=gold.claim_free_sign_in(http,clock=lambda:http.now,reserve=reserve)
+        self.assertEqual(result['state'],'unsupported')
+        self.assertFalse(result['changed'])
+        self.assertEqual(http.writes(),[])
 
     def test_success_response_without_independent_changes_is_not_success(self):
         http = FakeHTTP()
@@ -256,13 +380,13 @@ class ClaimTests(unittest.TestCase):
                 self.assertEqual(http.run()["state"], "unconfirmed")
 
     def test_consuming_free_play_or_starting_game_is_not_sign_in_success(self):
-        for update in ({"dayFreePlayCnt": 0}, {"status": 1}):
+        for update in ({"dayFreePlayCnt": 0}, {"dayFreePlayCnt": 2}, {"status": 1}):
             with self.subTest(update=update):
                 http = FakeHTTP()
                 http.status_after.update(update)
                 self.assertEqual(http.run()["state"], "unconfirmed")
 
-    def test_returned_rewards_must_match_exact_preview_and_raw_array_shape(self):
+    def test_returned_rewards_must_match_exact_preview_and_known_raw_shapes(self):
         for response in ([], [{"rewardId": "2429", "num": "56"}],
                          {"code": 0, "data": REWARDS}, [{"rewardId": 2446, "num": 28}]):
             with self.subTest(response=response):
@@ -393,6 +517,27 @@ class TransportTests(unittest.TestCase):
         self.assertTrue(caught.exception.changed)
         self.assertEqual(len(opener.requests), 2)
 
+    def test_current_config_and_raw_rewards_container_through_real_transport(self):
+        cfg = config(kind=128)
+        cfg['gm']['2429'].update(rewardId=0, giftName='金币', giftId='PR-Cloud-offline')
+        opener = RecordingOpener([session(), info(), cfg,
+            {'coinCnt': 400, 'status': 0, 'dayFreePlayCnt': 1},
+            {'rewards': deepcopy(REWARDS)}, info(count=1, last=NOW),
+            {'coinCnt': 428, 'status': 0, 'dayFreePlayCnt': 1}])
+        client = SimpleNamespace(cookie='offline-cookie', uin=12345)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(gold.urllib.request, 'build_opener', return_value=opener):
+            result = gold.perform_free_sign_in(client, journal_dir=directory, clock=lambda: NOW)
+            self.assertEqual(len(list(Path(directory).glob('*.json'))), 1)
+        self.assertEqual(result['state'], 'signed')
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['readback']['balance_after'], 428)
+        self.assertEqual(len(opener.requests), 7)
+        writes = [req for req in opener.requests if '/SignIn?' in req.full_url]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(json.loads(writes[0].data),
+                         {'type': 1, 'rewards': '2429,28', 'ad': None})
+
     def test_double_reward_ad_proof_and_malformed_reward_strings_never_send(self):
         client, opener = self.client([])
         cases = [{"type": 2}, {"type": True}, {"ad": "proof"}, {"extra": 1}]
@@ -441,11 +586,63 @@ class TransportTests(unittest.TestCase):
             cookie = "offline-cookie"
             user_agent = "offline-agent"
         http = FakeHTTP()
+        clock = lambda: NOW
         with patch.object(gold, "GoldenEggHTTP", return_value=http) as constructor, \
              patch.object(gold, "claim_free_sign_in", return_value={"state": "unsupported"}) as claim:
-            self.assertEqual(gold.perform_free_sign_in(Client()), {"state": "unsupported"})
-        constructor.assert_called_once_with("offline-cookie", "offline-agent")
-        claim.assert_called_once_with(http)
+            self.assertEqual(gold.perform_free_sign_in(Client(), clock=clock), {"state": "unsupported"})
+        constructor.assert_called_once_with("offline-cookie", "offline-agent", clock=clock)
+        self.assertIs(claim.call_args.args[0], http)
+        self.assertIs(claim.call_args.kwargs['clock'], clock)
+        self.assertTrue(callable(claim.call_args.kwargs['reserve']))
+
+
+class PersistentJournalTests(unittest.TestCase):
+    def test_uncertain_write_is_not_replayed_by_another_http_session(self):
+        client = SimpleNamespace(cookie='PRIVATE-COOKIE', uin=12345)
+        first, second = FakeHTTP(), FakeHTTP()
+        first.write_error = TimeoutError('PRIVATE')
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(gold, 'GoldenEggHTTP', side_effect=[first, second]):
+                result = gold.perform_free_sign_in(client, journal_dir=directory, clock=lambda: NOW)
+                retry = gold.perform_free_sign_in(client, journal_dir=directory, clock=lambda: NOW)
+            self.assertTrue(result['changed'])
+            self.assertFalse(retry['changed'])
+            self.assertEqual(retry['reason'], 'previous_submission_unverified')
+            self.assertEqual(len(first.writes()), 1)
+            self.assertEqual(second.writes(), [])
+            markers = list(Path(directory).glob('*.json'))
+            self.assertEqual(len(markers), 1)
+            self.assertNotIn('PRIVATE', markers[0].read_text())
+            self.assertNotIn('12345', markers[0].name + markers[0].read_text())
+
+    def test_journal_account_and_utc_day_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            one, two = SimpleNamespace(uin=12345), SimpleNamespace(uin=67890)
+            self.assertTrue(gold._reserve_submission(one, 100, directory))
+            self.assertFalse(gold._reserve_submission(one, 100, directory))
+            self.assertTrue(gold._reserve_submission(two, 100, directory))
+            self.assertTrue(gold._reserve_submission(one, 101, directory))
+
+    def test_account_must_be_verified_before_any_submission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = SimpleNamespace(cookie='PRIVATE', uin='unknown')
+            http = FakeHTTP()
+            with patch.object(gold, 'GoldenEggHTTP', return_value=http):
+                result = gold.perform_free_sign_in(client, journal_dir=directory, clock=lambda: NOW)
+            self.assertEqual(result['reason'], 'submission_journal_unverified')
+            self.assertEqual(http.writes(), [])
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_unknown_reward_does_not_reserve_a_future_valid_claim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = SimpleNamespace(cookie='PRIVATE', uin=12345)
+            http = FakeHTTP()
+            http.config = config(kind=128)
+            with patch.object(gold, 'GoldenEggHTTP', return_value=http):
+                result = gold.perform_free_sign_in(client, journal_dir=directory, clock=lambda: NOW)
+            self.assertEqual(result['state'], 'unsupported')
+            self.assertEqual(http.writes(), [])
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 class CoinBalanceTests(unittest.TestCase):
@@ -462,6 +659,53 @@ class CoinBalanceTests(unittest.TestCase):
             http.status_before = {"coinCnt": bad, "status": 0, "dayFreePlayCnt": 1}
             with self.subTest(bad=bad), self.assertRaises(gold.GoldenEggError):
                 gold.read_coin_balance(http)
+
+
+class CoreDispatchTests(unittest.TestCase):
+    def execute(self, response, *, automatic=True, cookie='offline'):
+        from modules.qq_tasks import core
+        cfg = {**core.DEFAULT_MUSIC, 'cookie': cookie, 'auto_all_free': automatic,
+               'sign_enable': False, 'moneytree_enable': False, 'medal_enable': False,
+               'card_pool_enable': False, 'lottery_enable': False,
+               'redpack_enable': False, 'family_enable': False}
+        saved = deepcopy(cfg)
+        job = core.Task()
+        with (patch.object(job, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}),
+              patch.object(job, '_run_luckgod', return_value={'state': 'completed'}),
+              patch.object(job, '_run_golden_egg', return_value=response) as claim,
+              patch.object(core, 'load_state', return_value={}), patch.object(core, 'save_state')):
+            job._run_locked(cfg)
+        self.assertEqual(cfg, saved)
+        return job, claim
+
+    def test_all_free_entry_credits_only_independently_verified_signin(self):
+        for state, verified, done, fail in (('signed', True, 1, 0), ('signed', False, 0, 0),
+                                          ('unconfirmed', False, 0, 1), ('error', False, 0, 1),
+                                          ('already_signed', True, 0, 0), ('all_days_signed', True, 0, 0)):
+            with self.subTest(state=state, verified=verified):
+                job, claim = self.execute({'state': state, 'verified': verified,
+                    'readback': {'expected_coin_increase': 28}})
+                claim.assert_called_once_with('offline')
+                self.assertEqual(job.summary['done'], done)
+                self.assertEqual(job.summary['fail'], fail)
+                self.assertIn('golden_egg', job.summary)
+
+    def test_manual_mode_or_missing_cookie_never_claims(self):
+        for automatic, cookie in ((False, 'offline'), (True, ''), (False, '')):
+            with self.subTest(automatic=automatic, cookie=cookie):
+                job, claim = self.execute({}, automatic=automatic, cookie=cookie)
+                claim.assert_not_called()
+                self.assertNotIn('golden_egg', job.summary)
+
+    def test_wrapper_sanitizes_transport_errors(self):
+        from modules.qq_tasks import core
+        with (patch.object(core, 'MusicClient'),
+              patch.object(gold, 'perform_free_sign_in',
+                           side_effect=gold.GoldenEggError('PRIVATE', changed=True))):
+            result = core.Task()._run_golden_egg('PRIVATE')
+        self.assertEqual(result['state'], 'error')
+        self.assertTrue(result['changed'])
+        self.assertNotIn('PRIVATE', str(result))
 
 
 if __name__ == "__main__":

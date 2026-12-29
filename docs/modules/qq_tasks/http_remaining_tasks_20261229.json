@@ -1,0 +1,405 @@
+{
+  "at": "2026-12-29T17:16:19.462506+08:00",
+  "http_only": true,
+  "browser_started": false,
+  "writes": 1,
+  "new_verified_rewards": 1,
+  "daily_guard": {
+    "signed": true,
+    "ad_bonus_done": false,
+    "ad_bonus_value": 6,
+    "reward_verified": false,
+    "msg": "每日守护广告奖励未领取，配置为 6 乐迷值，HTTP 广告流程尚未接通"
+  },
+  "lucky_blind_box": {
+    "ok": true,
+    "changed": false,
+    "claimed": false,
+    "claim_verified": false,
+    "reward_verified": false,
+    "tickets": 0,
+    "drawn_today": false,
+    "msg": "欧气盲盒当前可用票数为 0，广告任务仍待完成"
+  },
+  "card_blind_box": {
+    "ok": true,
+    "changed": false,
+    "claimed": false,
+    "claim_verified": false,
+    "reward_verified": false,
+    "tickets": 0,
+    "drawn_today": false,
+    "finish": 0,
+    "need": 4,
+    "msg": "歌词卡盲盒当前可用票数为 0，广告任务仍待完成"
+  },
+  "card_pool": {
+    "ok": true,
+    "verified": true,
+    "tasks": [
+      {
+        "name": "本页面开通超级会员，享专属权益",
+        "type": 1,
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "free": false,
+        "completion_verified": true,
+        "verified": true,
+        "state": "paid",
+        "reason": "开通会员需要付款，未执行"
+      },
+      {
+        "name": "看视频，赢抽卡机会",
+        "type": 2,
+        "finish": 8,
+        "need": 8,
+        "done": true,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "done",
+        "reason": "服务端任务进度已完成"
+      },
+      {
+        "name": "看视频，开歌词卡盲盒",
+        "type": 7,
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "pending",
+        "reason": "广告子进度 0/4，可用盲盒票 0",
+        "blind": {
+          "tickets": 0,
+          "drawn_today": false,
+          "finish": 0,
+          "need": 4
+        }
+      },
+      {
+        "name": "小红书带“年度音乐诗篇”话题分享海报",
+        "type": 6,
+        "finish": 1,
+        "need": 1,
+        "done": true,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "done",
+        "reason": "服务端任务进度已完成"
+      },
+      {
+        "name": "参与星光矿工挑战，赢抽卡机会",
+        "type": 16,
+        "finish": 0,
+        "need": 0,
+        "done": false,
+        "free": true,
+        "completion_verified": false,
+        "verified": true,
+        "state": "quota_exhausted",
+        "reason": "当前免费体力为 0，广告恢复体力流程尚未接通",
+        "free_quota": 0
+      },
+      {
+        "name": "挑战卡了个卡，赢惊喜奖品",
+        "type": 15,
+        "finish": 0,
+        "need": 0,
+        "done": false,
+        "free": true,
+        "completion_verified": false,
+        "verified": true,
+        "state": "quota_exhausted",
+        "reason": "当前免费挑战次数为 0，0/0 行不能单独确认历史奖励",
+        "free_quota": 0
+      },
+      {
+        "name": "参与翻卡挑战，赢抽卡机会",
+        "type": 14,
+        "finish": 3,
+        "need": 6,
+        "done": false,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "quota_exhausted",
+        "reason": "普通免费翻卡次数已用完，余下次数需要实际广告流程",
+        "free_quota": 0
+      },
+      {
+        "name": "收听封茗囧菌歌曲10分钟",
+        "type": 3,
+        "finish": 0,
+        "need": 10,
+        "done": false,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "pending",
+        "reason": "尚未验证网页收听计入此任务的流程"
+      },
+      {
+        "name": "收藏封茗囧菌歌曲",
+        "type": 4,
+        "finish": 1,
+        "need": 1,
+        "done": true,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "done",
+        "reason": "服务端任务进度已完成"
+      },
+      {
+        "name": "邀请好友首次抽卡",
+        "type": 5,
+        "finish": 0,
+        "need": 100,
+        "done": false,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "pending",
+        "reason": "需要真实好友首次抽卡，不创建虚假受邀账号"
+      },
+      {
+        "name": "关注“QQ音乐歌词卡”小红书",
+        "type": 6,
+        "finish": 1,
+        "need": 1,
+        "done": true,
+        "free": true,
+        "completion_verified": true,
+        "verified": true,
+        "state": "done",
+        "reason": "服务端任务进度已完成"
+      }
+    ],
+    "balance": 642,
+    "collect": {
+      "finish": 64,
+      "need": 64,
+      "reward_tasks": 0,
+      "claimable": 0
+    },
+    "free_total": 10,
+    "free_done": 4,
+    "free_remaining": 6,
+    "free_unknown": 2,
+    "all_free_done": false,
+    "errors": []
+  },
+  "redpack": {
+    "ok": true,
+    "grabbed": [],
+    "before": {
+      "left": 0,
+      "packs": 0,
+      "status": 1
+    },
+    "after": {
+      "left": 0,
+      "packs": 0,
+      "status": 1
+    },
+    "msg": "今天没有可用的抢红包次数"
+  },
+  "medal": {
+    "total": 35,
+    "done": 14,
+    "pending": [
+      {
+        "type": "watch_ads_new",
+        "name": "看视频得大额乐迷值✨",
+        "finish": 0,
+        "need": 1,
+        "capability": "manual",
+        "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+      },
+      {
+        "type": "watch_ads_blind_box_singer",
+        "name": "看视频，开乐迷值盲盒",
+        "finish": 0,
+        "need": 1,
+        "capability": "manual",
+        "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+      },
+      {
+        "type": "farm_game_plant_fan_flower",
+        "name": "在农场守护TA，收获乐迷花☀️",
+        "finish": 1,
+        "need": 3,
+        "capability": "auto",
+        "reason": "同歌手使用已有或每日免费领取的普通乐迷花种子，自然成熟并实际收获后核对进度"
+      },
+      {
+        "type": "mini_game_singer",
+        "name": "参与翻卡挑战，赢乐迷值",
+        "finish": 3,
+        "need": 6,
+        "capability": "auto",
+        "reason": "HTTP 开局、按规则逐步配对及结算，核对免费次数和奖励"
+      },
+      {
+        "type": "listen_song",
+        "name": "完整收听歌曲",
+        "finish": 0,
+        "need": 6,
+        "capability": "manual",
+        "reason": "请在 QQ 音乐客户端完整收听对应歌手的歌曲"
+      },
+      {
+        "type": "mini_game_singer",
+        "name": "参与合成勋章挑战，赢乐迷值",
+        "finish": 0,
+        "need": 1,
+        "capability": "auto",
+        "reason": "HTTP 免费开局，运行官方合成物理规则后结算并核对任务；不购买或看广告"
+      },
+      {
+        "type": "mp_reward_light",
+        "name": "看视频助力TA推广歌曲(独唱)",
+        "finish": 0,
+        "need": 2,
+        "capability": "manual",
+        "reason": "免费歌曲推广任务，当前 HTTP 执行器尚未接入对应广告播放和奖励验证"
+      },
+      {
+        "type": "ai_sing_singer",
+        "name": "去唱TA的歌为TA应援",
+        "finish": 0,
+        "need": 3,
+        "capability": "manual",
+        "reason": "请在 QQ 音乐核实免费制作资格并完成演唱应援，程序不上传或发布作品"
+      }
+    ]
+  },
+  "extra": [
+    {
+      "type": "second_click_ads_singer",
+      "name": "看视频得乐迷值-二次激励",
+      "finish": 0,
+      "need": 12,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "second_click_ads_singer",
+      "name": "看视频得乐迷值-二次激励",
+      "finish": 0,
+      "need": 4,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "second_click_ads_singer",
+      "name": "看视频得乐迷值-二次激励",
+      "finish": 0,
+      "need": 4,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "blind_task_extra_watch_ad",
+      "name": "勋章盲盒-惊喜奖励",
+      "finish": 0,
+      "need": 1,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "npickone_task_extra_watch_ad",
+      "name": "好礼N选1-惊喜奖励",
+      "finish": 0,
+      "need": 1,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "second_click_ads_singer",
+      "name": "好礼n选1-二次激励",
+      "finish": 0,
+      "need": 5,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "extra_download_active_user",
+      "name": "限时惊喜 · 活跃用户任务",
+      "finish": 0,
+      "need": 3,
+      "capability": "manual",
+      "reason": "请在 QQ 音乐限时惊喜任务中核对新老用户资格及活动条件"
+    },
+    {
+      "type": "extra_download_new_user",
+      "name": "限时惊喜 · 新用户任务",
+      "finish": 0,
+      "need": 1,
+      "capability": "manual",
+      "reason": "请在 QQ 音乐限时惊喜任务中核对新老用户资格及活动条件"
+    },
+    {
+      "type": "extra_download_watch_ads",
+      "name": "看视频得乐迷值",
+      "finish": 0,
+      "need": 3,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    },
+    {
+      "type": "watch_ad_pick_one_reward",
+      "name": "免费领礼物",
+      "finish": 0,
+      "need": 4,
+      "capability": "manual",
+      "reason": "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    }
+  ],
+  "merge": {
+    "CurrentStamina": 0,
+    "MaxStamina": 1,
+    "AdvertRecoverLeftTimes": 2,
+    "AdvertRecoverStamina": 1
+  },
+  "configuration_unchanged": true,
+  "medal_read_requests": 23,
+  "readonly_verification_writes": 0,
+  "additional_free_reward_at": "2026-12-29T17:18:20.376192+08:00",
+  "additional_free_reward": {
+    "moneytree_hourly": {
+      "state": "claimed",
+      "changed": true,
+      "verified": true,
+      "rewards": [
+        {
+          "rewardId": 2489,
+          "rewardCount": 50
+        }
+      ],
+      "readback": {
+        "date": "2026-12-29",
+        "week_day": 2,
+        "wait_before": 3,
+        "unit": "water",
+        "asset_id": 800,
+        "inventory_before": 1150,
+        "expected_delta": 50,
+        "response_reward_matches": true,
+        "wait_after": 4,
+        "inventory_after": 1200,
+        "inventory_delta": 50,
+        "day_state_after": 1
+      }
+    }
+  },
+  "validation": {
+    "offline_tests_passed": 648,
+    "offline_subtests_passed": 1163,
+    "browser_started": false
+  }
+}

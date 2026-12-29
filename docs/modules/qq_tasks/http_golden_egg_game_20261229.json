@@ -1,0 +1,232 @@
+{
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "scope": {
+    "medal": "974436",
+    "pool": "974419-1",
+    "http_only": true,
+    "miner_browser_enable": false,
+    "device_control_used": false,
+    "configuration_unchanged": true,
+    "committed": false,
+    "pushed": false
+  },
+  "new_verified_rewards": {
+    "golden_game_coins": 9,
+    "moneytree_water": 50
+  },
+  "public_source": {
+    "url": "https://game.y.qq.com/tmegames/goldeggs_qm/js/app.612228f7.js",
+    "sha256": "7f6aeaeddeba3e7899bd1e4c200a89839d3e53c9a41b684a99e8507572aaa848"
+  },
+  "golden_game": {
+    "execution": "staged_recovery_of_one_round",
+    "production_positive_end_to_end": "offline_only",
+    "write_counts": {
+      "FreePlay": 1,
+      "Smash": 1,
+      "ReceiveAwards": 1
+    },
+    "ticket_null_trial": {
+      "at": "2026-12-29T19:46:05.192104+08:00",
+      "http_code": 500,
+      "resource_writes": 0
+    },
+    "started_at": "2026-12-29T19:47:07.256097+08:00",
+    "chosen_at": "2026-12-29T19:49:23.571236+08:00",
+    "claimed_at": "2026-12-29T19:50:14.451538+08:00",
+    "chosen_site": 3,
+    "before": {
+      "coinCnt": 428,
+      "status": 1,
+      "level": 2,
+      "dayFreePlayCnt": 0,
+      "rewards": [
+        {
+          "level": 1,
+          "rewardId": 2429,
+          "rewardCnt": 9
+        }
+      ]
+    },
+    "after_first_claim_read": {
+      "coinCnt": 428,
+      "status": 0,
+      "level": 0,
+      "dayFreePlayCnt": 0,
+      "rewards": []
+    },
+    "immediate_balance_confirmed": false,
+    "after_fresh_session": {
+      "coinCnt": 437,
+      "status": 0,
+      "level": 0,
+      "dayFreePlayCnt": 0,
+      "rewards": []
+    },
+    "final_verified": true,
+    "balance_delta": 9,
+    "free_quota_before": 1,
+    "free_quota_after": 0,
+    "policy": {
+      "random_first_egg": true,
+      "claim_first_positive_prize": true,
+      "chosen_without_explicit_user_guidance": true,
+      "bomb_preserves_game_for_real_ad_revive": true,
+      "purchases_coin_deductions_ads_giveup": false
+    },
+    "business_day": {
+      "timezone": "Asia/Shanghai",
+      "dated_quota_key_available": false,
+      "convention": "existing_project_business_day",
+      "live_server_midnight_rollover_verified": false,
+      "signin_retains_utc_day": true
+    },
+    "unsupported_quota_above_one_preserved": true,
+    "ordinary_signin_independent_of_remaining_game_quota": true
+  },
+  "final_readonly_verification": {
+    "at": "2026-12-29T20:00:24.424903+08:00",
+    "business_writes": 0,
+    "gold_reads": {
+      "quickSession": 3,
+      "SignInInfo": 2,
+      "Status": 2
+    },
+    "errors": [],
+    "one_click_entry": {
+      "state": "already_signed",
+      "changed": false,
+      "verified": true,
+      "rewards": [],
+      "readback": {
+        "errors": [],
+        "sign_count_before": 1,
+        "utc_day": 20816
+      },
+      "at": 1798545624,
+      "game": {
+        "state": "quota_exhausted",
+        "changed": false,
+        "verified": false,
+        "played": 0,
+        "claimed": 0,
+        "reward": 0,
+        "readback": {
+          "errors": [],
+          "task_day": 20816,
+          "before": {
+            "balance": 437,
+            "status": 0,
+            "free": 0,
+            "level": 0,
+            "ab": 2
+          }
+        }
+      }
+    },
+    "fresh_session": {
+      "balance": 437,
+      "status": 0,
+      "free": 0,
+      "level": 0,
+      "ab": 2,
+      "unclaimed_prizes": 0,
+      "active_play": false
+    },
+    "medal": {
+      "finish": 16,
+      "need": 37
+    },
+    "configuration_unchanged": true,
+    "game_markers_unchanged": true,
+    "balance_437_confirmed": true
+  },
+  "moneytree_hour_reward": {
+    "at": "2026-12-29T19:58:03.098342+08:00",
+    "result": {
+      "state": "claimed",
+      "changed": true,
+      "verified": true,
+      "rewards": [
+        {
+          "rewardId": 2489,
+          "rewardCount": 50
+        }
+      ],
+      "readback": {
+        "date": "2026-12-29",
+        "week_day": 2,
+        "wait_before": 3,
+        "unit": "water",
+        "asset_id": 800,
+        "inventory_before": 1250,
+        "expected_delta": 50,
+        "response_reward_matches": true,
+        "wait_after": 4,
+        "inventory_after": 1300,
+        "inventory_delta": 50,
+        "day_state_after": 1
+      }
+    },
+    "writes": 1,
+    "request_methods": [
+      "Config",
+      "StateDetail",
+      "CheckInDetail",
+      "Assets",
+      "CheckIn",
+      "StateDetail",
+      "CheckInDetail",
+      "Assets"
+    ],
+    "configuration_unchanged": true
+  },
+  "offline_regression": {
+    "collected": 747,
+    "passed": 747,
+    "exit_code": 0,
+    "subtests": {
+      "passed": 1375
+    },
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_settings_ui",
+      "test_qq_web_rpc"
+    ],
+    "temporary_data": true,
+    "network_blocked": true,
+    "device_entry_points_blocked": true,
+    "function_style_tests_included": true
+  },
+  "remaining": {
+    "medal": {
+      "finish": 16,
+      "need": 37
+    },
+    "new_ad_or_listening_progress": 0,
+    "real_ad_completion_chain_verified": false,
+    "listening_credit_verified": false,
+    "pending": [
+      "daily_guard_ads",
+      "large_video_reward",
+      "singer_blind_box_ads",
+      "card_blind_box_ads",
+      "full_song_listening",
+      "merge_ad_energy",
+      "solo_promotion",
+      "limited_surprise",
+      "golden_ad_multiplier",
+      "golden_ad_revive"
+    ],
+    "resource_preflight_is_historical_at_1942_to_1943": true,
+    "card_draw_balance_last_checked": 642,
+    "miner_energy_last_checked": 0,
+    "card_match_quota_last_checked": 0,
+    "medal_flip_quota_last_checked": 0,
+    "card_flip_quota_last_checked": 0,
+    "redpacket_quota_last_checked": 0
+  }
+}

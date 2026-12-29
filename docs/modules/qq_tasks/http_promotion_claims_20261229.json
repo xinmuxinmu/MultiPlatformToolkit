@@ -1,0 +1,358 @@
+{
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "medal": "974436",
+  "public_sources": [
+    {
+      "name": "index.vue_vue_type_script_setup_true_lang-DOCMI0PW.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index.vue_vue_type_script_setup_true_lang-DOCMI0PW.js",
+      "bytes": 29525,
+      "sha256": "998bf7bbe544b000445fa8d9ff6feb680107496f9687e7024eb4f54a0feb9462"
+    },
+    {
+      "name": "lottery-B_aEwv8w.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/lottery-B_aEwv8w.js",
+      "bytes": 103510,
+      "sha256": "793860f5d755a939b847306077e245e4f32ac1fdc9fd8000f210a27056f586b5"
+    },
+    {
+      "name": "index-BScKID-A.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-BScKID-A.js",
+      "bytes": 9776,
+      "sha256": "05400cf0260dbb8eb77219981b81dec9c173e6902927d03788aee9ea02060bbd"
+    }
+  ],
+  "account_queries": 12,
+  "business_writes": 0,
+  "production_runs": 2,
+  "new_completed_tasks": 0,
+  "new_verified_rewards": 0,
+  "positive_claim_live_verified": false,
+  "positive_claim_offline_verified": true,
+  "advertisement_consumption_implemented": false,
+  "listening_implemented": false,
+  "promotion_participation_implemented": false,
+  "configuration_unchanged": true,
+  "claimable_snapshot": {
+    "at": "2026-12-29T21:20:20.446070+08:00",
+    "business_writes": 0,
+    "queries": [
+      {
+        "method": "GetUserElectricTasks",
+        "succeeded": true,
+        "state": {
+          "tasks": [
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "highest_reward_num": 10,
+                "round": 7
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 5
+              },
+              "task_type": 1
+            },
+            {
+              "cooldown_seconds": 14400,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [
+                {
+                  "node_id": 1,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 2,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 3,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 4,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 5,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                }
+              ],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 0,
+                "reward_num": 0
+              },
+              "task_type": 2
+            },
+            {
+              "cooldown_seconds": 14400,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "highest_reward_num": 888,
+                "round": 1
+              },
+              "nodes": [
+                {
+                  "node_id": 1,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                },
+                {
+                  "node_id": 2,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                },
+                {
+                  "node_id": 3,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                },
+                {
+                  "node_id": 4,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                }
+              ],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 0
+              },
+              "task_type": 3
+            }
+          ]
+        }
+      },
+      {
+        "method": "GetSignTaskInfo",
+        "succeeded": true,
+        "state": {
+          "sign_view_ad_task": {
+            "cooldown_seconds": 0,
+            "edition": 20261229,
+            "extra": {},
+            "nodes": [],
+            "progress_status": 1,
+            "reward": {
+              "promotion_reward_num": 0,
+              "reward_id": 100001,
+              "reward_num": 5
+            },
+            "task_type": 8
+          }
+        },
+        "mapped_sign_tasks": {}
+      },
+      {
+        "method": "GetUserElectricValue",
+        "succeeded": true,
+        "state": {
+          "curr_ev": 0
+        }
+      }
+    ],
+    "claimable": [],
+    "progress": {
+      "done": 16,
+      "total": 37
+    },
+    "configuration_unchanged": true
+  },
+  "production_readback": {
+    "at": "2026-12-29T21:28:36.855706+08:00",
+    "before": {
+      "done": 16,
+      "total": 37
+    },
+    "methods": [
+      "GetTaskList",
+      "GetUserElectricTasks",
+      "GetUserElectricValue",
+      "GetTaskList"
+    ],
+    "ad_requests": 0,
+    "action_reports": 0,
+    "media_requests": 0,
+    "device_operations": 0,
+    "earned_rewards": {
+      "ok": true,
+      "attempted": 0,
+      "claimed": 0,
+      "credited": 0,
+      "balance_before": 0,
+      "balance_after": 0,
+      "receipts": [],
+      "ad_performed": false,
+      "medal_verified": false,
+      "reward_verified": false,
+      "claimable": 0,
+      "tasks": [
+        {
+          "type": 1,
+          "day": "20261229",
+          "round": 9,
+          "node": 0,
+          "status": 1,
+          "amount": 5,
+          "claimable": false
+        },
+        {
+          "type": 2,
+          "day": "20261229",
+          "round": 1,
+          "node": 1,
+          "status": 1,
+          "amount": 50,
+          "claimable": false
+        },
+        {
+          "type": 2,
+          "day": "20261229",
+          "round": 1,
+          "node": 2,
+          "status": 1,
+          "amount": 50,
+          "claimable": false
+        },
+        {
+          "type": 2,
+          "day": "20261229",
+          "round": 1,
+          "node": 3,
+          "status": 1,
+          "amount": 50,
+          "claimable": false
+        },
+        {
+          "type": 2,
+          "day": "20261229",
+          "round": 1,
+          "node": 4,
+          "status": 1,
+          "amount": 50,
+          "claimable": false
+        },
+        {
+          "type": 2,
+          "day": "20261229",
+          "round": 1,
+          "node": 5,
+          "status": 1,
+          "amount": 50,
+          "claimable": false
+        },
+        {
+          "type": 3,
+          "day": "20261229",
+          "round": 1,
+          "node": 0,
+          "status": 1,
+          "amount": 0,
+          "claimable": false
+        },
+        {
+          "type": 8,
+          "day": "20261229",
+          "round": 1,
+          "node": 0,
+          "status": 1,
+          "amount": 8,
+          "claimable": false
+        }
+      ],
+      "unsupported_claims": 0,
+      "claimable_before": 0,
+      "msg": "电力值当前待领奖 0 项，余额 0"
+    },
+    "after": {
+      "done": 16,
+      "total": 37
+    },
+    "configuration_unchanged": true
+  },
+  "offline_regression": {
+    "collected": 820,
+    "passed": 820,
+    "exit_code": 0,
+    "subtests": {
+      "passed": 1425
+    },
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_settings_ui",
+      "test_qq_web_rpc"
+    ],
+    "temporary_data": true,
+    "network_blocked": true,
+    "device_entry_points_blocked": true,
+    "function_style_tests_included": true
+  },
+  "new_tests": 22,
+  "source_files": [
+    {
+      "file": "src/modules/qq_tasks/promotion_rewards.py",
+      "sha256": "8cbfe9bc8a8fe5527685783c5bd0eba346733d55017f942d7184640cad9014d7"
+    },
+    {
+      "file": "tests/test_qq_promotion_rewards.py",
+      "sha256": "d8f0ed403be200751dcf72778cbae67644040afd263d7374cd3c08806f4cf95b"
+    }
+  ]
+}

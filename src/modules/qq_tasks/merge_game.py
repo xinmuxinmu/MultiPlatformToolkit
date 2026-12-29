@@ -133,7 +133,18 @@ def _state(http, target):
     if (not _integer(current,maximum=10) or not _integer(maximum,minimum=1,maximum=10)
             or current>maximum or not _integer(rule,minimum=1)):
         raise MergeGameError("合成勋章免费体力或心跳规则不完整，未继续游戏")
-    return {"current":current,"max":maximum,"rule":rule}
+    recovery = {"remaining": None, "gain": None, "verified": False}
+    try:
+        values = [stamina[key] for key in ("AdvertRecoverLeftTimes", "AdvertRecoverStamina")]
+        if any(value is None for value in values):
+            raise MergeGameError("合成勋章广告恢复额度缺失")
+        left, gain = map(_wire_number, values)
+        if (_integer(left, maximum=100) and _integer(gain, maximum=10)
+                and (left == 0 or gain > 0)):
+            recovery = {"remaining": left, "gain": gain, "verified": True}
+    except (KeyError, MergeGameError):
+        pass
+    return {"current":current,"max":maximum,"rule":rule, "ad_recovery": recovery}
 
 
 def _cache_assets():
@@ -386,8 +397,17 @@ def play_free_merge_game(client, object_id: str) -> dict:
     http = MergeHTTP(client)
     before = _state(http, object_id)
     if before["current"] == 0:
+        recovery = before["ad_recovery"]
+        message = "合成勋章当前免费体力为 0"
+        if recovery["verified"] and recovery["remaining"]:
+            message += (f"，另有 {recovery['remaining']} 次免费广告恢复，每次 {recovery['gain']} 点体力"
+                        "，真实广告流程尚未接通")
+        elif recovery["verified"]:
+            message += "，当前广告恢复次数也为 0"
+        else:
+            message += "，广告恢复额度尚未确认"
         return {"played": 0, "changed": False, "settled": False, "confirmed": False,
-                "message": "合成勋章今日免费体力已用完"}
+                "stamina_before": 0, "ad_recovery": recovery, "message": message}
     runner = _Runner(_prepare_runner())
     changed = False
     try:

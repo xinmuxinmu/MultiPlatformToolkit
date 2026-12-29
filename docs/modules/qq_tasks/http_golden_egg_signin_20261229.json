@@ -1,0 +1,234 @@
+{
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "activity": "golden_egg_ordinary_signin",
+  "scope": {
+    "http_only": true,
+    "device_control": false,
+    "browser_launched": false,
+    "ads_played": false,
+    "game_started": false,
+    "paid_actions": false,
+    "selected_medal": "974436",
+    "selected_card_pool": "974419-1",
+    "configuration_unchanged": true
+  },
+  "confirmed": {
+    "sign_in_writes": 1,
+    "sign_count_before": 0,
+    "sign_count_after": 1,
+    "coin_before": 400,
+    "coin_after": 428,
+    "new_coins": 28,
+    "source": "independent_signin_and_balance_reads_plus_fresh_sessions",
+    "free_game_count_before": 1,
+    "free_game_count_after": 1,
+    "game_status_before": 0,
+    "game_status_after": 0,
+    "main_medal": {
+      "finish": 16,
+      "need": 37
+    }
+  },
+  "implementation": {
+    "entry": "auto_all_free_one_click_and_existing_scheduler",
+    "manual_selection_mode_dispatches": false,
+    "signin_days_supported_offline": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "live_claim_days": [
+      1
+    ],
+    "utc_day_journal": true,
+    "authentication_implementation_changed": false,
+    "current_shared_coin_metadata": [
+      "giftName=金币",
+      "giftPlatType=128",
+      "giftId=PR-Cloud-*"
+    ],
+    "zero_reward_id_accepted_only_for_recognized_shared_coin_and_exact_gm_key": true,
+    "raw_response_shapes_supported_offline": [
+      "reward_array",
+      "object_with_rewards_array"
+    ],
+    "positive_submission_after_response_parser_fix_live_verified": false
+  },
+  "limitations": {
+    "initial_live_function_state": "unconfirmed",
+    "initial_response_reward_rows_verified": false,
+    "raw_response_reward_rows_preserved": false,
+    "repeat_signin_after_parser_fix": false,
+    "ads_and_listening_chain_implemented": false,
+    "github_committed_or_pushed_this_round": false
+  },
+  "preflight": {
+    "at": "2026-12-29T18:50:23.395797+08:00",
+    "business_writes": 0,
+    "gold_http_requests": 4,
+    "tree_http_requests": 2,
+    "signin": {
+      "signCnt": 0,
+      "lastTime": 0,
+      "ts": 1798541423
+    },
+    "status": {
+      "coinCnt": 400,
+      "status": 0,
+      "dayFreePlayCnt": 1
+    },
+    "rewards": [
+      {
+        "reward_id": 2429,
+        "count": 28,
+        "gift_fields": [
+          "giftId",
+          "giftLogo",
+          "giftName",
+          "giftNum",
+          "giftPlatType",
+          "giftType",
+          "giftUnitPrice",
+          "rewardId"
+        ],
+        "gift_reward_id": 0,
+        "gift_name": "金币",
+        "gift_type": 128,
+        "gift_num": 1,
+        "pr_cloud_prefix": true,
+        "recognized_by_existing_tree_mapper": true,
+        "same_gift_id_in_tree_config": false
+      }
+    ],
+    "tree_known_coin_definitions": 7,
+    "public_source": {
+      "url": "https://game.y.qq.com/tmegames/goldeggs_qm/js/app.612228f7.js",
+      "sha256": "7f6aeaeddeba3e7899bd1e4c200a89839d3e53c9a41b684a99e8507572aaa848"
+    },
+    "configuration_unchanged": true
+  },
+  "live_submission_and_reads": {
+    "started_at": "2026-12-29T18:51:11.053188+08:00",
+    "sign_in_writes": 1,
+    "http_requests": {
+      "quickSession": 2,
+      "SignInInfo": 3,
+      "Cfg": 1,
+      "Status": 3,
+      "SignIn": 1
+    },
+    "response_shapes": [
+      {
+        "method": "SignIn",
+        "type": "dict",
+        "keys": [
+          "rewards"
+        ],
+        "length": null
+      }
+    ],
+    "device_entry_points_blocked": true,
+    "result": {
+      "state": "unconfirmed",
+      "changed": true,
+      "verified": false,
+      "rewards": [],
+      "readback": {
+        "errors": [
+          {
+            "stage": "sign_in_response"
+          }
+        ],
+        "sign_count_before": 0,
+        "utc_day": 20816,
+        "claim_day": 1,
+        "expected_coin_increase": 28,
+        "balance_before": 400,
+        "free_plays_before": 1,
+        "game_status_before": 0,
+        "response_rewards_confirmed": false,
+        "sign_in_confirmed": true,
+        "balance_confirmed": true,
+        "sign_count_after": 1,
+        "balance_after": 428,
+        "free_plays_after": 1,
+        "game_status_after": 0
+      }
+    },
+    "fresh_session": {
+      "signin": {
+        "signCnt": 1,
+        "lastTime": 1798541471,
+        "ts": 1798541472
+      },
+      "status": {
+        "coinCnt": 428,
+        "status": 0,
+        "dayFreePlayCnt": 1
+      }
+    },
+    "configuration_unchanged": true,
+    "finished_at": "2026-12-29T18:51:12.812437+08:00"
+  },
+  "readonly_reconciliation": {
+    "at": "2026-12-29T18:54:10.397844+08:00",
+    "business_writes": 0,
+    "gold_requests": {
+      "quickSession": 2,
+      "SignInInfo": 2,
+      "Status": 1
+    },
+    "medal_reads": 1,
+    "one_click_wrapper": {
+      "state": "already_signed",
+      "changed": false,
+      "verified": true,
+      "rewards": [],
+      "readback": {
+        "errors": [],
+        "sign_count_before": 1,
+        "utc_day": 20816
+      },
+      "at": 1798541650
+    },
+    "signin": {
+      "signCnt": 1,
+      "lastTime": 1798541471,
+      "ts": 1798541650
+    },
+    "status": {
+      "coinCnt": 428,
+      "status": 0,
+      "dayFreePlayCnt": 1
+    },
+    "medal": {
+      "finish": 16,
+      "need": 37
+    },
+    "configuration_unchanged": true
+  },
+  "offline_regression": {
+    "collected": 710,
+    "passed": 710,
+    "exit_code": 0,
+    "subtests": {
+      "passed": 1296
+    },
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_settings_ui",
+      "test_qq_web_rpc"
+    ],
+    "temporary_data": true,
+    "network_blocked": true,
+    "device_entry_points_blocked": true,
+    "function_style_tests_included": true
+  }
+}

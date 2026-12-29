@@ -104,6 +104,30 @@ class StartAndResultsTests(unittest.TestCase):
 
 
 class HTTPTests(unittest.TestCase):
+    def test_ad_recovery_protobuf_counts_are_retained(self):
+        raw = page(0)
+        raw['Stamina'].update(AdvertRecoverLeftTimes='2', AdvertRecoverStamina='1')
+        http = Mock()
+        http.request.return_value = raw
+        state = merge._state(http, '974419')
+        self.assertEqual(state['ad_recovery'], {'remaining': 2, 'gain': 1, 'verified': True})
+
+    def test_missing_or_invalid_ad_counts_stay_unknown_without_blocking_stamina(self):
+        cases = [{}, {'AdvertRecoverLeftTimes': 2}, {'AdvertRecoverStamina': 1}]
+        for left, gain in ((None, 1), (2, None), (True, 1), (2, True),
+                           (-1, 1), (2.5, 1), (2, 0), (101, 1), (2, 11), ('bad', 1)):
+            cases.append({'AdvertRecoverLeftTimes': left, 'AdvertRecoverStamina': gain})
+        for extra in cases:
+            with self.subTest(extra=extra):
+                raw = page()
+                raw['Stamina'].update(extra)
+                http = Mock()
+                http.request.return_value = raw
+                state = merge._state(http, '974419')
+                self.assertEqual(state['current'], 1)
+                self.assertEqual(state['ad_recovery'],
+                                 {'remaining': None, 'gain': None, 'verified': False})
+
     def test_omitted_zero_stamina_is_not_mistaken_for_missing_login(self):
         http=Mock();http.request.return_value={"Stamina":{"MaxStamina":1},"AntiCheatRuleID":6}
         self.assertEqual(merge._state(http,"974419")["current"],0)
@@ -217,6 +241,35 @@ class ExecutionTests(unittest.TestCase):
         with patch.object(merge,"MergeHTTP",return_value=http),patch.object(merge,"_prepare_runner") as prepare:
             result=merge.play_free_merge_game(Mock(),"974419")
         self.assertEqual(result["played"],0);prepare.assert_not_called();http.request.assert_called_once()
+        self.assertIn('广告恢复额度尚未确认', result['message'])
+
+    def test_zero_stamina_preserves_free_ad_recoveries_without_any_write(self):
+        raw = page(0)
+        raw['Stamina'].update(AdvertRecoverLeftTimes=2, AdvertRecoverStamina=1)
+        http = Mock()
+        http.request.return_value = raw
+        with (patch.object(merge, 'MergeHTTP', return_value=http),
+              patch.object(merge, '_prepare_runner') as prepare):
+            result = merge.play_free_merge_game(Mock(), '974419')
+        self.assertEqual(result['played'], 0)
+        self.assertEqual(result['ad_recovery']['remaining'], 2)
+        self.assertIn('2 次免费广告恢复', result['message'])
+        self.assertIn('真实广告流程尚未接通', result['message'])
+        prepare.assert_not_called()
+        http.request.assert_called_once_with('GetStartPage', {'ObjectID': '974419'})
+
+    def test_explicitly_zero_ad_recovery_is_distinct_from_unknown(self):
+        raw = page(0)
+        raw['Stamina'].update(AdvertRecoverLeftTimes=0, AdvertRecoverStamina=0)
+        http = Mock()
+        http.request.return_value = raw
+        with (patch.object(merge, 'MergeHTTP', return_value=http),
+              patch.object(merge, '_prepare_runner') as prepare):
+            result = merge.play_free_merge_game(Mock(), '974419')
+        self.assertEqual(result['ad_recovery'], {'remaining': 0, 'gain': 0, 'verified': True})
+        self.assertIn('当前广告恢复次数也为 0', result['message'])
+        prepare.assert_not_called()
+        http.request.assert_called_once()
 
     def test_missing_dependency_stops_before_any_game_write(self):
         http=Mock();http.request.return_value=page()

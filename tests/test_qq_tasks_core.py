@@ -235,11 +235,11 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(out["failed"], [])
         self.assertTrue(out["tasks"][0]["done"])
 
-    def test_super_box_only_task_is_paid_not_manual(self):
-        task_row = task("watch_ads_spbox_singer", SuperBoxOnly=True)
+    def test_locked_deluxe_box_task_requires_payment(self):
+        task_row = task("watch_ads_spbox_singer", SuperBoxOnly=True, _SuperBoxEnabled=False)
         capability, reason = core._task_capability(task_row)
         self.assertEqual(capability, "paid")
-        self.assertIn("超级会员", reason)
+        self.assertIn("豪华宝箱", reason)
 
     def test_extra_ad_task_attempts_report_once_when_progress_is_not_confirmed(self):
         extra = task("watch_ads_lottery", TaskID="lottery-task", TotalTimes=2)
@@ -279,7 +279,8 @@ class TaskRoutingTests(unittest.TestCase):
 
     def test_extra_tasks_skip_paid_hidden_or_unavailable_conditions(self):
         cases = [
-            ({"SuperBoxOnly": True}, "paid"),
+            ({"SuperBoxOnly": True, "_SuperBoxEnabled": False}, "paid"),
+            ({"SuperBoxOnly": True}, "manual"),
             ({"Title": "开通超级会员领取奖励"}, "paid"),
             ({"Status": 3}, "unavailable"),
             ({"Status": 4}, "unavailable"),
@@ -350,7 +351,8 @@ class TaskRoutingTests(unittest.TestCase):
         paid = ["watch_ads_spbox_singer", "buy_product_singer"]
         other = ["farm_game_plant_fan_flower", "mini_game_singer", "future_action",
                  "watch_ads_new", "watch_ads_blind_box_singer", "mp_reward_light", "listen_song", "ai_sing_singer"]
-        before = [task(kind, **({"SuperBoxOnly": True} if kind == "watch_ads_spbox_singer" else {}))
+        before = [task(kind, **({"SuperBoxOnly": True, "_SuperBoxEnabled": False}
+                               if kind == "watch_ads_spbox_singer" else {}))
                   for kind in attempt + paid + other]
         client = client_for(before)
         result = core.complete_medal_tasks(client, "1")
@@ -706,6 +708,15 @@ class DrawCardTests(unittest.TestCase):
 
 
 class ConfigAndDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(core.Task, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}))
+        self.enterContext(patch.object(core.Task, '_run_luckgod', return_value={'state': 'completed'}))
+        self.gold = patch.object(core.Task, '_run_golden_egg', return_value={
+            'state': 'already_signed', 'changed': False, 'verified': True}).start()
+        self.collect = patch('modules.qq_tasks.card_collect.claim_available', return_value={
+            'ok': True, 'claimed': [], 'pending': 0, 'msg': 'no collect rewards'}).start()
+        self.addCleanup(patch.stopall)
+
     def test_december_run_reconciles_medal_extra_and_card_failure_counts(self):
         client = Mock()
         client.medals.return_value = [{"id": "one", "name": "所选歌手"},
@@ -748,7 +759,8 @@ class ConfigAndDispatchTests(unittest.TestCase):
               patch.object(job, "_run_redpack", return_value=skipped),
               patch.object(job, "_run_family", return_value=skipped)):
             job._run(config)
-        self.assertEqual([job.summary[k] for k in ("done", "skipped", "fail")], [1, 27, 1])
+        # Ordinary golden-egg and luckgod branches have no new work in this fixture.
+        self.assertEqual([job.summary[k] for k in ("done", "skipped", "fail")], [1, 30, 1])
         client.report_task.assert_not_called()
         client.report_share.assert_not_called()
         client.report_extra_task.assert_not_called()
@@ -765,7 +777,7 @@ class ConfigAndDispatchTests(unittest.TestCase):
         self.assertIn("核对新老用户资格", logs)
         for label in ("watch_ads_new", "翻卡挑战", "合成挑战", "乐迷花", "listen_song"):
             self.assertEqual(logs.count(label), 1)
-        self.assertIn("本次完成 1 · 失败 1 · 跳过 27", logs)
+        self.assertIn("本次完成 1 · 失败 1 · 跳过 30", logs)
 
     def test_medal_results_preserve_every_detail_beyond_the_first_six(self):
         categories = {

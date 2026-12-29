@@ -16,6 +16,10 @@ def run_moneytree(result, enabled=True):
     with (patch.object(core, "load_music", return_value=config),
           patch.object(core, "load_state", return_value={}),
           patch.object(core, "save_state"),
+          patch.object(task, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}),
+          patch.object(task, '_run_luckgod', return_value={'state': 'completed'}),
+          patch.object(task, '_run_golden_egg', return_value={
+              'state': 'already_signed', 'changed': False, 'verified': True}),
           patch.object(task, "_run_moneytree", return_value=result) as action):
         task._run()
     return task, action

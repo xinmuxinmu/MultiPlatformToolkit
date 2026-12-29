@@ -1,8 +1,8 @@
-"""金蛋首日普通签到的 HTTP 契约；不游玩、不看广告、不消费免费次数。
+"""金蛋普通签到的 HTTP 契约，不游玩、不看广告、不消费免费次数。
 
 官方 app.612228f7.js 的普通按钮使用 type=1、ad=null。日期判断沿用
 前端的 UTC 日桶；Status(st=0) 独立核对 coinCnt 和未开局状态。
-Cfg 奖励类型不匹配时不提交，不能用 rewardId 冒充 giftPlatType。
+核对实际金币配置，不能用 rewardId 冒充 giftPlatType。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import math
+from pathlib import Path
 import re
 import time
 import urllib.error
@@ -77,12 +78,17 @@ def _signature(url, body, headers, session_key):
 class GoldenEggHTTP:
     """Fixed app, Referer and endpoint set; no redirects or automatic retries."""
 
+    APP_ID = None
+    REFERER = None
+
     def __init__(self, cookie, user_agent=_UA, *, clock=time.time):
         if not isinstance(cookie, str) or not cookie:
             raise GoldenEggError("金蛋缺少现有登录态")
         self.cookie, self.user_agent, self.clock = cookie, user_agent, clock
+        self.app_id = self.APP_ID or _APP_ID
+        self.referer = self.REFERER or _REFERER
         self._write_attempted = False
-        response = self._post(_SESSION, {"appid": _APP_ID, "platid": 4})
+        response = self._post(_SESSION, {"appid": self.app_id, "platid": 4})
         session = response.get("data") if isinstance(response, dict) else None
         if (not isinstance(response, dict) or response.get("error_code") != 0
                 or not isinstance(session, dict)
@@ -95,7 +101,7 @@ class GoldenEggHTTP:
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         heads = {"Cookie": self.cookie, "User-Agent": self.user_agent,
                  "Content-Type": "application/json", "Origin": "https://game.y.qq.com",
-                 "Referer": _REFERER, **(headers or {})}
+                 "Referer": self.referer, **(headers or {})}
         request = urllib.request.Request(_ORIGIN + path, data=body.encode("utf-8"),
                                          headers=heads)
         try:
@@ -157,16 +163,20 @@ class GoldenEggHTTP:
                 raise GoldenEggError("金蛋本次已经提交，禁止重复签到", changed=True)
             # Set before I/O: timeout, malformed JSON and API errors never permit replay.
             self._write_attempted = True
+        return self._authenticated_post(path, data, changed=is_write)
+
+    def _authenticated_post(self, path, data, *, changed=False):
+        """Internal transport for callers that have validated their endpoint contract."""
         now = self.clock()
         route = path + "?t=" + str(int(now * 1000))
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         headers = {"Accept": "application/json", "Content-Type": "application/json",
-                   "X-GOpen-App-Id": _APP_ID, "X-GOpen-Id": self.session["openid"],
+                   "X-GOpen-App-Id": self.app_id, "X-GOpen-Id": self.session["openid"],
                    "X-GOpen-Ts": str(int(now + .5)),
                    "X-GOpen-Session-Key": self.session["session_key"]}
         headers["X-GOpen-Sign"] = _signature(_ORIGIN + route, body, headers,
                                               self.session["session_key"])
-        return self._post(route, data, headers, changed=is_write)
+        return self._post(route, data, headers, changed=changed)
 
 
 def _rewards(rows):
@@ -182,6 +192,14 @@ def _rewards(rows):
         seen.add(reward)
         result.append((reward, number))
     return tuple(result)
+
+
+def _sign_in_rewards(response):
+    # Live raw HTTP returns {rewards: [...]}. Older SDK fixtures contain the
+    # array directly. Do not accept unrelated {code, data} wrappers as rewards.
+    if isinstance(response, dict) and set(response) == {"rewards"}:
+        response = response["rewards"]
+    return _rewards(response)
 
 
 def _now(clock):
@@ -202,11 +220,16 @@ def _info(data, now):
     return {"count": count, "last": last, "ts": ts}
 
 
-def _day_one_rewards(data):
+def _day_rewards(data, day):
     days = data.get("signIns")
-    if not isinstance(days, list) or len(days) != 7 or not isinstance(days[0], dict):
-        raise GoldenEggError("金蛋首日奖励预览不完整")
-    return _rewards(days[0].get("rewards"))
+    if (type(day) is not int or not 1 <= day <= 7 or not isinstance(days, list)
+            or len(days) != 7 or not isinstance(days[day - 1], dict)):
+        raise GoldenEggError("金蛋当日奖励预览不完整")
+    return _rewards(days[day - 1].get("rewards"))
+
+
+def _day_one_rewards(data):
+    return _day_rewards(data, 1)
 
 
 def _coin_amount(config, rewards):
@@ -216,9 +239,19 @@ def _coin_amount(config, rewards):
     amount = 0
     for reward, number in rewards:
         gift = gifts.get(str(reward))
-        if (not isinstance(gift, dict)
-                or _number(gift.get("rewardId"), positive=True) != reward
-                or _number(gift.get("giftPlatType"), positive=True) not in _COIN_TYPES):
+        if not isinstance(gift, dict):
+            raise GoldenEggError("金蛋奖励不属于已核实的金币类型")
+        kind = _number(gift.get("giftPlatType"), positive=True)
+        # Current QQ Music configs use platform type 128 and a PR-Cloud gift
+        # named 金币. The existing money-tree mapper verifies this shared coin
+        # unit independently through the same golden-egg Status.coinCnt.
+        from modules.qq_tasks.moneytree_actions import _gift_unit
+        shared_coin = kind == 128 and _gift_unit(gift) == "coin"
+        configured_id = _number(gift.get("rewardId"))
+        # The official getGiftDataById indexes gm by the preview reward ID.
+        # Current shared-coin entries carry rewardId=0 as a default field.
+        if (configured_id != reward and not (configured_id == 0 and shared_coin)
+                or kind not in _COIN_TYPES and not shared_coin):
             raise GoldenEggError("金蛋奖励不属于已核实的金币类型")
         amount += _number(gift.get("giftNum"), positive=True) * number
     return _number(amount, positive=True)
@@ -228,9 +261,10 @@ def _status(data):
     if not isinstance(data, dict):
         raise GoldenEggError("金蛋独立余额状态不完整")
     balance = _number(data.get("coinCnt"))
-    if _number(data.get("status")) != 0 or _number(data.get("dayFreePlayCnt")) != 1:
-        raise GoldenEggError("金蛋当前不是已核实的未开局免费状态")
-    return {"balance": balance, "status": 0, "free_plays": 1}
+    free = _number(data.get("dayFreePlayCnt"))
+    if _number(data.get("status")) != 0:
+        raise GoldenEggError("金蛋当前不是已核实的空闲状态")
+    return {"balance": balance, "status": 0, "free_plays": free}
 
 
 def read_coin_balance(http):
@@ -268,12 +302,12 @@ def _result(state, *, changed=False, verified=False, rewards=(), readback=None, 
     return result
 
 
-def claim_free_sign_in(http, clock=time.time):
-    """One ordinary day-one submission, then independent state and coin readback.
+def claim_free_sign_in(http, clock=time.time, *, reserve=None):
+    """One current-day ordinary claim, then independent state and coin readback.
 
     Unsupported configurations and days return without a write. Any submission
-    uncertainty returns unconfirmed; this function never resubmits or loops days.
-    The caller must persist unconfirmed state across separate HTTP sessions.
+    uncertainty returns unconfirmed. This function never resubmits or loops days.
+    The production wrapper supplies an account/day-bound persistent reservation.
     """
     readback = {"errors": []}
     stage = "sign_in_info"
@@ -286,10 +320,12 @@ def claim_free_sign_in(http, clock=time.time):
         readback["utc_day"] = day
         if before["last"] and before["last"] // 86400 == day:
             return _result("already_signed", verified=True, readback=readback)
-        if before["count"] != 0:
-            return _result("unsupported", reason="only_day_one_supported", readback=readback)
+        if before["count"] == 7:
+            return _result("all_days_signed", verified=True, readback=readback)
+        claim_day = before["count"] + 1
+        readback["claim_day"] = claim_day
         stage = "reward_preview"
-        rewards = _day_one_rewards(raw_info)
+        rewards = _day_rewards(raw_info, claim_day)
         stage = "reward_config"
         config = http.request(_API + "Cfg", dict(_CFG))
         amount = _coin_amount(config, rewards)
@@ -304,6 +340,14 @@ def claim_free_sign_in(http, clock=time.time):
         if (now < started or now - started > 300 or abs(now - before["ts"]) > 300
                 or int(now // 86400) != day):
             raise GoldenEggError("金蛋签到临近或已经跨日")
+        stage = "submission_journal"
+        if reserve is not None and reserve(day) is not True:
+            return _result("unconfirmed", reason="previous_submission_unverified", readback=readback)
+        stage = "write_time"
+        now = _now(clock)
+        if (now < started or now - started > 300 or abs(now - before["ts"]) > 300
+                or int(now // 86400) != day):
+            raise GoldenEggError("金蛋签到临近或已经跨日")
     except Exception as exc:
         readback["errors"].append(_safe_error(exc, stage))
         return _result("unsupported", reason=stage + "_unverified", readback=readback)
@@ -313,7 +357,7 @@ def claim_free_sign_in(http, clock=time.time):
         response = http.request(_API + "SignIn", {"type": 1,
                                 "rewards": ",".join(str(value) for pair in rewards for value in pair),
                                 "ad": None})
-        response_matches = _rewards(response) == rewards
+        response_matches = _sign_in_rewards(response) == rewards
         if not response_matches:
             readback["errors"].append({"stage": "sign_in_response"})
     except Exception as exc:
@@ -327,10 +371,10 @@ def claim_free_sign_in(http, clock=time.time):
         after = _info(raw_after, _now(clock))
         readback["sign_count_after"] = after["count"]
         readback["sign_in_confirmed"] = (
-            after["count"] == 1 and after["ts"] // 86400 == day
+            after["count"] == claim_day and after["ts"] // 86400 == day
             and before["ts"] <= after["last"] <= after["ts"]
             and after["last"] // 86400 == day
-            and _day_one_rewards(raw_after) == rewards)
+            and _day_rewards(raw_after, claim_day) == rewards)
     except Exception as exc:
         readback["errors"].append(_safe_error(exc, "sign_in_readback"))
     try:
@@ -341,6 +385,7 @@ def claim_free_sign_in(http, clock=time.time):
         now = _now(clock)
         readback["balance_confirmed"] = (
             status_after["balance"] == status_before["balance"] + amount
+            and status_after["free_plays"] == status_before["free_plays"]
             and started <= now <= started + 300 and int(now // 86400) == day)
     except Exception as exc:
         readback["errors"].append(_safe_error(exc, "balance_readback"))
@@ -350,7 +395,26 @@ def claim_free_sign_in(http, clock=time.time):
                    rewards=rewards if verified else (), readback=readback)
 
 
-def perform_free_sign_in(client):
+def _reserve_submission(client, day, journal_dir):
+    account = str(getattr(client, "uin", ""))
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", account):
+        raise GoldenEggError("金蛋账号未确认，未提交签到")
+    if journal_dir is None:
+        from app.paths import DATA_ROOT
+        journal_dir = DATA_ROOT / "qq_tasks" / "golden_egg_runs"
+    key = hashlib.sha256(json.dumps([account, day], separators=(",", ":")).encode()).hexdigest()
+    path = Path(journal_dir) / (key + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump({"submitted": True}, handle)
+    except FileExistsError:
+        return False
+    return True
+
+
+def perform_free_sign_in(client, *, journal_dir=None, clock=time.time):
     """Reuse the saved login only; keep the dedicated golden-egg session in memory."""
-    http = GoldenEggHTTP(client.cookie, getattr(client, "user_agent", _UA))
-    return claim_free_sign_in(http)
+    http = GoldenEggHTTP(client.cookie, getattr(client, "user_agent", _UA), clock=clock)
+    return claim_free_sign_in(http, clock=clock,
+                              reserve=lambda day: _reserve_submission(client, day, journal_dir))

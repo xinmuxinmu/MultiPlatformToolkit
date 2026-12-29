@@ -17,6 +17,10 @@ def test_account_switch_before_worker_runs_does_not_change_queued_credentials():
     with (patch.object(core, "load_music", return_value=selected) as load,
           patch.object(core.threading, "Thread") as thread,
           patch.object(core, "MusicClient", return_value=client) as music_client,
+          patch.object(task, '_run_redpacket_rain', return_value={'state': 'quota_exhausted'}),
+          patch.object(task, '_run_luckgod', return_value={'state': 'completed'}),
+          patch.object(task, "_run_golden_egg", return_value={
+              "state": "already_signed", "changed": False, "verified": True}) as golden_egg,
           patch.object(core, "load_state", return_value={}),
           patch.object(core, "save_state")):
         assert task.start() is True
@@ -27,6 +31,7 @@ def test_account_switch_before_worker_runs_does_not_change_queued_credentials():
         queued["target"](*queued["args"])
 
         music_client.assert_called_once_with("uin=selected; skey=selected")
+        golden_egg.assert_called_once_with("uin=selected; skey=selected")
         load.assert_called_once_with()
         assert task.done is True
         assert task.running is False

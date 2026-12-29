@@ -1,0 +1,845 @@
+{
+  "research_date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "scope": {
+    "medal_id": "974436",
+    "selected_singer_only": true,
+    "device_control_used": false
+  },
+  "new_public_scripts": [
+    {
+      "name": "Checker-BSlmSX_w.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/Checker-BSlmSX_w.js",
+      "bytes": 2043,
+      "sha256": "5632490cea74a10f9c37a779f259c6fbfdc6a7d7bcfc8788d7eb60e22b2e8735"
+    },
+    {
+      "name": "Order-D1ra7isr.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/Order-D1ra7isr.js",
+      "bytes": 7393,
+      "sha256": "b43ae75a756fd3b4907b68d2d1f263f9367988cb1b0a689adede0a5c4ea906fa"
+    },
+    {
+      "name": "coupon-DsAjCFtg.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/coupon-DsAjCFtg.js",
+      "bytes": 521,
+      "sha256": "0b0bc8b3d5e2efdcf1802447deba4cad2263e1ef27249f6a52309451d42bc5af"
+    },
+    {
+      "name": "free-fastest-hYJeHyHV.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/free-fastest-hYJeHyHV.js",
+      "bytes": 4125,
+      "sha256": "ca21122465ec7f6a8816ce6235832beb4fb941ed3a43276e1a3958e4037dda55"
+    },
+    {
+      "name": "home-BdEw7pxN.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/home-BdEw7pxN.js",
+      "bytes": 752,
+      "sha256": "1c40abccd6f57df631e761e4dd604c4cf7e7c72eb47e6b10da48007ab19ea07f"
+    },
+    {
+      "name": "index--5cL-uyh.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index--5cL-uyh.js",
+      "bytes": 1110,
+      "sha256": "2392fa402b44326017fde18b66e3f0647d72f2b001665a9099052fe6ca4cc6d3"
+    },
+    {
+      "name": "index-3HBWjoPd.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-3HBWjoPd.js",
+      "bytes": 1769,
+      "sha256": "8b343d1197f1b54d868b3c75187b9f81179235b0bfaf2c65576299860509a3df"
+    },
+    {
+      "name": "index-71GEhZoK.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-71GEhZoK.js",
+      "bytes": 575,
+      "sha256": "c826bb54fea27415bab518b12387551595ba01df8b6c476b40e68e349ee5dca6"
+    },
+    {
+      "name": "index-B1TGql-o.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-B1TGql-o.js",
+      "bytes": 1084,
+      "sha256": "9c543a47eb7a6e5792dc15839c424d474325e5d9a744acea7c07b2303b61789d"
+    },
+    {
+      "name": "index-B42X9OVw.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-B42X9OVw.js",
+      "bytes": 7119,
+      "sha256": "c295fb2677f42db4a3752372d679e449bdb300a9e4e78626cf8bda8b25ade2e5"
+    },
+    {
+      "name": "index-BJMsqAAU.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-BJMsqAAU.js",
+      "bytes": 683,
+      "sha256": "06c9bc50b11bdb9175148f40d819a0fe6bc43eaab3bb8a3c30a1456e7abc1f56"
+    },
+    {
+      "name": "index-BMlG7-XU.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-BMlG7-XU.js",
+      "bytes": 10410,
+      "sha256": "ff44aaa5a25d57cb2c50d2a15357e67d2d7e55f8aaae578cb033d6f5d4536304"
+    },
+    {
+      "name": "index-BmECTdgQ.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-BmECTdgQ.js",
+      "bytes": 1502,
+      "sha256": "9cd419ebd21d3aef4925b31140628c944bf96c1654d98e3ede043e695621f73c"
+    },
+    {
+      "name": "index-BuBpurlx.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-BuBpurlx.js",
+      "bytes": 4936,
+      "sha256": "c34328cc4caca4fdbd2d5e0dcbc8402219835226c57806152272707849e33468"
+    },
+    {
+      "name": "index-BuGvC1jg.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-BuGvC1jg.js",
+      "bytes": 49689,
+      "sha256": "f5d5dd2376b7b580fb980508ff7ba90e8342cddc3d11d18650b47a796e5b1bee"
+    },
+    {
+      "name": "index-CCj2Salk.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-CCj2Salk.js",
+      "bytes": 670,
+      "sha256": "c3d6abeeb0307358b926940f0bda59284d4c983232d39b7918623bbe412cfc6f"
+    },
+    {
+      "name": "index-CNaKNQZf.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-CNaKNQZf.js",
+      "bytes": 1629,
+      "sha256": "8deaf5af315abc3ca6230d8338e1e72b76c52e586112e93ea6f9a0c4242d79bd"
+    },
+    {
+      "name": "index-CTiHL9uG.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-CTiHL9uG.js",
+      "bytes": 615,
+      "sha256": "2ff25b620b988b18e3c86a8c8ad8ea7adc501b1e7a78308ec0ab85c06b5bbd9c"
+    },
+    {
+      "name": "index-CWIMpgYP.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-CWIMpgYP.js",
+      "bytes": 4017,
+      "sha256": "c2b992a42e6a8d5e129cb7dbeee98ec10a174e1571f10ae993ac72012ee480e6"
+    },
+    {
+      "name": "index-Cb7D7sTk.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-Cb7D7sTk.js",
+      "bytes": 637,
+      "sha256": "48c0f9cf12969e2488723a97ef3547034ae69a9005dd1aaef72c34205c2be1db"
+    },
+    {
+      "name": "index-Cw8yFO-S.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-Cw8yFO-S.js",
+      "bytes": 3535,
+      "sha256": "af53add7fa7a6a7edd96642f76792fff56b35e7dabb139bd0bc37044edfd3073"
+    },
+    {
+      "name": "index-D7HYu4r7.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-D7HYu4r7.js",
+      "bytes": 8026,
+      "sha256": "65bcb9c9a180ff0dbc1fd59bb6bc893b7b33534dafa0ef7e59507ae7a7eff8e2"
+    },
+    {
+      "name": "index-D7w8rLo_.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-D7w8rLo_.js",
+      "bytes": 1028,
+      "sha256": "4b6c32d69ca3555ac4b44a414b32b3029a6bbfbe08847ac8d7bfda080a791933"
+    },
+    {
+      "name": "index-DJEIW4GT.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DJEIW4GT.js",
+      "bytes": 1161,
+      "sha256": "210b5219e7862ffba67c9d4ac508faaa06932e0ad6847644fc3ace2d2abe8153"
+    },
+    {
+      "name": "index-DLI928eq.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DLI928eq.js",
+      "bytes": 1073,
+      "sha256": "2f37dcf549a269863e7973559bb648f942269ce83db1867480463e6e3858d944"
+    },
+    {
+      "name": "index-DMlYcTmG.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DMlYcTmG.js",
+      "bytes": 3214,
+      "sha256": "48476d4ce055f7aa14ce13e529ff1457d93f19417d06597ddecdf93b2b4da8a2"
+    },
+    {
+      "name": "index-DS5Ldu_z.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DS5Ldu_z.js",
+      "bytes": 6674,
+      "sha256": "2815f3b8f7ff622c4dd2d6a976c438a52b29b561fe0e8041fb76ae0da7af6dff"
+    },
+    {
+      "name": "index-DTMbvet8.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DTMbvet8.js",
+      "bytes": 2097,
+      "sha256": "0e4bc0f65cc3951245ee6a8dab3a303d09691e3871fdc89359da2bbdd6f998df"
+    },
+    {
+      "name": "index-Djo4Zalo.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-Djo4Zalo.js",
+      "bytes": 3631,
+      "sha256": "ce1f491667c992a207d5a18b89a11a2b0751db4b756627a4bf381a3e236d48d8"
+    },
+    {
+      "name": "index-Dk4oxvtw.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-Dk4oxvtw.js",
+      "bytes": 913,
+      "sha256": "c9fadd2bddb474d43b1411480b53e39d96394a62eb5e8fd66d54b9e8ac3c814e"
+    },
+    {
+      "name": "index-DuvZoZur.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DuvZoZur.js",
+      "bytes": 5968,
+      "sha256": "57525a32ec20c7eac3ddd40593559f821375f38a267938ad7bf2b2dc9c5f88b4"
+    },
+    {
+      "name": "index-DyGHkUXm.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-DyGHkUXm.js",
+      "bytes": 1297,
+      "sha256": "e5cfdfb39955a17269f1b7eb775d0eddc79ae14bbe5aa355842ae7e17891a904"
+    },
+    {
+      "name": "index-JHjKYLJM.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-JHjKYLJM.js",
+      "bytes": 7971,
+      "sha256": "90fd50a63a303f325a5c44610ae1944cbd8895213c1d2f01d6ef69372eb0cea8"
+    },
+    {
+      "name": "index-NYKnOOLg.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-NYKnOOLg.js",
+      "bytes": 3354,
+      "sha256": "1d042c637fb61749647c0c040c98affb4aee1c3c6484df607ebf0d0164514f22"
+    },
+    {
+      "name": "index-Ods9qu72.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-Ods9qu72.js",
+      "bytes": 3403,
+      "sha256": "d3ef6076c1a463f9d536d358489814aa7399f321605f1776ea80c18186703002"
+    },
+    {
+      "name": "index-cb9ev-iI.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index-cb9ev-iI.js",
+      "bytes": 2202,
+      "sha256": "643c9acc7fb658b009638c1d8781b17ec1d14386ab38b9e3ff02c444140be883"
+    },
+    {
+      "name": "index.vue_vue_type_script_setup_true_lang-k3stDSVS.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/index.vue_vue_type_script_setup_true_lang-k3stDSVS.js",
+      "bytes": 1580,
+      "sha256": "a6fd33ccaec3104d9257b895eafb12960e0347cedba83bbf2cbeb1521fbca4ec"
+    },
+    {
+      "name": "invoice-DHst5nDD.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/invoice-DHst5nDD.js",
+      "bytes": 6106,
+      "sha256": "78a49299ffe4731cf3c5d80071b89652ba4ebbfa852d96f8e8b4a9039bdc8b39"
+    },
+    {
+      "name": "potential-Bsx5vVF2.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/potential-Bsx5vVF2.js",
+      "bytes": 14166,
+      "sha256": "9ac776db798d67bc93f334f76b6ceb9594839ee9f1463bcabd37cffa1b206e41"
+    },
+    {
+      "name": "potential-DF_4D7XE.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/potential-DF_4D7XE.js",
+      "bytes": 1888,
+      "sha256": "6e23b792b994ed61d627cc99bf8f26c556f9296ac5507fe8bf6367de56702b65"
+    },
+    {
+      "name": "rankings-fall-DO0P3ID1.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/rankings-fall-DO0P3ID1.js",
+      "bytes": 1374,
+      "sha256": "d115b90a07dd12526cd58579de3c2a36910250f7b0a2149c526a4f9cc19169a0"
+    },
+    {
+      "name": "recharge-BQJaG7GS.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/recharge-BQJaG7GS.js",
+      "bytes": 2175,
+      "sha256": "e45a7893104c48e9248836026c6427ab94ca3ae65fa53101ec53eb69d932f27c"
+    },
+    {
+      "name": "swiper-VUGNuutP.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/swiper-VUGNuutP.js",
+      "bytes": 89007,
+      "sha256": "440f1e52f6f02df2f254ac390658b45656d41d17ee09b1ab524ca70cb652c9ed"
+    },
+    {
+      "name": "team-activity-2bHNGFXj.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/team-activity-2bHNGFXj.js",
+      "bytes": 28649,
+      "sha256": "4480f20c80bb2a1f2504013b86ffc0ddcca48240ff973b0ba4f5b638713495a7"
+    },
+    {
+      "name": "typing-DiOsXMDp.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/typing-DiOsXMDp.js",
+      "bytes": 4722,
+      "sha256": "d358e20636deba0f0f4160fe6d8defd60969d7787f55007385a2ac40b4048cab"
+    },
+    {
+      "name": "useChart-06PAea1j.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useChart-06PAea1j.js",
+      "bytes": 1811,
+      "sha256": "0f7258e16398eeb9dbceabd4d2cbd03ac7ed9a6d5478004aedddc081b9aebe74"
+    },
+    {
+      "name": "useGetActivityInfo-DuG0CYrV.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useGetActivityInfo-DuG0CYrV.js",
+      "bytes": 3217,
+      "sha256": "e0148d6cee793d01df58bcb3891fb355c7a35bb98e3fbde9ac38d20c1b3c35e4"
+    },
+    {
+      "name": "useGetPeak2026SingerList-Bj0eMoq3.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useGetPeak2026SingerList-Bj0eMoq3.js",
+      "bytes": 932,
+      "sha256": "375c9330af3ec127abc3bc5c8b955b707059538304b7521e99d46af98fb2fc95"
+    },
+    {
+      "name": "useHandlePutaoAddress-BOilmFCu.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useHandlePutaoAddress-BOilmFCu.js",
+      "bytes": 902,
+      "sha256": "934e0ddc9f11299fca907f706cd3c47b7dbc64f8af5948f87e44d3c50e4b8df8"
+    },
+    {
+      "name": "useHeat-BOmT2Fk-.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useHeat-BOmT2Fk-.js",
+      "bytes": 24339,
+      "sha256": "98fea7bcdcb4924248c5148ca244e067aa9ac26237675db0093dc4eff1553b9f"
+    },
+    {
+      "name": "usePoweringPage-DoaQ1WxE.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/usePoweringPage-DoaQ1WxE.js",
+      "bytes": 69886,
+      "sha256": "faec945e7cfbbbe4ffac113356c2e68c92237d5fb5a506d0b3fe0d9a97df2605"
+    },
+    {
+      "name": "useQmusicPurchased-DuC02l4e.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useQmusicPurchased-DuC02l4e.js",
+      "bytes": 643,
+      "sha256": "99e9e334f9a85a9017ef2910be7dfc1e202e8d97f0b98a199f312d3fe63c8afb"
+    },
+    {
+      "name": "useSafetyHit-DQQu9Wzl.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useSafetyHit-DQQu9Wzl.js",
+      "bytes": 1074,
+      "sha256": "ba75a6cea3ad8771d29f598631e02c686287c3bfbc6a14aa7cc1cf3df8988d58"
+    },
+    {
+      "name": "useSearch-Cujf_AHp.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useSearch-Cujf_AHp.js",
+      "bytes": 5584,
+      "sha256": "0dd1667245302fb6b7e144499838f4c7dc2adaf6aa7dd252532c492647020c40"
+    },
+    {
+      "name": "useTeamActivity-pgE38_AK.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/useTeamActivity-pgE38_AK.js",
+      "bytes": 3792,
+      "sha256": "fd128157e37db24cb73a6c2f2ac4be6957bce003f5364d9a9ec0c23c9e0b20f5"
+    },
+    {
+      "name": "vue3-count-to.esm-Bq0dyffh.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/vue3-count-to.esm-Bq0dyffh.js",
+      "bytes": 4174,
+      "sha256": "e3800c23a98ef10c2a590c897bc6a29a2873426b4bd35c4a951a53c074616115"
+    },
+    {
+      "name": "xstage-CJsUuTGN.js",
+      "url": "https://y.qq.com/tmead/promotion/h5/assets/xstage-CJsUuTGN.js",
+      "bytes": 1044,
+      "sha256": "a17e2bcdc69f46fb4c6c911df91c9b0eb04c72947d7e56dd8f8d3b3aff595d06"
+    }
+  ],
+  "new_public_script_count": 57,
+  "new_public_script_bytes": 423891,
+  "reused_main": {
+    "url": "https://y.qq.com/tmead/promotion/h5/assets/main-ByOWeV6r.js",
+    "bytes": 556954,
+    "sha256": "43e41c4dc948a809a8ca9cd9bf69c5878a3661fbfa117379b9ab2d3483768029"
+  },
+  "source_locations": [
+    {
+      "file": "index-B42X9OVw.js",
+      "term": "ck as i",
+      "offset": 51
+    },
+    {
+      "file": "index-B42X9OVw.js",
+      "term": "ev:he.value",
+      "offset": 4804
+    },
+    {
+      "file": "index-B42X9OVw.js",
+      "term": "BeforeExchange",
+      "offset": 5046
+    },
+    {
+      "file": "index-JHjKYLJM.js",
+      "term": "curr_ev",
+      "offset": 1955
+    },
+    {
+      "file": "usePoweringPage-DoaQ1WxE.js",
+      "term": "task_type:P.SignIn",
+      "offset": 51255
+    },
+    {
+      "file": "usePoweringPage-DoaQ1WxE.js",
+      "term": "SignInExtraTask",
+      "offset": 47199
+    },
+    {
+      "file": "useSafetyHit-DQQu9Wzl.js",
+      "term": "need_verify_check",
+      "offset": 697
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "const iu=50",
+      "offset": 319439
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "ParticipateFreeLightByEV",
+      "offset": 537709
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "GetUserElectricValue",
+      "offset": 532983
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "GetUserTodayGainEV",
+      "offset": 533216
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "GetUserElectricTasks",
+      "offset": 533321
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "GetSignTaskInfo",
+      "offset": 534630
+    },
+    {
+      "file": "promotion_main.js",
+      "term": "ReportElectricTask",
+      "offset": 533610
+    }
+  ],
+  "readonly_initial": {
+    "scope_checked": true,
+    "getters": {
+      "GetUserElectricValue": {
+        "succeeded": true,
+        "state": {
+          "curr_ev": 0
+        }
+      },
+      "GetUserTodayGainEV": {
+        "succeeded": true,
+        "state": {
+          "ev": 0,
+          "ev_up_limit": 350,
+          "heartbeat_days": 0,
+          "today_heartbeat_seq": 0
+        }
+      },
+      "GetUserElectricTasks": {
+        "succeeded": true,
+        "state": {
+          "tasks": [
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "highest_reward_num": 10,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 5
+              },
+              "task_type": 1
+            },
+            {
+              "cooldown_seconds": 14400,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [
+                {
+                  "node_id": 1,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 2,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 3,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 4,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 5,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                }
+              ],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 0,
+                "reward_num": 0
+              },
+              "task_type": 2
+            },
+            {
+              "cooldown_seconds": 14400,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "highest_reward_num": 888,
+                "round": 1
+              },
+              "nodes": [
+                {
+                  "node_id": 1,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                },
+                {
+                  "node_id": 2,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                },
+                {
+                  "node_id": 3,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                },
+                {
+                  "node_id": 4,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 0,
+                    "reward_num": 0
+                  }
+                }
+              ],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 0
+              },
+              "task_type": 3
+            },
+            {
+              "cooldown_seconds": 14400,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [
+                {
+                  "node_id": 1,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 2,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                },
+                {
+                  "node_id": 3,
+                  "progress_status": 1,
+                  "reward": {
+                    "promotion_reward_num": 0,
+                    "reward_id": 100001,
+                    "reward_num": 50
+                  }
+                }
+              ],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 0,
+                "reward_num": 0
+              },
+              "task_type": 4
+            },
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229161558,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 0,
+                "reward_num": 0
+              },
+              "task_type": 9
+            },
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229161558,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 0,
+                "reward_num": 0
+              },
+              "task_type": 10
+            },
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 50
+              },
+              "task_type": 11
+            }
+          ]
+        }
+      },
+      "GetSignTaskInfo": {
+        "succeeded": true,
+        "state": {
+          "sign_view_ad_task": {
+            "cooldown_seconds": 0,
+            "edition": 20261229,
+            "extra": {},
+            "nodes": [],
+            "progress_status": 1,
+            "reward": {
+              "promotion_reward_num": 0,
+              "reward_id": 100001,
+              "reward_num": 5
+            },
+            "task_type": 8
+          }
+        }
+      },
+      "GetFreeRecommSongBySingerId": {
+        "succeeded": true,
+        "state": {
+          "valid_song_id": true,
+          "has_light": true
+        }
+      },
+      "GetFreeLightInfoBySongId": {
+        "succeeded": true,
+        "state": {
+          "light_info": {
+            "curr_activity": {
+              "create_time": 1798269219,
+              "end_time": 1798629219,
+              "rounds_in_real": 1,
+              "stage_light_achieved": 10,
+              "stage_light_target": 5000,
+              "status": 3
+            },
+            "participants_num": 600,
+            "song_light_achieved": 3499
+          }
+        }
+      },
+      "GetUserFreeLightInfoBySongId": {
+        "succeeded": true,
+        "state": {
+          "level_up_number": 1,
+          "rank": 66,
+          "remain_ad_view_count": 5,
+          "user_ranking_info": {
+            "contribute_count": 12
+          }
+        }
+      }
+    },
+    "advertisement_requests": 0,
+    "completion_reports": 0,
+    "reward_requests": 0,
+    "exchange_requests": 0,
+    "new_rewards_verified": 0
+  },
+  "ordinary_sign_in_attempt": {
+    "task_day": "20261229",
+    "stage": "sign_response_business_rejected",
+    "balance_before": 0,
+    "advertisement_requests": 0,
+    "advertisement_completion_reports": 0,
+    "sign_requests": 1,
+    "exchange_requests": 0,
+    "reward_verified": false,
+    "error_type": "MusicPromotionError",
+    "error_code": 200004,
+    "balance_after": 0,
+    "sign_status_after": 1,
+    "task_day_after": 20261229,
+    "stage_classification_corrected_offline": true
+  },
+  "actions": {
+    "medal_task_list_reads": 2,
+    "promotion_getter_reads": 11,
+    "ordinary_sign_in_submissions": 1,
+    "advertisement_load_requests": 0,
+    "advertisement_completion_reports": 0,
+    "advertisement_reward_claims": 0,
+    "power_exchanges": 0,
+    "new_rewards_verified": 0
+  },
+  "interpretation": {
+    "power_required_per_light": 50,
+    "verified_power_balance": 0,
+    "sign_in_advertised_power": 5,
+    "sign_in_rejection_code": 200004,
+    "rejection_code_general_meaning_verified": false,
+    "ad_consumption_verified": false,
+    "automatic_advertising_enabled": false,
+    "sign_in_executor_enabled": false
+  },
+  "validation": {
+    "source_hashes_verified": 57,
+    "offline_fixture_tests_passed": 8,
+    "application_source_changed": false,
+    "application_regression_run": false,
+    "experiment_syntax_checked": true
+  },
+  "request_boundary_followup": {
+    "date": "2026-12-29",
+    "device_control_used": false,
+    "new_account_requests": 1,
+    "new_public_portal_requests": 1,
+    "new_business_writes": 0,
+    "new_advertisement_requests": 0,
+    "new_advertisement_completion_reports": 0,
+    "new_reward_claims": 0,
+    "new_rewards_verified": 0,
+    "account_identity_readback": {
+      "endpoint": "/CheckLogin",
+      "requests": 1,
+      "writes": 0,
+      "advertisement_requests": 0,
+      "reward_verified": false,
+      "request_succeeded": true,
+      "account_matches_saved": true,
+      "promotion_account_present": true
+    },
+    "public_portal_readback": {
+      "url": "https://ad.tencentmusic.com/",
+      "http_status": 502,
+      "error": "http_error"
+    },
+    "cached_source": {
+      "name": "main-ByOWeV6r.js",
+      "bytes": 556954,
+      "sha256": "43e41c4dc948a809a8ca9cd9bf69c5878a3661fbfa117379b9ab2d3483768029",
+      "character_offsets": {
+        "report_task_wrapper": 533594,
+        "login_query_consumer": 272277,
+        "client_environment": 275802,
+        "signature_client_condition": 268916,
+        "signature_host_api": 269573,
+        "signature_header_names": 379924,
+        "business_error_enum": 158926
+      }
+    },
+    "request_boundary": {
+      "ordinary_sign_in_body_fields_match_frontend_defaults": true,
+      "prior_experiment_omitted_trace_header": true,
+      "trace_header_effect_on_rejection_unknown": true,
+      "report_task_requests_client_signature": true,
+      "signature_interceptor_only_when_in_music_client": true,
+      "signature_from_host_api": "tmeAdSignature",
+      "signature_implementation_analyzed": false,
+      "signature_required_by_server_verified": false,
+      "business_error_200004_meaning_verified": false,
+      "signature_caused_error_200004_verified": false,
+      "ordinary_sign_in_replayed": false,
+      "account_created": false
+    },
+    "offline_identity_tests_passed": 9,
+    "production_source_changed": false,
+    "application_regression_run": true,
+    "application_regression_scope": "tests/test_qq_ad_diagnostics.py",
+    "existing_ad_diagnostic_tests_passed": 10,
+    "full_application_regression_run": false
+  }
+}

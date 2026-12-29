@@ -1,0 +1,153 @@
+{
+  "at": "2026-12-29T17:46:24.411047+08:00",
+  "writes": 0,
+  "new_verified_rewards": 0,
+  "read_requests": 7,
+  "blind_progress": {
+    "verified": true,
+    "finish": 0,
+    "need": 4,
+    "stages": [
+      {
+        "index": 1,
+        "conditions": [
+          {
+            "type": "watch_ads_blind_box_singer",
+            "finish": 0,
+            "need": 1,
+            "verified": true,
+            "done": false
+          }
+        ],
+        "verified": true,
+        "done": false
+      },
+      {
+        "index": 2,
+        "conditions": [
+          {
+            "type": "watch_ads_blind_box_singer",
+            "finish": 0,
+            "need": 1,
+            "verified": true,
+            "done": false
+          }
+        ],
+        "verified": true,
+        "done": false
+      },
+      {
+        "index": 3,
+        "conditions": [
+          {
+            "type": "watch_ads_blind_box_singer",
+            "finish": 0,
+            "need": 1,
+            "verified": true,
+            "done": false
+          }
+        ],
+        "verified": true,
+        "done": false
+      },
+      {
+        "index": 4,
+        "conditions": [
+          {
+            "type": "watch_ads_blind_box_singer",
+            "finish": 0,
+            "need": 1,
+            "verified": true,
+            "done": false
+          }
+        ],
+        "verified": true,
+        "done": false
+      }
+    ],
+    "all_stages_done": false,
+    "reward_verified": false,
+    "msg": "欧气盲盒内部阶段 0/4，真实广告流程尚未接通"
+  },
+  "blind_ticket": {
+    "tickets": 0,
+    "drawn_today": false
+  },
+  "redpack_hint": "999+人等你发红包",
+  "redpack_before": {
+    "left": 0,
+    "packs": 0,
+    "status": 1
+  },
+  "redpack_pages": [
+    {
+      "page": 1,
+      "rows": 6,
+      "new_unique_rows": 6,
+      "duplicate_rows": 0,
+      "cursor_advanced": true,
+      "has_more": true,
+      "cursor_valid": true,
+      "eligible_rows": 6
+    },
+    {
+      "page": 2,
+      "rows": 6,
+      "new_unique_rows": 6,
+      "duplicate_rows": 0,
+      "cursor_advanced": true,
+      "has_more": true,
+      "cursor_valid": true,
+      "eligible_rows": 6
+    }
+  ],
+  "redpack_after": {
+    "left": 0,
+    "packs": 0,
+    "status": 1
+  },
+  "redpack_quota_unchanged": true,
+  "configuration_unchanged": true,
+  "scope": "final_readonly_verification_batch_after_local_code_changes",
+  "offline": {
+    "tests": 670,
+    "subtests": 1223,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "ok": true,
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_web_rpc"
+    ],
+    "network_blocked": true,
+    "browser_and_device_entry_points_blocked": true
+  },
+  "public_source_snapshots": {
+    "star.js": {
+      "sha256": "52e091740a7cf3961cb7c350255f5ca482fda9090aaeb2c415fe9f9ae3552e9f"
+    },
+    "blind.js": {
+      "sha256": "558e292588aa60700a90102bc2ada4b4bacffd1e4a6ca1ed5bf98b92721e640d"
+    }
+  },
+  "implementation": {
+    "medal_blind_ladder_status_in_one_click": true,
+    "redpack_backward_cursor_pagination": true,
+    "default_five_submission_cap_removed": true,
+    "explicit_submission_cap_preserved": true,
+    "independent_quota_readback_preserved": true,
+    "ad_consumption_implemented": false
+  },
+  "limitations": {
+    "positive_quota_paginated_grabs_live_verified": false,
+    "redpack_reward_asset_independently_verified": false,
+    "medal_box_reward_asset_independently_verified": false,
+    "ad_consumption_and_listening_credit_still_pending": true,
+    "reissue_report_called": false
+  },
+  "git_committed": false,
+  "github_pushed": false
+}

@@ -1,0 +1,261 @@
+{
+  "at": "2026-12-29T17:26:59.829663+08:00",
+  "account_writes": 0,
+  "sdk_executions": 0,
+  "media_requests": 0,
+  "browser_or_device_operations": 0,
+  "new_verified_rewards": 0,
+  "reads": 2,
+  "entitlement": {
+    "field_present": true,
+    "field_type": "bool",
+    "enabled": false
+  },
+  "main": [
+    {
+      "type": "watch_ads_new",
+      "AchievedTimes": 0,
+      "TotalTimes": 1,
+      "Status": 0,
+      "NeedReportCondition": 0,
+      "superbox_only": false
+    },
+    {
+      "type": "watch_ads_spbox_singer",
+      "AchievedTimes": 0,
+      "TotalTimes": 10,
+      "Status": 0,
+      "NeedReportCondition": 0,
+      "superbox_only": true
+    },
+    {
+      "type": "watch_ads_blind_box_singer",
+      "AchievedTimes": 0,
+      "TotalTimes": 1,
+      "Status": 0,
+      "NeedReportCondition": 0,
+      "superbox_only": false
+    },
+    {
+      "type": "listen_song",
+      "AchievedTimes": 0,
+      "TotalTimes": 6,
+      "Status": 0,
+      "NeedReportCondition": 0,
+      "superbox_only": false
+    },
+    {
+      "type": "mp_reward_light",
+      "AchievedTimes": 0,
+      "TotalTimes": 2,
+      "Status": 0,
+      "NeedReportCondition": 0,
+      "superbox_only": false
+    }
+  ],
+  "guard": {
+    "HasSignIn": 1,
+    "DoubleADVisitStatus": 0,
+    "DoubleADVisitFanValue": 6,
+    "bonus": {
+      "HasEntry": 1,
+      "AwardFanValue": 6
+    },
+    "from_task_present": true,
+    "proof_present": false
+  },
+  "public_sources": [
+    {
+      "file": "draw_cards_current.html",
+      "url": "https://y.qq.com/n3/client/pages/draw_cards/index.html",
+      "bytes": 19903,
+      "sha256": "4f6e75edd49d8e52c4f8fff7f7eedaa5f03723cac87e9c02cafe8e6dc05e6de9"
+    },
+    {
+      "file": "draw_cards_current.js",
+      "url": "https://y.qq.com/n3/client/pages/draw_cards/index.1ebc84548d780ddadf79.bundle.js?max_age=6048000",
+      "bytes": 921216,
+      "sha256": "fe91a02627c0ba71275b6bf57dc0a71ea4a7a6011584993d633d4bb6ef84ddf1"
+    }
+  ],
+  "listening_markers": {
+    "ETaskTypeListenTask=3": [
+      9669
+    ],
+    "playSonglist": [
+      798658
+    ],
+    "visibilityChangeV2": [
+      474453,
+      474489,
+      474589,
+      670529,
+      670565,
+      670765,
+      757293,
+      757371,
+      760651,
+      760699,
+      803633,
+      803669,
+      804117,
+      804153,
+      900443,
+      900479,
+      902335
+    ],
+    "GetSongList": [
+      67360
+    ],
+    "CgiTaskReport": [
+      66550
+    ],
+    "GetTaskList": [
+      66437
+    ]
+  },
+  "configuration_unchanged": true,
+  "offline_regression": {
+    "tests": 647,
+    "subtests": 1177,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "ok": true,
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_web_rpc"
+    ],
+    "network_blocked": true,
+    "browser_and_device_entry_points_blocked": true
+  },
+  "static_analysis_only": true,
+  "static_sources": [
+    {
+      "file": "star.js",
+      "url": "https://y.qq.com/n3/medal_collection/pages/medal_collection_v3/star_detail.4951b30533c7ae2859f0.bundle.js?max_age=6048000",
+      "bytes": 1156142,
+      "sha256": "52e091740a7cf3961cb7c350255f5ca482fda9090aaeb2c415fe9f9ae3552e9f",
+      "retrieved_this_continuation": false,
+      "markers": {
+        "SuperBoxEnabled": [
+          1059734
+        ],
+        "DoubleTaskReportCondition": [
+          259440
+        ],
+        "FromTaskID": [
+          1072609,
+          1072880
+        ],
+        "reqActiveTask({": [
+          468544,
+          957061
+        ],
+        "reward_receive": [
+          453277,
+          453766,
+          460810,
+          471249,
+          483712,
+          496042,
+          992338,
+          993616,
+          994685,
+          995646
+        ]
+      }
+    },
+    {
+      "file": "unisdk.js",
+      "url": "https://y.qq.com/tmead/h5/unisdk/h5unisdk-1.5.js",
+      "bytes": 31702,
+      "sha256": "4a16df7b0b4584e676923b6c58d76917753c6818d0562f4abef7d14ec5dcfb7b",
+      "retrieved_this_continuation": false,
+      "markers": {
+        "reqRewardAd": [
+          4323,
+          4514,
+          8172,
+          19469,
+          19614,
+          28447,
+          28574
+        ],
+        "showRewardAd": [
+          4577,
+          4757,
+          8186,
+          19919,
+          20057,
+          28624,
+          28752
+        ],
+        "callHandler": [
+          9655,
+          9723,
+          9784
+        ],
+        "reqActiveTask": [
+          5902,
+          6038,
+          22600,
+          22747,
+          30467,
+          30596
+        ],
+        "fetch(": [],
+        "XMLHttpRequest": []
+      }
+    },
+    {
+      "file": "draw_cards_current.js",
+      "url": "https://y.qq.com/n3/client/pages/draw_cards/index.1ebc84548d780ddadf79.bundle.js?max_age=6048000",
+      "bytes": 921216,
+      "sha256": "fe91a02627c0ba71275b6bf57dc0a71ea4a7a6011584993d633d4bb6ef84ddf1",
+      "retrieved_this_continuation": true,
+      "markers": {
+        "ETaskTypeListenTask=3": [
+          9669
+        ],
+        "playSonglist": [
+          798658
+        ],
+        "visibilityChangeV2": [
+          474453,
+          474489,
+          474589,
+          670529,
+          670565,
+          670765,
+          757293,
+          757371,
+          760651,
+          760699,
+          803633,
+          803669,
+          804117,
+          804153,
+          900443,
+          900479,
+          902335
+        ],
+        "CgiTaskReport": [
+          66550
+        ]
+      }
+    }
+  ],
+  "implementation": {
+    "entitlement_classification_fixed": true,
+    "owned_entitlement_branch_verified_live": false,
+    "advertisement_consumption_implemented": false,
+    "listening_credit_implemented": false,
+    "limited_time_eligibility_flow_implemented": false,
+    "configuration_modified": false,
+    "committed": false,
+    "pushed": false
+  }
+}

@@ -1,0 +1,345 @@
+{
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "medal": "974436",
+  "verification_at": "2026-12-29T21:10:46.112883+08:00",
+  "account_http_queries": 17,
+  "ordinary_sign_requests": 1,
+  "ad_requests": 0,
+  "ad_completion_reports": 0,
+  "reward_claim_requests": 0,
+  "exchange_requests": 0,
+  "music_media_requests": 0,
+  "device_operations": 0,
+  "sdk_executions": 0,
+  "new_completed_tasks": 0,
+  "new_verified_rewards": 0,
+  "application_source_modified": false,
+  "new_offline_tests_passed": 6,
+  "full_application_regression_run": false,
+  "public_source": {
+    "local_file": "data/qq_tasks/runtime/http_research_20261229/promotion_main.js",
+    "sha256": "43e41c4dc948a809a8ca9cd9bf69c5878a3661fbfa117379b9ab2d3483768029"
+  },
+  "remaining_electric_tasks": {
+    "at": "2026-12-29T21:07:08.175149+08:00",
+    "medal": "974436",
+    "business_writes": 0,
+    "queries": [
+      {
+        "method": "GetUserElectricTasks",
+        "task_type": null,
+        "task_types": [
+          5,
+          6,
+          7,
+          8,
+          12,
+          18
+        ],
+        "succeeded": true,
+        "state": {
+          "tasks": [
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 0,
+                "reward_num": 0
+              },
+              "task_type": 7
+            },
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 8
+              },
+              "task_type": 8
+            },
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100001,
+                "reward_num": 100
+              },
+              "task_type": 12
+            },
+            {
+              "cooldown_seconds": 0,
+              "edition": 20261229,
+              "extra": {
+                "expire_timestamp": 1798559999,
+                "round": 1
+              },
+              "nodes": [],
+              "progress_status": 1,
+              "reward": {
+                "promotion_reward_num": 0,
+                "reward_id": 100002,
+                "reward_num": 0
+              },
+              "task_type": 18
+            }
+          ]
+        }
+      },
+      {
+        "method": "GetUserElectricTaskByID",
+        "task_type": 1,
+        "task_types": null,
+        "succeeded": true,
+        "state": {},
+        "task": {
+          "cooldown_seconds": 0,
+          "edition": 20261229,
+          "extra": {
+            "expire_timestamp": 1798559999,
+            "round": 4
+          },
+          "nodes": [],
+          "progress_status": 1,
+          "reward": {
+            "promotion_reward_num": 0,
+            "reward_id": 100001,
+            "reward_num": 10
+          },
+          "task_type": 1
+        },
+        "task_info": null
+      },
+      {
+        "method": "GetUserElectricTaskByID",
+        "task_type": 18,
+        "task_types": null,
+        "succeeded": true,
+        "state": {},
+        "task": {
+          "cooldown_seconds": 0,
+          "edition": 20261229,
+          "extra": {
+            "expire_timestamp": 1798559999,
+            "round": 1
+          },
+          "nodes": [],
+          "progress_status": 1,
+          "reward": {
+            "promotion_reward_num": 0,
+            "reward_id": 100002,
+            "reward_num": 0
+          },
+          "task_type": 18
+        },
+        "task_info": null
+      },
+      {
+        "method": "GetUserElectricValue",
+        "task_type": null,
+        "task_types": null,
+        "succeeded": true,
+        "state": {
+          "curr_ev": 0
+        }
+      }
+    ],
+    "new_verified_rewards": 0,
+    "progress": {
+      "done": 16,
+      "total": 37
+    },
+    "configuration_unchanged": true
+  },
+  "ordinary_sign_trace_probe": {
+    "at": "2026-12-29T21:09:25.471741+08:00",
+    "task_day": "20261229",
+    "round": 5,
+    "expected_reward": 10,
+    "balance_before": 0,
+    "sign_requests": 1,
+    "stage": "business_rejected",
+    "trace_header_present": true,
+    "client_signature_requested": false,
+    "ad_requests": 0,
+    "ad_reports": 0,
+    "exchange_requests": 0,
+    "task_verified": false,
+    "reward_verified": false,
+    "error_type": "MusicPromotionError",
+    "error_code": 200004,
+    "task_after": {
+      "cooldown_seconds": 0,
+      "edition": 20261229,
+      "extra": {
+        "expire_timestamp": 1798559999,
+        "round": 6
+      },
+      "nodes": [],
+      "progress_status": 1,
+      "reward": {
+        "promotion_reward_num": 0,
+        "reward_id": 100001,
+        "reward_num": 10
+      },
+      "task_type": 1
+    },
+    "balance_after": 0,
+    "configuration_unchanged": true
+  },
+  "independent_readback": {
+    "at": "2026-12-29T21:10:46.112883+08:00",
+    "medal": "974436",
+    "business_writes": 0,
+    "new_verified_rewards": 0,
+    "progress": {
+      "done": 16,
+      "total": 37
+    },
+    "tasks": [
+      {
+        "type": "watch_ads_new",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "verified": true
+      },
+      {
+        "type": "watch_ads_blind_box_singer",
+        "finish": 0,
+        "need": 1,
+        "done": false,
+        "verified": true
+      },
+      {
+        "type": "listen_song",
+        "finish": 0,
+        "need": 6,
+        "done": false,
+        "verified": true
+      },
+      {
+        "type": "mp_reward_light",
+        "finish": 0,
+        "need": 2,
+        "done": false,
+        "verified": true
+      }
+    ],
+    "queries": [
+      "GetTaskList",
+      "GetSignInDetailPage",
+      "GetBlindBoxLotteryInfo",
+      "GetLadderTaskInfo",
+      "GetTaskList",
+      "GetTaskInfoBatch",
+      "GetLotteryInfo"
+    ],
+    "daily_guard": {
+      "signed": true,
+      "ad_bonus_done": false,
+      "ad_bonus_value": 6,
+      "reward_verified": false,
+      "msg": "每日守护广告奖励未领取，配置为 6 乐迷值，HTTP 广告流程尚未接通"
+    },
+    "medal_blind_box": {
+      "tickets": 0,
+      "drawn_today": false
+    },
+    "medal_blind_stages": {
+      "verified": true,
+      "finish": 0,
+      "need": 4,
+      "stages": [
+        {
+          "index": 1,
+          "conditions": [
+            {
+              "type": "watch_ads_blind_box_singer",
+              "finish": 0,
+              "need": 1,
+              "verified": true,
+              "done": false
+            }
+          ],
+          "verified": true,
+          "done": false
+        },
+        {
+          "index": 2,
+          "conditions": [
+            {
+              "type": "watch_ads_blind_box_singer",
+              "finish": 0,
+              "need": 1,
+              "verified": true,
+              "done": false
+            }
+          ],
+          "verified": true,
+          "done": false
+        },
+        {
+          "index": 3,
+          "conditions": [
+            {
+              "type": "watch_ads_blind_box_singer",
+              "finish": 0,
+              "need": 1,
+              "verified": true,
+              "done": false
+            }
+          ],
+          "verified": true,
+          "done": false
+        },
+        {
+          "index": 4,
+          "conditions": [
+            {
+              "type": "watch_ads_blind_box_singer",
+              "finish": 0,
+              "need": 1,
+              "verified": true,
+              "done": false
+            }
+          ],
+          "verified": true,
+          "done": false
+        }
+      ],
+      "all_stages_done": false,
+      "reward_verified": false,
+      "msg": "欧气盲盒内部阶段 0/4，真实广告流程尚未接通"
+    },
+    "card_pool_enabled": true,
+    "card_blind_box": {
+      "tickets": 0,
+      "drawn_today": false,
+      "finish": 0,
+      "need": 4
+    },
+    "configuration_unchanged": true
+  }
+}

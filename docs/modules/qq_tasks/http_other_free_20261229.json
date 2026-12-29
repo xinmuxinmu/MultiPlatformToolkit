@@ -1,0 +1,368 @@
+{
+  "date": "2026-12-29",
+  "timezone": "Asia/Shanghai",
+  "scope": {
+    "medal": "974436",
+    "pool": "974419-1",
+    "http_only": true,
+    "miner_browser_enable": false,
+    "device_control_used": false,
+    "configuration_unchanged": true,
+    "committed": false,
+    "pushed": false,
+    "music_downloaded": false
+  },
+  "new_verified_rewards": {
+    "luckgod_coins": 318,
+    "redpacket_rain_coins": 70,
+    "total_coins": 388,
+    "balance_before": 437,
+    "balance_after": 825
+  },
+  "resource_write_counts": {
+    "luckgod_SignIn": 1,
+    "luckgod_Lottery": 5,
+    "rain_IncrChance": 6,
+    "rain_DrawPrizes": 6,
+    "total": 18,
+    "ad_requests": 0,
+    "coin_investments": 0,
+    "replayed_settlements": 0
+  },
+  "luckgod": {
+    "ordinary_signin": {
+      "count": 1,
+      "reward": 18,
+      "balance_before": 437,
+      "balance_after": 455,
+      "response_contract": "day_completeTasks_needUpd_with_basic_reward_in_independent_preview",
+      "initial_result_reconciled_readonly": true
+    },
+    "draws": {
+      "count": 5,
+      "tutorial_rounds": 1,
+      "owned_free_quota": 3,
+      "bonus_rounds": 1,
+      "reward": 300,
+      "balance_after": 755,
+      "outcomes": [
+        {
+          "result": "ABC",
+          "score": 9,
+          "free_before": 3,
+          "free_after": 3
+        },
+        {
+          "result": "BGF",
+          "score": 3,
+          "free_before": 3,
+          "free_after": 2
+        },
+        {
+          "result": "ADG",
+          "score": 1,
+          "free_before": 2,
+          "free_after": 1
+        },
+        {
+          "result": "DDD",
+          "score": 0,
+          "free_before": 1,
+          "free_after": 1
+        },
+        {
+          "result": "CCC",
+          "score": 100,
+          "free_before": 1,
+          "free_after": 0
+        }
+      ],
+      "internal_coin_rewards": [
+        100,
+        200
+      ],
+      "tutorial_reconciled_readonly": true,
+      "formal_remaining_draws_live_verified": true
+    },
+    "final": {
+      "signed": true,
+      "freeCnt": 0,
+      "adCnt": 30,
+      "task": {
+        "tid": 3,
+        "curScore": 48,
+        "targetScore": 120
+      }
+    },
+    "limits": {
+      "max_draws_per_run": 20,
+      "window_seconds": 300,
+      "score_bearing_signin_contract_verified": false,
+      "unverified_signin_does_not_block_owned_free_draws": true
+    },
+    "persistent_reservation": "account_and_server_day_and_week"
+  },
+  "redpacket_rain": {
+    "rounds": 6,
+    "quota_before": 6,
+    "quota_after": 0,
+    "reward_per_round": [
+      10,
+      15,
+      15,
+      10,
+      10,
+      10
+    ],
+    "balance_before": 755,
+    "balance_after": 825,
+    "delayed_credit": [
+      {
+        "round": 2,
+        "expected": 15,
+        "initial_credit": 5,
+        "later_credit": 10,
+        "reconciliation": "independent_readonly_evidence"
+      },
+      {
+        "round": 3,
+        "expected": 15,
+        "initial_credit": 5,
+        "later_credit": 10,
+        "reconciliation": "production_automatic_persistent_recovery"
+      }
+    ],
+    "rules": {
+      "source": "https://y.qq.com/m/red_packet_rain_2304/index.540028c04.js?max_age=604800",
+      "sha256": "ab6b66b3623e263877ba91cdb65705249a1330a5fa778150e1d3a150b61544cf",
+      "method": "official_numerical_rules",
+      "browser_used": false,
+      "real_duration_min_ms": 6000,
+      "viewport": [
+        390,
+        844
+      ],
+      "target_interval_ms": 150,
+      "hit_streak_num": 0,
+      "strategy_chosen_without_explicit_user_guidance": true,
+      "images_ads_telemetry_executed": false
+    },
+    "limits": {
+      "max_rounds_per_run": 36,
+      "requires_actual_available_slot_quota": true,
+      "credit_checks": 31,
+      "credit_interval_seconds": 10,
+      "pending_reward_blocks_new_starts": true
+    },
+    "last_chance_code_20001_supported": true,
+    "persistent_reservation": "account_activity_and_server_slot"
+  },
+  "production_integration": {
+    "auto_all_free_only": true,
+    "uses_selected_account": true,
+    "manual_mode_preserved": true,
+    "configuration_modified": false,
+    "medal_count_separate": true,
+    "delayed_credit_reconciliation_count_separate": true
+  },
+  "local_journal_fix": {
+    "reproduced_error": "Windows_PermissionError_WinError_5_on_atomic_replace",
+    "retry_scope": "local_atomic_file_replace_only",
+    "retry_winerrors": [
+      5,
+      32,
+      33
+    ],
+    "maximum_attempts": 5,
+    "maximum_wait_seconds": 0.375,
+    "persistent_failure_preserves_pending_marker": true,
+    "http_retries_added": false
+  },
+  "candidate_readonly_research": {
+    "collect_cards": {
+      "freeDraw": 0,
+      "fastestdQuota_ad_only": 7,
+      "actual_free_draw_type": 6,
+      "draw_submitted": false
+    },
+    "lucky_wheel": {
+      "available_draws": 0,
+      "draw_submitted": false
+    },
+    "hundredfold_coins": {
+      "ordinary_min_coin_investment": 1,
+      "ad_quotas": [
+        100,
+        100,
+        10
+      ],
+      "uninvested_free_draw_verified": false,
+      "coin_invested": false,
+      "ads_requested": false
+    },
+    "coin_benefits_station": {
+      "observed_generic_config_end": "2026-02-28",
+      "whole_site_expired_conclusion": false,
+      "business_writes": 0
+    }
+  },
+  "final_readonly_verification": {
+    "at": "2026-12-29T20:42:25.771051+08:00",
+    "business_writes": 0,
+    "coin_balance": 825,
+    "luckgod": {
+      "state": "completed",
+      "changed": false,
+      "verified": true,
+      "signed": 0,
+      "draws": 0,
+      "reward": 0
+    },
+    "rain": {
+      "state": "quota_exhausted",
+      "changed": false,
+      "verified": true,
+      "played": 0,
+      "reward": 0
+    },
+    "honor_redpack": {
+      "left": 0,
+      "packs": 0,
+      "status": 1
+    },
+    "medal": {
+      "done": 16,
+      "total": 37
+    },
+    "configuration_unchanged": true
+  },
+  "live_record_summaries": [
+    {
+      "file": "luckgod_live_sign.json",
+      "started_at": "2026-12-29T20:19:17.695057+08:00",
+      "state": "batch_limit",
+      "signed": 1,
+      "draws": 0,
+      "reward": 18,
+      "balance_before": 437,
+      "last_balance": 455,
+      "subsequent_reconciliation_present": true
+    },
+    {
+      "file": "luckgod_live_one.json",
+      "started_at": "2026-12-29T20:20:08.297712+08:00",
+      "state": "batch_limit",
+      "signed": 0,
+      "draws": 1,
+      "reward": 0,
+      "balance_before": 455,
+      "last_balance": 455,
+      "subsequent_reconciliation_present": true
+    },
+    {
+      "file": "luckgod_live_rest.json",
+      "started_at": "2026-12-29T20:21:02.589380+08:00",
+      "state": "completed",
+      "signed": 0,
+      "draws": 4,
+      "reward": 300,
+      "balance_before": 455,
+      "last_balance": 755,
+      "subsequent_reconciliation_present": false
+    },
+    {
+      "file": "rain_live_one.json",
+      "started_at": "2026-12-29T20:31:51.477495+08:00",
+      "state": "batch_limit",
+      "played": 1,
+      "reward": 10,
+      "balance_before": 755,
+      "last_balance": 765,
+      "subsequent_reconciliation_present": false
+    },
+    {
+      "file": "rain_live_rest.json",
+      "started_at": "2026-12-29T20:32:22.200021+08:00",
+      "state": "batch_limit",
+      "played": 1,
+      "reward": 15,
+      "balance_before": 765,
+      "last_balance": 780,
+      "subsequent_reconciliation_present": true
+    },
+    {
+      "file": "rain_live_continue.json",
+      "started_at": "2026-12-29T20:37:08.141921+08:00",
+      "state": "unconfirmed",
+      "played": 0,
+      "reward": 0,
+      "balance_before": 780,
+      "last_balance": 785,
+      "subsequent_reconciliation_present": false
+    },
+    {
+      "file": "rain_live_continue2.json",
+      "started_at": "2026-12-29T20:40:01.998314+08:00",
+      "state": "quota_exhausted",
+      "played": 3,
+      "reward": 30,
+      "balance_before": 795,
+      "last_balance": 825,
+      "reconciled": [
+        {
+          "verified": true,
+          "reward": 15,
+          "balance_before": 780,
+          "balance_after": 795
+        }
+      ],
+      "subsequent_reconciliation_present": false
+    }
+  ],
+  "offline_regression": {
+    "collected": 798,
+    "passed": 798,
+    "exit_code": 0,
+    "subtests": {
+      "passed": 1414
+    },
+    "excluded": [
+      "test_qq_browser_games",
+      "test_qq_http_audio",
+      "test_qq_miner_page",
+      "test_qq_settings_ui",
+      "test_qq_web_rpc"
+    ],
+    "temporary_data": true,
+    "network_blocked": true,
+    "device_entry_points_blocked": true,
+    "function_style_tests_included": true
+  },
+  "local_journal_stress": {
+    "iterations": 500,
+    "simulated_rounds": 3000,
+    "failures": [],
+    "business_writes": 0,
+    "network_blocked": true
+  },
+  "remaining": {
+    "new_ad_or_listening_progress": 0,
+    "real_ad_completion_chain_verified": false,
+    "listening_credit_verified": false,
+    "pending": [
+      "daily_guard_ads",
+      "large_video_reward",
+      "singer_blind_box_ads",
+      "card_blind_box_ads",
+      "full_song_listening",
+      "merge_ad_energy",
+      "solo_promotion",
+      "limited_surprise",
+      "luckgod_ad_draws",
+      "luckgod_score_bearing_signin"
+    ]
+  },
+  "redaction": {
+    "account_credentials_session_identifiers_and_transaction_ids_omitted": true
+  }
+}

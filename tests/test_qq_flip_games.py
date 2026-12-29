@@ -302,9 +302,18 @@ class FreeFlipTests(unittest.TestCase):
             client.complete_card_pool_visits.return_value = {"ok": True, "done": 0, "pending": 0}
             client.match_card_challenge.return_value = {"ok": True, "played": 0}
             client.flip_card_challenge.return_value = {"ok": True, "played": 3, "earned": 6}
-            with patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"):
+            with (patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"),
+                  patch('modules.qq_tasks.blind_box.claim_free_card_box',
+                        return_value={'ok': True, 'msg': 'zero tickets'}),
+                  patch('modules.qq_tasks.card_collect.claim_available',
+                        return_value={'ok': True, 'claimed': [], 'pending': 0, 'msg': 'empty'}) as collect,
+                  patch('modules.qq_tasks.free_status.card_pool_status', return_value={
+                      'free_done': 0, 'free_total': 0, 'free_remaining': 0, 'verified': True,
+                      'tasks': [], 'errors': [], 'collect': {}})):
                 result = core.Task()._run_card_pools("offline", ["123-1"], play_free_games=enabled)
             self.assertEqual(client.flip_card_challenge.call_count, int(enabled))
+            self.assertEqual(collect.call_count, int(enabled))
+            self.assertEqual(result['fail'], 0)
             self.assertEqual(result["done"], int(enabled))
 
 

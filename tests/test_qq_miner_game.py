@@ -109,6 +109,11 @@ class Page:
 
 
 class MinerTests(unittest.TestCase):
+    def setUp(self):
+        patch('modules.qq_tasks.card_collect.claim_available', return_value={
+            'ok': True, 'claimed': [], 'pending': 0, 'msg': 'no collect rewards'}).start()
+        self.addCleanup(patch.stopall)
+
     def test_only_production_lyric_entry_and_positive_pool(self):
         self.assertEqual(miner.parse_miner_target(URL), "123-1")
         for invalid in (URL.replace("https:", "http:"), URL.replace("game.y.qq.com", "evil.test"),
