@@ -686,8 +686,8 @@ class MusicClient:
             raise QQError(str(exc)) from None
 
     def miner_challenge(self, pool_id: str) -> dict:
-        """在独立官方网页使用一次免费体力，核对余额并关闭网页。"""
-        from modules.qq_tasks.miner_game import MinerGameError, play_free_miner_game
+        """使用 HTTP 和实时数值规则游玩，独立核对免费体力与抽卡余额。"""
+        from modules.qq_tasks.miner_http import MinerGameError, play_free_miner_game
         try:
             return play_free_miner_game(self, pool_id)
         except MinerGameError as exc:
@@ -1554,12 +1554,11 @@ class Task:
                 self.log("warn", "QQ 音乐还没登录，抽卡页跳过")
                 skipped += 1 if pools else 0
             elif pools or pool_errors:
-                if mc.get("http_only", True) is not False and mc.get("miner_browser_enable") is True:
-                    self.log("info", "当前为仅 HTTP 模式，不启动星光矿工网页，该游戏仍待完成")
                 card = self._run_card_pools(
                     cookie, pools, discovery_errors=pool_errors,
-                    play_miner=(mc.get("http_only", True) is False
-                                and mc.get("miner_browser_enable") is True),
+                    play_miner=(mc.get("auto_all_free", True)
+                                and mc.get("medal_enable", True)
+                                and mc.get("medal_tasks_enable", True)),
                     play_free_games=(mc.get("auto_all_free", True)
                                      and mc.get("medal_enable", True)
                                      and mc.get("medal_tasks_enable", True)))
@@ -1922,7 +1921,7 @@ class Task:
 
     def _run_card_pools(self, cookie: str, pools: list[str], *, discovery_errors=None,
                         play_free_games: bool = False, play_miner: bool = False) -> dict:
-        """每日签到和免费游戏；星光矿工需额外开启独立网页。"""
+        """每日签到和免费游戏，星光矿工只使用 HTTP 数值实现。"""
         client = MusicClient(cookie)
         errors = list(discovery_errors or [])
         result = {"pools": [], "done": 0, "fail": len(errors), "skipped": 0, "pending": 0,
@@ -2015,8 +2014,12 @@ class Task:
                                  f"抽卡页 {pool}：{miner.get('msg') or '星光矿工状态已核对'}")
                     except QQError as exc:
                         changed = getattr(exc, "changed", False) is True
+                        readback = getattr(exc, "readback", {})
+                        confirmed_games = readback.get("games_confirmed", 0) if isinstance(readback, dict) else 0
+                        confirmed_games = confirmed_games if type(confirmed_games) is int and confirmed_games > 0 else 0
                         row["miner"] = {"ok": False, "error": str(exc), "changed": changed,
-                                        "readback": getattr(exc, "readback", {})}
+                                        "played": confirmed_games, "readback": readback}
+                        result["done"] += int(confirmed_games > 0)
                         result["fail"] += 1
                         result["pending"] += int(changed)
                         self.log("warn", f"抽卡页 {pool}：{exc}")

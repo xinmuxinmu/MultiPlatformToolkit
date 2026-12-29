@@ -229,7 +229,7 @@ context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_sel
   assert.equal(get('http_only').checked,true);
   assert.equal(get('miner_browser_enable').disabled,true);
   get('http_only').checked=false;get('http_only').onchange();
-  assert.equal(get('miner_browser_enable').disabled,false);
+  assert.equal(get('miner_browser_enable').disabled,true);
   get('http_only').checked=true;get('http_only').onchange();
   assert.equal(get('taskPick').checks.find(x=>x.value==='newly_supported').checked,true);
   assert.equal(get('taskPick').checks.find(x=>x.value==='manual').checked,false);

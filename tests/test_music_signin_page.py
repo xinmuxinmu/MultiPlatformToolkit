@@ -276,7 +276,7 @@ class MusicSigninPageTests(unittest.TestCase):
         self.assertTrue(http_only.isChecked())
         self.assertFalse(miner.isEnabled())
         http_only.setChecked(False)
-        self.assertTrue(miner.isEnabled())
+        self.assertFalse(miner.isEnabled())
         http_only.setChecked(True)
         at = dialog.findChild(QTimeEdit)
         self.assertTrue(follow.isChecked())

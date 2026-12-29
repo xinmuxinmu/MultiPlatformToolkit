@@ -134,11 +134,10 @@ class FreeScopeTests(unittest.TestCase):
 
 
 class HttpOnlyTests(unittest.TestCase):
-    def test_saved_browser_switch_alone_cannot_launch_an_app(self):
+    def test_browser_settings_do_not_gate_or_change_http_free_game_mode(self):
         missing = object()
-        for mode, browser, expected in ((missing, True, False), (True, True, False),
-                                        (0, True, False), (False, False, False),
-                                        (False, True, True)):
+        for mode, browser in ((missing, True), (True, True), (0, True),
+                              (False, False), (False, True)):
             with self.subTest(mode=mode, browser=browser):
                 config = {**core.DEFAULT_MUSIC, "cookie": "offline", "sign_enable": False,
                           "moneytree_enable": False, "medal_enable": False,
@@ -155,9 +154,29 @@ class HttpOnlyTests(unittest.TestCase):
                       patch.object(core, "save_state"), patch.object(core, "load_state", return_value={}),
                       patch.object(core, "MusicClient") as client):
                     job._run_locked(config)
-                self.assertIs(cards.call_args.kwargs["play_miner"], expected)
+                # Medal task mode is disabled in this fixture. Browser settings
+                # cannot enable any game and are never used to choose an adapter.
+                self.assertIs(cards.call_args.kwargs["play_miner"], False)
                 self.assertEqual(config, original)
                 client.assert_not_called()
 
     def test_http_only_is_enabled_for_new_and_legacy_configuration(self):
         self.assertIs(core.DEFAULT_MUSIC["http_only"], True)
+
+    def test_http_miner_is_selected_by_free_mode_with_browser_disabled(self):
+        for free, tasks in ((True, True), (True, False), (False, True)):
+            with self.subTest(free=free, tasks=tasks):
+                config = {**core.DEFAULT_MUSIC, "cookie": "offline", "auto_all_free": free,
+                          "medal_tasks_enable": tasks, "http_only": True,
+                          "miner_browser_enable": False, "medal_selected_ids": ["one"],
+                          "sign_enable": False, "moneytree_enable": False,
+                          "lottery_enable": False, "redpack_enable": False, "family_enable": False}
+                original = deepcopy(config)
+                job = core.Task()
+                with (patch.object(job, "_discover_card_pools", return_value=(["123-1"], [])),
+                      patch.object(job, "_run_card_pools", return_value={}) as cards,
+                      patch.object(job, "_run_medals", return_value={"card_pools": ["123-1"]}),
+                      patch.object(core, "save_state"), patch.object(core, "load_state", return_value={})):
+                    job._run_locked(config)
+                self.assertIs(cards.call_args.kwargs["play_miner"], free and tasks)
+                self.assertEqual(config, original)

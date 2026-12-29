@@ -735,6 +735,8 @@ class ConfigAndDispatchTests(unittest.TestCase):
         client.complete_card_pool_visits.return_value = {"ok": True, "done": 0}
         client.flip_card_challenge.return_value = {"played": 0}
         client.match_card_challenge.side_effect = core.QQError("卡了个卡入口版本变化，未开局")
+        client.miner_challenge.return_value = {"ok": True, "played": 0, "verified": True,
+                                               "msg": "星光矿工当前免费体力为 0"}
         config = {**core.DEFAULT_MUSIC, "cookie": "offline", "medal_selected_ids": ["one"],
                   "family_id": "offline", "card_draw_enable": True, "farm_rewards_enable": False}
         job, skipped = core.Task(), {"done": 0, "skipped": 1, "fail": 0}
@@ -746,7 +748,7 @@ class ConfigAndDispatchTests(unittest.TestCase):
               patch.object(job, "_run_redpack", return_value=skipped),
               patch.object(job, "_run_family", return_value=skipped)):
             job._run(config)
-        self.assertEqual([job.summary[k] for k in ("done", "skipped", "fail")], [1, 26, 1])
+        self.assertEqual([job.summary[k] for k in ("done", "skipped", "fail")], [1, 27, 1])
         client.report_task.assert_not_called()
         client.report_share.assert_not_called()
         client.report_extra_task.assert_not_called()
@@ -763,7 +765,7 @@ class ConfigAndDispatchTests(unittest.TestCase):
         self.assertIn("核对新老用户资格", logs)
         for label in ("watch_ads_new", "翻卡挑战", "合成挑战", "乐迷花", "listen_song"):
             self.assertEqual(logs.count(label), 1)
-        self.assertIn("本次完成 1 · 失败 1 · 跳过 26", logs)
+        self.assertIn("本次完成 1 · 失败 1 · 跳过 27", logs)
 
     def test_medal_results_preserve_every_detail_beyond_the_first_six(self):
         categories = {

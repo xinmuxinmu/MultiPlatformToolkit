@@ -215,17 +215,15 @@ class MusicSimplePage(SimpleApiTaskPage):
             ("http_only", "任务仅用 HTTP，不启动浏览器或客户端", True),
             ("farm_rewards_enable", "自动领取农场每日签到和免费通行证奖励", True),
             ("farm_harvest_enable", "种乐迷花没有空地时，允许收获 1 株成熟普通作物", False),
-            ("miner_browser_enable", "星光矿工使用独立网页自动玩免费局，核对奖励后关闭", False),
+            ("miner_browser_enable", "旧矿工网页设置（已停用，免费模式使用 HTTP）", False),
         ):
             option = QCheckBox(title)
             option.setObjectName(key)
             option.setChecked(config.get(key, default) is True)
             farm_options[key] = (option, option.isChecked())
             layout.addWidget(option)
-        http_mode = farm_options["http_only"][0]
         miner_option = farm_options["miner_browser_enable"][0]
-        miner_option.setEnabled(not http_mode.isChecked())
-        http_mode.toggled.connect(lambda checked: miner_option.setEnabled(not checked))
+        miner_option.setEnabled(False)
         layout.addWidget(_label("广告和广告换次数均属于免费任务。仅 HTTP 模式会保留尚未接入的客户端任务，不会打开本机窗口。"))
         layout.addWidget(_label("仅处理所选歌手的农场。先核实花种，再收一株普通单季作物。果实保留在仓库，不买种、不催熟。"))
         layout.addSpacing(8)

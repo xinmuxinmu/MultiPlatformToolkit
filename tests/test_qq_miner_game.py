@@ -209,8 +209,8 @@ class MinerTests(unittest.TestCase):
                 self.assertEqual(retry["pending"], 1)
                 self.assertEqual(play.call_count, 1)
 
-    def test_core_requires_free_mode_and_browser_opt_in(self):
-        for free, browser in ((False, False), (False, True), (True, False), (True, True)):
+    def test_core_requires_free_mode_and_http_miner_selection(self):
+        for free, selected in ((False, False), (False, True), (True, False), (True, True)):
             client = Mock()
             client.card_pool_signin.return_value = {"already": True}
             client.complete_card_pool_visits.return_value = {"ok": True, "done": 0}
@@ -219,8 +219,8 @@ class MinerTests(unittest.TestCase):
             client.miner_challenge.return_value = {"ok": True, "played": 0, "msg": "no energy"}
             with patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"):
                 result = core.Task()._run_card_pools("offline", ["123-1"],
-                                                    play_free_games=free, play_miner=browser)
-            self.assertEqual(client.miner_challenge.call_count, int(free and browser))
+                                                    play_free_games=free, play_miner=selected)
+            self.assertEqual(client.miner_challenge.call_count, int(free and selected))
             self.assertEqual(result["fail"], 0)
 
     def test_core_preserves_uncertainty_and_requires_independent_credit(self):
@@ -242,6 +242,20 @@ class MinerTests(unittest.TestCase):
                 result = core.Task()._run_card_pools("offline", ["123-1"],
                                                     play_free_games=True, play_miner=True)
             self.assertEqual((result["done"], result["fail"], result["pending"]), (done, failed, pending))
+
+    def test_core_keeps_confirmed_game_credit_when_a_later_game_is_uncertain(self):
+        client = Mock()
+        client.card_pool_signin.return_value = {"already": True}
+        client.complete_card_pool_visits.return_value = {"ok": True, "done": 0}
+        client.flip_card_challenge.return_value = {"ok": True, "played": 0}
+        client.match_card_challenge.return_value = {"ok": True, "played": 0}
+        error = core.QQError("later settlement unknown")
+        error.changed, error.readback = True, {"games_confirmed": 1, "earned_confirmed": 3}
+        client.miner_challenge.side_effect = error
+        with patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"):
+            result = core.Task()._run_card_pools("offline", ["123-1"], play_free_games=True, play_miner=True)
+        self.assertEqual((result["done"], result["fail"], result["pending"]), (1, 1, 1))
+        self.assertEqual(result["pools"][0]["miner"]["played"], 1)
 
 
 if __name__ == "__main__":

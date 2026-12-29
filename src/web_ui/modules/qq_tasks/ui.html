@@ -147,7 +147,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       </div>
       <div class="note">广告和广告换次数均属于免费任务。仅 HTTP 模式保留尚未接入的客户端任务，不启动本机窗口。</div>
       <div class="field">
-        <label for="miner_browser_enable">星光矿工使用独立网页自动玩免费局，核对奖励后关闭</label>
+        <label for="miner_browser_enable">旧矿工网页设置（已停用，免费模式使用 HTTP）</label>
         <label class="switch"><input type="checkbox" id="miner_browser_enable"><span></span></label>
       </div>
       <div class="note">只在已有可种的乐迷花种子时腾地。只收普通单季作物，保留果实，不购买、催熟或出售。关闭后仍会领取当天可领的免费花种。</div>
@@ -594,7 +594,7 @@ function fillForm(){
   $('farm_harvest_enable').checked = mc.farm_harvest_enable === true;
   $('http_only').checked = mc.http_only !== false;
   $('miner_browser_enable').checked = mc.miner_browser_enable === true;
-  $('miner_browser_enable').disabled = $('http_only').checked;
+  $('miner_browser_enable').disabled = true;
   $('auto_all_free').checked = mc.auto_all_free !== false;
   $('schedule_enabled').checked = mc.schedule_enabled === true;
   $('schedule_followup').checked = mc.schedule_followup !== false;
@@ -928,7 +928,7 @@ $('auto_all_free').onchange = () => {
   schedulePickSave();
 };
 $('http_only').onchange = () => {
-  $('miner_browser_enable').disabled = $('http_only').checked;
+  $('miner_browser_enable').disabled = true;
 };
 $('btnSave').onclick = () => saveAll(false);
 $('btnRefresh').onclick = refreshLive;
