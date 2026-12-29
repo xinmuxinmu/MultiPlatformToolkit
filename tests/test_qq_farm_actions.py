@@ -69,6 +69,8 @@ class FakeFarm:
         self.sign_page_override = {}
         self.confirm_sign_in = True
         self.sign_reward_override = None
+        self.props = []
+        self.confirm_stock = True
 
     def request(self, path, data):
         method = path.rsplit("/", 1)[-1]
@@ -78,16 +80,26 @@ class FakeFarm:
         if method == "GetCurrentSinger":
             return {"singerId": self.singer}
         if method == "Cnf":
-            return deepcopy(self.config)
+            conf = deepcopy(self.config)
+            if isinstance(conf, dict):
+                conf.update(propBoxCnfList={"propBoxCnfList": [
+                    {"id": 1011, "rarity": 2, "nameCn": "优良道具箱"},
+                    {"id": 1008, "rarity": 3, "nameCn": "稀有种子袋"}]},
+                    propCnfList={"propCnfList": [{"id": 68, "rarity": 2}, {"id": 41, "rarity": 3}]})
+            return conf
+        if method == "PropList":
+            return {"items": deepcopy(self.props)}
         if method == "SignInPage":
             page = sign_in_page(self.now, signed=self.sign_state, count=self.sign_count)
             page.update(deepcopy(self.sign_page_override))
             return page
         if method == "SignIn":
             next_count = self.sign_count + 1
-            rewards = [{"itemType": 104, "itemId": 1011, "itemNum": "1"}]
+            rewards = [{"itemType": 101, "itemId": 68, "itemNum": "1"}]
             if self.confirm_sign_in:
                 self.sign_state, self.sign_count = True, next_count
+            if self.confirm_stock:
+                self.props = [{"id": 68, "num": "1", "lock": False}]
             return {"signedCount": next_count,
                     "rewardArr": deepcopy(self.sign_reward_override)
                     if self.sign_reward_override is not None else rewards}
@@ -174,7 +186,7 @@ class FarmActionTests(unittest.TestCase):
                     "TotalTimes": 3, "AchievedTimes": 2}
             self.assertEqual(perform_free_farm(client, task), {"ok": True})
         run.assert_called_once_with(client_class.return_value, 42, 1,
-                                    claim_quest_rewards=True)
+                                    claim_quest_rewards=True, allow_harvest=False)
 
     def test_confirmed_quest_reward_is_independent_of_flower_completion(self):
         farm = FakeFarm()
@@ -232,9 +244,11 @@ class FarmActionTests(unittest.TestCase):
         farm.sign_state, farm.sign_count = False, 0
         result = claim_free_daily_sign_in(farm, 42, clock=lambda: farm.now)
         self.assertEqual(result, {"state": "signed", "rewards": [
-            {"itemType": 104, "itemId": 1011, "itemNum": 1}]})
+            {"itemType": 101, "itemId": 68, "itemNum": 1}]})
         self.assertEqual(farm.calls, [("GetCurrentSinger", {}), ("SignInPage", {}),
-                                      ("SignIn", {}), ("SignInPage", {})])
+                                      ("Cnf", {"vPlant": 0, "vBase": 0}), ("PropList", {}),
+                                      ("GetCurrentSinger", {}), ("SignIn", {}), ("SignInPage", {}),
+                                      ("GetCurrentSinger", {}), ("PropList", {})])
 
     def test_free_sign_in_already_signed_does_not_write(self):
         farm = FakeFarm()
@@ -287,13 +301,17 @@ class FarmActionTests(unittest.TestCase):
             self.assertEqual(farm.writes(), [])
 
     def test_sign_in_unknown_response_or_unconfirmed_readback_is_not_retried(self):
-        for mode in ("request", "readback", "rewards"):
+        for mode in ("request", "readback", "rewards", "stock", "wrong_grade"):
             farm = FakeFarm()
             farm.sign_state, farm.sign_count = False, 0
             if mode == "request":
                 farm.fail_on = "SignIn"
             elif mode == "readback":
                 farm.confirm_sign_in = False
+            elif mode == "stock":
+                farm.confirm_stock = False
+            elif mode == "wrong_grade":
+                farm.sign_reward_override = [{"itemType": 101, "itemId": 41, "itemNum": "1"}]
             else:
                 farm.sign_reward_override = [{"itemType": 104, "itemId": 1011, "itemNum": "2"}]
             with self.subTest(mode=mode), self.assertRaises(FarmError) as caught:
@@ -332,7 +350,10 @@ class FarmActionTests(unittest.TestCase):
         self.assertTrue(caught.exception.changed)
         self.assertEqual(caught.exception.error_source, "api")
         self.assertEqual(caught.exception.error_code, 5071)
-        self.assertEqual(caught.exception.farm_sign_in, {"state": "unconfirmed", "rewards": []})
+        self.assertEqual(caught.exception.farm_sign_in["state"], "unconfirmed")
+        self.assertEqual(caught.exception.farm_sign_in["rewards"], [])
+        self.assertEqual(caught.exception.farm_sign_in["readback"], {
+            "response_confirmed": False, "status_confirmed": False, "inventory_confirmed": False})
         self.assertIn("code=5071", str(caught.exception))
         self.assertEqual(farm.writes(), [("SignIn", {})])
         self.assertNotIn("Lands", [c[0] for c in farm.calls])
@@ -497,6 +518,33 @@ class FarmActionTests(unittest.TestCase):
         methods = [method for method, _ in farm.calls]
         self.assertEqual(methods.count("ShopList"), 1)
         self.assertEqual(methods[methods.index("FreeBuy") + 1], "SeedList")
+
+    def test_no_growth_reports_specific_reason_without_guessing_stock(self):
+        for mode, expected in (("locked", "没有可用空地"), ("empty", "商店未返回种子"),
+                               ("advert", "未确认可领的免费库存"), ("claimed", "今日免费种子已领完")):
+            with self.subTest(mode=mode):
+                farm = FakeFarm()
+                farm.seeds = []
+                if mode == "locked":
+                    farm.land["lock"] = True
+                elif mode == "advert":
+                    farm.shop["seeds"] = [dict(free_flower_item(), buyType=2)]
+                elif mode == "claimed":
+                    farm.shop["seeds"] = [dict(free_flower_item(), alBuyNum=1, lNum=0)]
+                result = farm.run()
+                self.assertIn(expected, result["stop_reason"])
+                self.assertIn(expected, result["msg"])
+                self.assertNotIn("等待勋章进度核对", result["msg"])
+                self.assertEqual(farm.writes(), [])
+                self.assertEqual([m for m, _ in farm.calls].count("ShopList"), int(mode != "locked"))
+
+    def test_existing_seed_then_free_seed_both_harvest_before_stopping(self):
+        farm = FakeFarm()
+        farm.shop["seeds"] = [free_flower_item()]
+        result = farm.run()
+        self.assertEqual((result["planted"], result["claimed"], result["harvested"]), (2, 1, 2))
+        self.assertEqual([m for m, _ in farm.writes()], ["Plant", "Harvest", "FreeBuy", "Plant", "Harvest"])
+        self.assertIn("暂无更多", result["stop_reason"])
 
     def test_ads_paid_or_unverified_free_stock_never_claims(self):
         variants = (("buyType", 2), ("buyType", 3), ("goodType", 2), ("oriId", 213),

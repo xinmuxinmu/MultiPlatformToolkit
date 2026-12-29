@@ -98,6 +98,8 @@ class QQSettingsUiTests(unittest.TestCase):
         editor = TaskSettingsEditor("/qq")
         config = {**state()["music"], "cookie": "offline-secret", "sign_enable": True}
         config["moneytree_enable"] = True
+        config["schedule_followup"] = True
+        config["http_only"] = True
         editor.set_config(config)
         enabled = editor.findChild(QCheckBox, "config_schedule_enabled")
         at = editor.findChild(QTimeEdit, "config_schedule_time")
@@ -110,10 +112,18 @@ class QQSettingsUiTests(unittest.TestCase):
         moneytree = editor.findChild(QCheckBox, "config_moneytree_enable")
         self.assertIsNotNone(moneytree)
         self.assertTrue(moneytree.isChecked())
+        http_only = editor.findChild(QCheckBox, "config_http_only")
+        self.assertIsNotNone(http_only)
+        self.assertTrue(http_only.isChecked())
+        followup = editor.findChild(QCheckBox, "config_schedule_followup")
+        self.assertTrue(followup.isChecked())
+        followup.setChecked(False)
         enabled.setChecked(True)
         at.setTime(QTime(7, 5))
         result = editor.value()
         self.assertTrue(result["schedule_enabled"])
+        self.assertFalse(result["schedule_followup"])
+        self.assertIs(result["http_only"], True)
         self.assertEqual(result["schedule_time"], "07:05")
         self.assertEqual(result["cookie"], "offline-secret")
         self.assertEqual(result["medal_selected_ids"], ["one"])
@@ -130,6 +140,41 @@ class QQSettingsUiTests(unittest.TestCase):
         self.assertEqual(row["reason"], "已核实水滴 +100")
         self.assertEqual(info["metrics"][1][0], "勋章任务")
         self.assertNotIn("offline-secret", str(info))
+
+    def test_only_selected_progress_counts_and_game_rounds_cannot_override_medal_status(self):
+        data = {"music": {"medal_selected_ids": [1]}, "cached": {
+            "moneytree": {"state": "claimed", "verified": True,
+                          "readback": {"unit": "coin", "inventory_delta": 100}},
+            "medal": {"medals": [
+                {"id": "1", "name": "所选", "signed": True, "tasks": [
+                    {"name": "翻卡", "finish": 6, "need": 6, "done": False},
+                    {"name": "听歌", "done": False, "run_status": "failed"}]},
+                {"id": "2", "name": "其他", "tasks": [{"done": True}]}]}}}
+        result = overview_data("/qq", data)
+        self.assertEqual(result["metrics"][:2], [("所选勋章签到", "1/1"), ("勋章任务", "0/2")])
+        self.assertEqual(result["tasks"][1]["reason"], "已核实金币 +100")
+        self.assertEqual([t["status"] for t in result["tasks"][2]["children"]], ["待完成", "处理失败"])
+        data["scheduler"] = {"progress": {"done": 1, "total": 2}}
+        self.assertEqual(overview_data("/qq", data)["metrics"][1], ("复核后勋章任务", "1/2"))
+
+    def test_extra_free_tasks_are_visible_without_inflating_medal_progress(self):
+        pending = {"total": 3, "extra": [{"name": "广告额外次数", "type": "second_click_ads_singer",
+                   "finish": 0, "need": 1, "client_required": True, "verified": True}]}
+        data = {"music": {"medal_selected_ids": ["one"]}, "cached": {"medal": {"medals": [
+            {"id": "one", "name": "所选", "tasks": [{"done": False}, {"done": True}],
+             "free_pending": pending},
+            {"id": "two", "tasks": [], "unselected": True,
+             "free_pending": {"total": 100, "extra": [{"name": "unselected-extra-task"}]}},
+            {"id": "three", "tasks": [],
+             "free_pending": {"total": 100, "extra": [{"name": "not-in-selection-extra-task"}]}}]}}}
+        result = overview_data("/qq", data)
+        self.assertIn(("勋章任务", "1/2"), result["metrics"])
+        self.assertIn(("免费待办", "3"), result["metrics"])
+        extra = result["tasks"][2]["children"][-1]
+        self.assertEqual(extra["name"], "额外免费任务 · 广告额外次数")
+        self.assertEqual(extra["status"], "客户端流程待接入")
+        self.assertNotIn("unselected-extra-task", str(result))
+        self.assertNotIn("not-in-selection-extra-task", str(result))
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for the offline web UI test")
@@ -159,24 +204,57 @@ const context=vm.createContext({location:{search:'',hash:''},document:{body:get(
   fetch:async(url,options)=>{requests.push({url,options});return {ok:!rejectSave,json:async()=>rejectSave?{ok:false,error:'配置未保存'}:{ok:true}};}});
 context.window=context;
 vm.runInContext(source,context);
-context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_selected_ids:['one'],schedule_time:'09:30',moneytree_enable:true},
-  cached:{medal:{medals:[{id:'one',name:'选择的歌手',tasks:[
+context.fixture={music:{auto_all_free:true,medal_task_types:['browse'],medal_selected_ids:['one'],schedule_time:'09:30',moneytree_enable:true,miner_browser_enable:true},
+  cached:{moneytree:{state:'claimed',verified:true,readback:{unit:'coin',inventory_delta:100}},
+    medal:{medals:[{id:'one',name:'选择的歌手',signed:true,task_total:5,task_done:1,tasks:[
     {type:'browse',name:'浏览',capability:'auto'},
-    {type:'newly_supported',name:'新增任务',capability:'auto'},
+    {type:'newly_supported',name:'新增任务',capability:'auto',run_status:'failed'},
     {type:'manual',name:'客户端任务',capability:'manual',auto:true},
-    {type:'mp_reward_light',name:'广告助力',capability:'manual',auto:false,need:1,finish:0,
+    {type:'mp_reward_light',name:'广告助力',capability:'manual',auto:false,need:1,finish:0,client_required:true,
       url:'https://y.qq.com/tmead/promotion/h5/fans-medal'},
-    {type:'paid',name:'消费',capability:'paid'}]},
-    {id:'two',name:'未选歌手',tasks:[]}]}}};
+    {type:'paid',name:'消费',capability:'paid'}],free_pending:{total:3,extra:[
+      {name:'<广告二次激励>',type:'second_click_ads_singer',finish:0,need:1,client_required:true,verified:true,reason:'免费广告 & 待接入'}]}},
+    {id:'two',name:'未选歌手',task_total:15,task_done:5,tasks:[]}]}}};
 (async()=>{
   vm.runInContext('state=fixture;fillForm();paintState();',context);
+  assert.ok(get('missionList').innerHTML.includes('已签到 1/1 枚 · 任务 1/5'));
+  vm.runInContext('state.scheduler={progress:{done:2,total:5}};renderMissions(state.cached)',context);
+  assert.ok(get('missionList').innerHTML.includes('任务 2/5'));
+  assert.ok(get('medalBody').innerHTML.includes('处理失败'));
+  assert.ok(get('moneytreeResult').textContent.includes('金币 +100'));
+  assert.ok(get('medalBody').innerHTML.includes('免费待办 3 项'));
+  assert.ok(get('medalBody').innerHTML.includes('额外免费待办（1 项，不计入勋章总数）'));
+  assert.ok(get('medalBody').innerHTML.includes('&lt;广告二次激励&gt;'));
+  assert.ok(get('medalBody').innerHTML.includes('客户端流程待接入'));
+  assert.equal(get('http_only').checked,true);
+  assert.equal(get('miner_browser_enable').disabled,true);
+  get('http_only').checked=false;get('http_only').onchange();
+  assert.equal(get('miner_browser_enable').disabled,false);
+  get('http_only').checked=true;get('http_only').onchange();
   assert.equal(get('taskPick').checks.find(x=>x.value==='newly_supported').checked,true);
   assert.equal(get('taskPick').checks.find(x=>x.value==='manual').checked,false);
   assert.equal(await vm.runInContext('saveAll(true,false)',context),true);
   let saved=JSON.parse(requests.at(-1).options.body).music;
   assert.equal(saved.auto_all_free,true);assert.equal(saved.medal_task_types,null);
+  assert.equal(Object.hasOwn(saved,'cookie'),false);
   assert.equal(saved.card_draw_enable,false);
+  assert.equal(saved.farm_rewards_enable,true);assert.equal(saved.farm_harvest_enable,false);
   assert.equal(saved.moneytree_enable,true);
+  assert.equal(saved.http_only,true);assert.equal(saved.miner_browser_enable,true);
+  assert.equal(saved.schedule_followup,true);
+  get('schedule_enabled').checked=true;get('schedule_followup').checked=false;
+  assert.equal(await vm.runInContext('saveAll(true,false)',context),true);
+  saved=JSON.parse(requests.at(-1).options.body).music;
+  assert.equal(saved.schedule_followup,false);
+  vm.runInContext('renderSchedule({active:true,enabled:true,time:"09:30",message:"下次复核 10:02"})',context);
+  assert.ok(get('scheduleOverview').textContent.includes('下次复核 10:02'));
+  get('schedule_time').value='08:50';
+  await vm.runInContext('refreshSchedule()',context);
+  assert.equal(requests.at(-1).url,'/qq/api/schedule');
+  assert.equal(get('schedule_time').value,'08:50');
+  get('music_cookie').value='synthetic-login';
+  assert.equal(await vm.runInContext('saveAll(true,false)',context),true);
+  assert.equal(JSON.parse(requests.at(-1).options.body).music.cookie,'synthetic-login');
   assert.deepEqual(saved.medal_selected_ids,['one']);
   vm.runInContext('setAutoTaskPicks()',context);
   assert.equal(await vm.runInContext('saveAll(true,false)',context),true);

@@ -23,7 +23,7 @@ class QQSelectionWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         note = QLabel("勾选歌手并选择任务模式。程序只执行已接入的免费任务，完成后核对服务端进度；"
-                      "支持项包括部分官方网页小游戏、免费且已解锁的播放器设置。需手动项保留具体原因。")
+                      "广告和广告换次数同属免费任务。尚未接入的客户端流程保留待办及具体原因。")
         note.setWordWrap(True)
         layout.addWidget(note)
         self.medals = QTreeWidget()

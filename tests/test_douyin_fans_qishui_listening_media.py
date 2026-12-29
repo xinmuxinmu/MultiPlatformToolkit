@@ -92,7 +92,7 @@ class QishuiListeningMediaTests(unittest.TestCase):
                 'track_id': '33', 'trackInfo': main, 'hasCopyright': True,
                 'status_code': 0, 'artistTracks': []}}}}) + ';</script>'
         for permitted in (False, True):
-            with self.subTest(permitted=permitted):
+            with self.subTest(permitted=permitted), patch.object(qishui.time, 'sleep'):
                 requests = []
                 self.track['label_info'] = {} if permitted else {'only_vip_playable': True}
                 self.write_capture()
@@ -117,15 +117,18 @@ class QishuiListeningMediaTests(unittest.TestCase):
 
                 kwargs = {'anchor_uid': '22', 'now': 2000000000,
                           'transport': httpx.MockTransport(handler), 'decoder': self.decoder}
+                # Only the empty catalogue read retries, twice, before public fallback.
+                expected = [(qishui.API_HOST, '/luna/artists/11/info')]
+                expected.extend([(qishui.API_HOST, '/luna/artists/11/tracks')] * 3)
+                expected.append(('music.douyin.com', '/qishui/share/track'))
                 if permitted:
                     result = media.prepare_media(self.archive, self.service, '11', '33', **kwargs)
                     self.assertEqual(result['pcm'], self.pcm)
-                    self.assertEqual(len(requests), 4)
+                    expected.append(('sample.douyinvod.com', '/audio'))
                 else:
                     with self.assertRaisesRegex(ValueError, '^authorized_media_unavailable$'):
                         media.prepare_media(self.archive, self.service, '11', '33', **kwargs)
-                    self.assertEqual(len(requests), 3)
-                self.assertEqual(requests[2][0], 'music.douyin.com')
+                self.assertEqual(requests, expected)
 
     def test_base64_url_is_supported(self):
         self.model['video_list'][0]['main_url'] = base64.b64encode(b'https://sample.douyinvod.com/audio').decode()

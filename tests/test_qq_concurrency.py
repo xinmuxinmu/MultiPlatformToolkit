@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from modules.qq_tasks import core, routes
@@ -125,6 +125,53 @@ class QQConcurrencyTests(unittest.TestCase):
             response = routes.refresh()
         self.assertEqual(response.status_code, 409)
         refresh.assert_not_called()
+        self.assertEqual(self.saves, [])
+
+    def test_selected_progress_only_calls_medals_and_selected_task_list(self):
+        self.config["medal_selected_ids"] = [1]
+        client = Mock()
+        client.medals.return_value = [{"id": "1", "name": "甲"}, {"id": "2", "name": "乙"}]
+        client.task_list.return_value = [
+            {"TaskID": "private-id", "TaskType": "listen_song", "Title": "听歌",
+             "ExtInfoStr": "private-proof", "BtnJumpURL": "https://y.qq.com/?q=private-link",
+             "AchievedTimes": 1, "TotalTimes": 6},
+            {"TaskID": 2, "TaskType": "sign_in", "Status": 2},
+        ]
+        with patch.object(core, "MusicClient", return_value=client) as constructor:
+            result = routes.medal_progress()
+        constructor.assert_called_once_with(self.config["cookie"])
+        self.assertEqual(client.mock_calls, [call.medals(), call.task_list("1")])
+        self.assertEqual(self.saves, [])
+        self.assertTrue(result["ok"])
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("乙", str(result))
+        row, = result["medals"]
+        self.assertEqual((row["task_done"], row["task_total"]), (1, 2))
+        self.assertEqual(row["tasks"][0]["finish"], 1)
+
+    def test_progress_handles_empty_selection_busy_worker_and_account_switch(self):
+        with patch.object(core, "MusicClient") as constructor:
+            self.config["medal_selected_ids"] = []
+            self.assertEqual(routes.medal_progress().status_code, 400)
+            with self.operation_lock:
+                self.assertEqual(routes.medal_progress().status_code, 409)
+            constructor.assert_not_called()
+            self.config.update(medal_selected_ids=["old"], cookie="new-account")
+            constructor.return_value.medals.return_value = [{"id": "new"}]
+            self.assertEqual(routes.medal_progress().status_code, 400)
+            constructor.assert_called_once_with("new-account")
+            constructor.return_value.task_list.assert_not_called()
+        self.assertEqual(self.saves, [])
+
+    def test_progress_reports_partial_read_errors_without_losing_other_singers(self):
+        with patch.object(core, "MusicClient") as constructor:
+            client = constructor.return_value
+            client.medals.return_value = [{"id": "a"}, {"id": "b"}]
+            client.task_list.side_effect = [core.QQError("状态待核对"), [{"TaskID": 1, "Status": 2}]]
+            first, second = routes.medal_progress()["medals"]
+        self.assertEqual(first["task_error"], "状态待核对")
+        self.assertNotIn("task_done", first)
+        self.assertEqual(second["task_done"], 1)
         self.assertEqual(self.saves, [])
 
     def test_saving_settings_does_not_wait_for_operation_lock(self):

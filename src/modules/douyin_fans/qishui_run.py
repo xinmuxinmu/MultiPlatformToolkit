@@ -52,6 +52,10 @@ class _Stopped(_Blocked):
     pass
 
 
+class _AwaitingCredit(_Blocked):
+    pass
+
+
 def _now():
     return datetime.now(_TZ)
 
@@ -138,10 +142,91 @@ def _glob(root, pattern):
     return found
 
 
-def _comment_used(root, track_id, text):
-    fingerprint = qishui_jobs._digest([track_id, text])
-    return bool(_glob(root, "*/reserved-" + fingerprint + ".json")
-                or (Path(root) / "runs-v1" / ("comment-reserved-" + fingerprint + ".json")).exists())
+def _comment_marker_matches(path, owners, fingerprint, track_id, today):
+    """Bind each reservation to exactly one canonical job, including legacy files."""
+    marker = qishui_jobs._read(path) or {}
+    identifier = marker.get("request_id")
+    if not isinstance(identifier, str):
+        return False
+    matches = owners.get(identifier, [])
+    if path.name == f"reserved-{fingerprint}.json":
+        if set(marker) != {"request_id"}:
+            return False
+        matches = [job for job in matches if job["scope"] == path.parent.name]
+    elif path.name == f"comment-reserved-{fingerprint}.json":
+        # Legacy global markers have no scope. Never guess between owners.
+        if path.parent.name != "runs-v1" or set(marker) != {"request_id"}:
+            return False
+    else:
+        day = qishui_jobs._task_date(marker.get("observed_date"))
+        if not day or day > today:
+            return False
+        scope = marker.get("scope")
+        expected_path, expected = qishui_jobs._run_comment_claim(
+            path.parent.parent, day, scope, identifier, track_id, fingerprint)
+        if path != expected_path or marker != expected:
+            return False
+        matches = [job for job in matches if job["scope"] == scope
+                   and job.get("observed_date") in (None, day)]
+    return len(matches) == 1 and matches[0].get("payload_hash") == fingerprint
+
+
+def _comment_history(root, tracks, text, today, *, scope=None):
+    """Index the whole page once. Every job and reservation must allow reuse."""
+    fingerprints = {qishui_jobs._digest([row["id"], text]): row["id"] for row in tracks}
+    last_day = dict.fromkeys(fingerprints, "")
+    owners = {}
+    baselines = []
+    target = _TASKS["comment"][1]
+    # Read the jobs themselves as well as their markers. A missing marker must
+    # not hide a later ambiguous attempt behind an older confirmed receipt.
+    for path in _glob(root, "*/job-*.json"):
+        job = qishui_jobs._read(path)
+        if job is None:
+            raise _Blocked("评论执行记录在核对时发生变化，未提交评论。")
+        identifier = job.get("request_id")
+        fingerprint = job.get("payload_hash")
+        if (not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", identifier)
+                or path.name != "job-" + qishui_jobs._digest(identifier) + ".json"
+                or job.get("scope") != path.parent.name or not re.fullmatch(r"[a-f0-9]{64}", path.parent.name)):
+            if isinstance(fingerprint, str):
+                last_day.pop(fingerprint, None)
+            continue
+        owners.setdefault(identifier, []).append(job)
+        day = qishui_jobs._comment_record_day(job, today)
+        if day == today and job["scope"] == scope:
+            before = job.get("counter_before")
+            completed = before.get("completed_num") if isinstance(before, dict) else None
+            if type(completed) is int and 0 <= completed < target and before.get("total_num") == target:
+                baselines.append(completed)
+        if not isinstance(fingerprint, str) or fingerprint not in last_day:
+            continue
+        if day is None or day == today or job.get("track_id") != fingerprints[fingerprint]:
+            last_day.pop(fingerprint)
+        else:
+            last_day[fingerprint] = max(last_day[fingerprint], day)
+
+    # A restart during counter lag must not spend the same remaining slot on
+    # another song. Each receipt occupies one slot after its own baseline.
+    # This is a stop condition only. Official progress still comes from observe().
+    occupied = 0
+    for completed in sorted(baselines):
+        occupied = max(occupied, completed) + 1
+    if occupied >= target:
+        raise _AwaitingCredit("今日剩余评论已有创建回执，未追加评论。请稍后再次启动，核对官方进度。")
+
+    for pattern in ("*/reserved-*.json", "*/comment-reserved-*.json"):
+        for path in _glob(root, pattern):
+            fingerprint = path.stem.rsplit("-", 1)[-1].lower()
+            if fingerprint in last_day and not _comment_marker_matches(
+                    path, owners, fingerprint, fingerprints[fingerprint], today):
+                last_day.pop(fingerprint)
+    return {fingerprints[key]: day for key, day in last_day.items()}
+
+
+def _comment_used(root, track_id, text, today=None):
+    return track_id not in _comment_history(root, [{"id": track_id}], text,
+                                            today or _now().date().isoformat())
 
 
 def _share_record_blocks(record, today):
@@ -206,12 +291,41 @@ def _reserve_share(root, track_id, today, request_id, scope):
                             "scope": scope, "track_id": track_id})
 
 
-def _reserve(root, kind, fingerprint, request_id):
+def _reserve_comment(root, tracks, text, today, request_id, scope):
+    # The run lock covers both selection and reservation across session changes.
+    history = _comment_history(root, tracks, text, today, scope=scope)
+    if not history:
+        raise _Blocked("当前曲目中，这段评论今天已用过或有未确认的记录。请核对原结果，未重复提交。")
+    # The catalogue already puts the preferred song first. Keep that order
+    # within each day, with unused songs before the least recently used ones.
+    track_id = min(history, key=history.get)
+    fingerprint = qishui_jobs._digest([track_id, text])
+    path, marker = qishui_jobs._run_comment_claim(root, today, scope, request_id, track_id, fingerprint)
     try:
-        qishui_jobs._write(Path(root) / "runs-v1" / (kind + "-reserved-" + fingerprint + ".json"),
-                           {"request_id": request_id}, exclusive=True)
+        qishui_jobs._write(path, marker, exclusive=True)
     except FileExistsError:
-        raise _Blocked("相同内容已有执行意图，已阻止重复操作；请更新原结果。") from None
+        # Only a proven pre-dispatch stop can release a same-day claim.
+        if _comment_used(root, track_id, text, today):
+            raise _Blocked("这首歌今天已有评论或未确认的记录，未重复提交。") from None
+        qishui_jobs._write(path, marker)
+    return track_id
+
+
+def _comment_alternatives(config, tracks, selected, child):
+    """Only a verified page that lost the song before dispatch permits reselection."""
+    job = child.get("comment_job") or {}
+    content = child.get("content") or {}
+    artist = content.get("artist") or {}
+    if (job.get("status") != "comment_blocked" or job.get("accepted") is not False
+            or job.get("ambiguous") is not False or job.get("observed_date") is not None
+            or content.get("tracks_available") is not True
+            or artist.get("id") != config["qishui_artist_id"]
+            or artist.get("anchor_uid") != config["qishui_anchor_uid"]):
+        return []
+    available = {row["id"] for row in qishui_share_jobs._tracks(content, config)}
+    if selected in available:
+        return []
+    return [row for row in tracks if row["id"] in available]
 
 
 def _uncertain_listening(root, tracks, today):
@@ -454,7 +568,7 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
             try:
                 if kind == "listening":
                     _uncertain_listening(root, {r["id"] for r in ordered[kind]}, record["observed_date"])
-                budget = {"comment": 4, "share": 2, "listening": _MAX_LISTEN_SEGMENTS}[kind]
+                budget = {"comment": counts[kind][1] - before, "share": 2, "listening": _MAX_LISTEN_SEGMENTS}[kind]
                 for index in range(budget):
                     check()
                     # A fresh independent read also prevents a delayed prior
@@ -473,13 +587,21 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                                          f"{counts[kind][0]}/{counts[kind][1]}{_UNITS[kind]}。")
                     save()
                     if kind == "comment":
-                        candidates = [r for r in ordered[kind] if not _comment_used(root, r["id"], payload["text"])]
-                        if not candidates:
-                            raise _Blocked("评论默认内容已用于这些歌曲，未重发历史评论；请修改内容或核对原结果。")
-                        track = candidates[0]["id"]
-                        _reserve(root, kind, qishui_jobs._digest([track, payload["text"]]), child_id)
-                        child = qishui_jobs.execute_comment(config, {"request_id": child_id,
-                            "track_id": track, "text": payload["text"]}, journal_root=root, execution_allowed=permitted)
+                        # The preflight page can change after selection. Allow one
+                        # new choice per slot, never a retry of a dispatched POST.
+                        for choice in range(2):
+                            check()
+                            track = _reserve_comment(root, ordered[kind], payload["text"], record["observed_date"],
+                                                     child_id, qishui_jobs._scope(config))
+                            child = qishui_jobs.execute_comment(config, {"request_id": child_id,
+                                "track_id": track, "text": payload["text"]}, journal_root=root,
+                                execution_allowed=permitted, run_date=record["observed_date"])
+                            alternatives = _comment_alternatives(config, ordered[kind], track, child)
+                            if choice or not alternatives:
+                                break
+                            accept(child)
+                            ordered[kind] = alternatives
+                            child_id = "run_" + qishui_jobs._digest([child_id, "reselect"])[:48]
                     elif kind == "share":
                         candidates = [row for row in ordered[kind]
                                       if not _share_used(root, row["id"], record["observed_date"])]
@@ -544,9 +666,11 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                     record["steps_completed"] += 1
                     job = child.get({"comment": "comment_job", "share": "share_action_job",
                                      "listening": "listening_job"}[kind]) or {}
-                    if (kind == "share" and job.get("status") == "share_action_blocked"
+                    if ((kind == "share" and job.get("status") == "share_action_blocked"
+                         or kind == "comment" and job.get("status") == "comment_blocked")
                             and job.get("accepted") is False and job.get("ambiguous") is False):
-                        raise _Blocked("本次分享未提交：" + str(job.get("message") or "预检未通过。")
+                        check()
+                        raise _Blocked(f"本次{_LABELS[kind]}未提交：" + str(job.get("message") or "预检未通过。")
                                        + "可再次开始，重新核对今日剩余任务。")
                     if job.get("ambiguous") is True:
                         uncertain = True
@@ -574,9 +698,7 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                             if kind == "listening" or job.get("counter_comparable") is not True:
                                 uncertain = True
                                 raise _Blocked("本项操作结果或同日进度增长尚未确认，已停止追加该项；请更新原结果。")
-                            # A confirmed receipt is enough to continue: the same
-                            # song+content can never be submitted twice, so the
-                            # remaining distinct songs are all that is left.
+                            # Only distinct songs remain eligible on this task day.
                             lagged.append(_LABELS[kind])
                             record["message"] = (f"官方{_LABELS[kind]}计数尚未跟上，已确认的回执不会重发；"
                                                  "继续处理剩余歌曲。")
@@ -591,9 +713,14 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
                         if measured_playback >= _MAX_MEASURED_PLAYBACK_SECONDS:
                             raise _Blocked("本次真实静音播放已达到有界时长，未继续追补；请核对官方进度。")
                 if counts[kind][0] < counts[kind][1]:
+                    if kind == "comment" and _LABELS[kind] in lagged:
+                        raise _AwaitingCredit("本轮剩余评论已有创建回执，请稍后再次启动，核对官方进度。")
                     issues.append("已达到本次有界执行次数，该项尚未达到官方目标。")
             except _Stopped:
                 raise
+            except _AwaitingCredit as exc:
+                uncertain = True
+                issues.append(str(exc))
             except _Blocked as exc:
                 issues.append(str(exc))
             except (ValueError, OSError) as exc:
@@ -606,8 +733,7 @@ def _run(config, payload, *, journal_root, on_update=None, execution_allowed=Non
         final = qishui_share_jobs._tasks(config, session)
         counts = observe(final)
         complete = all(a >= b for a, b in counts.values())
-        lag_note = ("官方" + "、".join(dict.fromkeys(lagged))
-                    + "计数仍有延迟，已按确认回执继续处理剩余项目。") if lagged else ""
+        lag_note = ("官方" + "、".join(dict.fromkeys(lagged)) + "计数有延迟。") if lagged and not complete else ""
         record.update(task_complete=complete, status="run_complete" if complete else
                       "run_unconfirmed" if uncertain else "run_blocked", stage="complete" if complete else "pending",
                       message=(("官方今日评论、转发和听歌任务均已达到目标。")

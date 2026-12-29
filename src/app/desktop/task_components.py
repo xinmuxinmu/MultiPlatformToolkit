@@ -22,6 +22,11 @@ NAMES = {"workbuddy_ai": "WorkBuddy AI", "qwen": "千问办公", "zhipu": "智�
          "dumate": "百度搭子", "lobster": "LobsterAI"}
 FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
                 "moneytree_enable": "摇钱树普通免费签到",
+                "farm_rewards_enable": "农场基础签到和免费通行证领奖",
+                "farm_harvest_enable": "种乐迷花没有空地时，允许收获 1 株成熟普通作物",
+                "http_only": "任务仅用 HTTP，不启动浏览器或客户端",
+                "miner_browser_enable": "星光矿工使用独立网页自动玩免费局，核对奖励后关闭",
+                "schedule_followup": "定时执行后自动核对并补做免费浏览和乐迷花种收",
                 "medal_selected_ids": "勋章选择", "bili_chat_account": "复用的 B站账号",
                 "cookie_source": "登录账号来源",
                 "comment_texts": "评论文案", "repost_texts": "转发文案",
@@ -30,8 +35,9 @@ FIELD_LABELS = {**LABELS, "card_pool_enable": "歌词卡卡池每日签到",
 RESERVED = {"medal_selected_ids", "medal_task_types", "mission_ids", "medal_task_ids", "auto_all_free"}
 PRIMARY = {
     "/qq": {"sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable", "moneytree_enable", "card_draw_enable",
-            "lottery_enable", "family_enable", "family_id", "redpack_enable",
-            "schedule_enabled", "schedule_time"},
+            "lottery_enable", "family_enable", "family_id", "redpack_enable", "farm_rewards_enable", "farm_harvest_enable",
+            "http_only", "miner_browser_enable",
+            "schedule_enabled", "schedule_time", "schedule_followup"},
     "/kugou": {"platform", "concept_sign_enable", "listen_enable", "ad_enable", "medal_enable", "medal_tasks_enable", "auto_all_nonpaid"},
     "/netease-fans": {"artist_name", "collect_enable", "like_note_enable", "like_note_count", "share_enable",
                        "comment_enable", "comment_text", "publish_enable", "publish_title", "publish_text", "play_enable", "play_count"},
@@ -52,14 +58,17 @@ def _num(value, default=0):
     except (ValueError, TypeError): return default
 
 
-def _mission(row):
+def _mission(row, *, official_done=False):
     current = row.get("current", row.get("finish"))
     total = row.get("total", row.get("need"))
     done = row.get("done") is True or row.get("status") == "COMPLETED" or (
-        total is not None and _num(total) > 0 and _num(current) >= _num(total))
+        (not official_done or row.get("done") is not False) and total is not None and _num(total) > 0
+        and _num(current) >= _num(total))
     paid = row.get("paid") or row.get("capability") == "paid"
     status = ("待核对" if row.get("verified") is False else "已完成" if done else
-              "付费跳过" if paid else "需手动" if row.get("capability") == "manual" else
+              "处理失败" if row.get("run_status") == "failed" else
+              "付费跳过" if paid else "客户端流程待接入" if row.get("client_required") else
+              "需手动" if row.get("capability") == "manual" else
               "未开放" if row.get("capability") == "unavailable" else "待完成")
     return {"name": row.get("subtitle") if row.get("accelerate") else
             row.get("name") or row.get("title") or row.get("subtitle") or "任务",
@@ -99,8 +108,9 @@ def overview_data(prefix, state, summary=None):
                             "读取/签到失败" if moneytree.get("state") == "error" else "待执行")
         readback = moneytree.get("readback") or {}
         delta = readback.get("inventory_delta")
-        reason = (f"已核实水滴 +{delta}" if moneytree_status == "已完成" and type(delta) is int else
-                  "签到和水滴到账已核实" if moneytree_status == "已完成" else
+        unit = "金币" if readback.get("unit") == "coin" else "水滴"
+        reason = (f"已核实{unit} +{delta}" if moneytree_status == "已完成" and type(delta) is int else
+                  "签到和奖励到账已核实" if moneytree_status == "已完成" else
                   "签到结果未确认；本轮不会自动重试" if moneytree_status == "待核对" else
                   "官方奖励映射不明确，本次未签到" if moneytree_status == "奖励待确认" else
                   "当前没有普通免费签到资格" if moneytree_status == "当前无资格" else
@@ -109,20 +119,41 @@ def overview_data(prefix, state, summary=None):
                   if moneytree_status == "读取/签到失败" else "尚未执行")
         out["tasks"].append({"name": "摇钱树普通免费签到", "status": moneytree_status,
                              "reason": reason, "progress": "—"})
+        selected = config.get("medal_selected_ids")
+        wanted = {str(x) for x in selected} if isinstance(selected, list) else None
         for row in medal.get("medals") or []:
             row_tasks = row.get("tasks") or []
+            row_selected = not row.get("unselected") and (wanted is None or str(row.get("id")) in wanted)
+            extra_pending = ((row.get("free_pending") or {}).get("extra") or []) if row_selected else []
+            children = [_mission(task, official_done=True) for task in row_tasks]
+            children.extend(_mission({**task, "done": False,
+                                      "name": "额外免费任务 · " + str(task.get("name") or "任务")},
+                                     official_done=True) for task in extra_pending)
             out["tasks"].append({"name": row.get("name") or "乐迷勋章", "status": "已签到" if row.get("signed") else "待签到",
                                  "progress": f"{row.get('task_done', sum(bool(t.get('done')) for t in row_tasks))}/{row.get('task_total') or len(row_tasks)}",
                                  "reason": row.get("msg") or row.get("error") or "",
-                                 "children": [_mission(task) for task in row.get("tasks") or []]})
-        all_tasks = [t for m in medal.get("medals") or [] for t in m.get("tasks") or []]
+                                 "children": children})
         medal_rows = medal.get("medals") or []
-        signed_count = medal.get("signed") if medal.get("signed") is not None else sum(bool(m.get("signed")) for m in medal_rows)
-        medal_total = medal.get("total") or len(medal_rows)
-        out["metrics"] = [("勋章签到", f"{signed_count}/{medal_total}"),
-                          ("勋章任务", f"{sum(bool(t.get('done')) for t in all_tasks)}/{len(all_tasks)}"),
+        picked = [m for m in medal_rows if not m.get("unselected")
+                  and (wanted is None or str(m.get("id")) in wanted)]
+        all_tasks = [t for m in picked for t in m.get("tasks") or []]
+        if medal_rows:
+            signed_count = sum(m.get("signed") is True for m in picked)
+            medal_total = len(picked)
+        else:
+            signed_count, medal_total = medal.get("signed") or 0, medal.get("total") or 0
+        sign_title = "所选勋章签到" if len(picked) < len(medal_rows) else "勋章签到"
+        progress = (state.get("scheduler") or {}).get("progress")
+        task_metric = ("勋章任务", f"{sum(bool(t.get('done')) for t in all_tasks)}/{len(all_tasks)}")
+        if isinstance(progress, dict) and progress.get("total"):
+            task_metric = ("复核后勋章任务", f"{progress['done']}/{progress['total']}")
+        out["metrics"] = [(sign_title, f"{signed_count}/{medal_total}"),
+                          task_metric,
                           ("每日定时", (str(config.get("schedule_time") or "09:30") + " 北京时间")
                            if config.get("schedule_enabled") else "关闭")]
+        free_pending = sum(_num((m.get("free_pending") or {}).get("total")) for m in picked)
+        if free_pending:
+            out["metrics"].append(("免费待办", str(free_pending)))
         errors = " ".join(str(x.get("error") or x.get("msg") or "") for x in (music, sign, medal))
         if "失效" in errors or "重新登录" in errors:
             out["login"], out["notice"] = "登录态需更新", errors.strip()
@@ -368,6 +399,8 @@ class TaskSettingsEditor(QWidget):
                 widget.setChecked(value)
                 if self.prefix == "/qq" and key == "card_draw_enable":
                     widget.setToolTip("每个未完成抽卡任务最多用 1 次；不购买次数，不进入超会付费卡池。")
+                if self.prefix == "/qq" and key == "farm_harvest_enable":
+                    widget.setToolTip("已有可种的花种时才腾地。只收一株成熟普通单季作物，果实保留在仓库里。")
                 reader = widget.isChecked
                 widget.toggled.connect(lambda *_args: self.changed.emit())
                 form.addRow(widget)

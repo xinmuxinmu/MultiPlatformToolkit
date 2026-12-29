@@ -2,8 +2,9 @@
 from copy import deepcopy
 import unittest
 
+from test_qq_farm_actions import FakeFarm as FlowerFarm
 from test_qq_farm_quests import FakeFarm, reward, task
-from modules.qq_tasks.farm_actions import FarmError
+from modules.qq_tasks.farm_actions import FarmError, run_free_farm
 from modules.qq_tasks.farm_quests import (claim_free_quest17, claim_free_quests,
                                           QuestRewardError, _claim_free_quest)
 
@@ -55,6 +56,82 @@ class FakeQuests(FakeFarm):
 
     def run(self, singer=42):
         return claim_free_quest17(self, singer)
+
+
+class FlowerQuestTests(unittest.TestCase):
+    def grow(self, quests, *, credit=True, seed=True):
+        farm = FlowerFarm()
+        if not seed:
+            farm.seeds = []
+        plant_request = farm.request
+
+        def request(path, data):
+            method = path.rsplit("/", 1)[-1]
+            if method in {"GetQuestList", "RefreshItem", "GetSupportHome", "QuestFinishReward"}:
+                return quests.request(path, data)
+            result = plant_request(path, data)
+            if method == "Harvest" and credit:
+                quests.quests["dailyQuestList"]["data"]["finishCount"] = 1
+            return result
+
+        farm.request = request
+        return run_free_farm(farm, 42, 1, clock=lambda: farm.now,
+                             sleep=lambda delay: setattr(farm, "now", farm.now + delay),
+                             claim_quest_rewards=True)
+
+    def test_newly_credited_harvest_claims_17_in_same_run(self):
+        quests = FakeQuests()
+        quests.quests["dailyQuestList"] = quest(17, finish=0)
+        result = self.grow(quests)
+        self.assertEqual(result["harvested"], 1)
+        self.assertTrue(result["farm_quest"]["verified"])
+        self.assertIn("20 金币、10 应援棒", result["msg"])
+        self.assertEqual([data["questId"] for _, data in quests.writes()], [17])
+        self.assertNotIn("done", result)
+
+    def test_before_and_after_harvest_claims_preserve_both_rewards(self):
+        quests = FakeQuests(start=16)
+        quests.advance = True
+        result = self.grow(quests)
+        self.assertEqual([data["questId"] for _, data in quests.writes()], [16, 17])
+        self.assertEqual(result["farm_quest"]["claimed_tasks"], 2)
+        self.assertIn("30 金币、20 应援棒", result["msg"])
+
+    def test_incomplete_16_is_checked_after_growth_without_assuming_17_credit(self):
+        quests = FakeQuests(start=16)
+        quests.quests["dailyQuestList"] = quest(16, finish=0)
+        quests.advance = True
+        result = self.grow(quests)
+        self.assertEqual([data["questId"] for _, data in quests.writes()], [16])
+        self.assertIn("10 金币、10 应援棒", result["msg"])
+        self.assertEqual(result["farm_quest"]["claimed_tasks"], 1)
+
+    def test_previously_claimed_quest_is_not_replayed_after_growth(self):
+        quests = FakeQuests()
+        result = self.grow(quests)
+        self.assertEqual([data["questId"] for _, data in quests.writes()], [17])
+        self.assertEqual(result["farm_quest"]["claimed_tasks"], 1)
+        self.assertEqual([name for name, _ in quests.calls].count("GetQuestList"), 3)
+
+    def test_no_server_credit_or_no_harvest_never_claims(self):
+        for seed in (True, False):
+            quests = FakeQuests()
+            quests.quests["dailyQuestList"] = quest(17, finish=0)
+            result = self.grow(quests, credit=False, seed=seed)
+            self.assertFalse(quests.writes())
+            self.assertEqual(result["farm_quest"]["claimed_tasks"], 0)
+            self.assertEqual([name for name, _ in quests.calls].count("GetQuestList"), 2 + int(seed))
+
+    def test_unconfirmed_post_harvest_claim_is_never_repeated(self):
+        quests = FakeQuests()
+        quests.quests["dailyQuestList"] = quest(17, finish=0)
+        quests.claim_exception = FarmError("PRIVATE")
+        with self.assertRaises(FarmError) as caught:
+            self.grow(quests)
+        self.assertTrue(caught.exception.changed)
+        self.assertEqual(caught.exception.farm_quest["state"], "unconfirmed")
+        self.assertNotIn("PRIVATE", str(caught.exception))
+        self.assertEqual(len(quests.writes()), 1)
 
 
 class Quest17Tests(unittest.TestCase):

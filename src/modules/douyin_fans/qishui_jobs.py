@@ -166,6 +166,59 @@ def _task_date(value):
         return None
 
 
+def _comment_record_day(record, today):
+    """Return '' for proven unsent, the verified receipt day, or None if uncertain."""
+    if record.get("ambiguous") is not False:
+        return None
+    day = _task_date(record.get("observed_date"))
+    if record.get("observed_date") is not None and (not day or day > today):
+        return None
+    if (record.get("status") in ("comment_blocked", "comment_not_needed")
+            and record.get("accepted") is False and record.get("receipt_id") is None):
+        return ""
+    receipt = record.get("receipt_id")
+    if (day and record.get("accepted") is True
+            and record.get("status") in ("comment_accepted", "comment_counter_increased")
+            and isinstance(receipt, str) and re.fullmatch(r"[1-9][0-9]{0,31}", receipt)):
+        return day
+    return None
+
+
+def _run_comment_claim(root, day, scope, request_id, track_id, fingerprint):
+    path = Path(root) / "runs-v1" / f"comment-reserved-{day}-{fingerprint}.json"
+    return path, {"format": "qishui_run_comment_reservation_v1", "scope": scope,
+                  "request_id": request_id, "observed_date": day, "track_id": track_id}
+
+
+def _reserve_comment(directory, record, run_date):
+    """Manual submissions stay one-shot. Daily runs also hold a dated global claim."""
+    fingerprint = record["payload_hash"]
+    if run_date is not None:
+        claim_path, claim = _run_comment_claim(directory.parent, run_date, record["scope"],
+                                              record["request_id"], record["track_id"], fingerprint)
+        if _read(claim_path) != claim:
+            raise ValueError("本次评论与今日一键任务记录不匹配，未提交评论。")
+
+    # Keep the first scope reservation intact, including legacy records. A
+    # manual submission racing selection must win or lose this exclusive create.
+    path = directory / ("reserved-" + fingerprint + ".json")
+    try:
+        _write(path, {"request_id": record["request_id"]}, exclusive=True)
+        return
+    except FileExistsError:
+        pass
+    if run_date is not None:
+        owner = (_read(path) or {}).get("request_id")
+        if isinstance(owner, str) and re.fullmatch(r"[A-Za-z0-9_-]{16,80}", owner):
+            previous = _read(directory / ("job-" + _digest(owner) + ".json"))
+            if (previous and previous.get("request_id") == owner
+                    and all(previous.get(k) == record[k] for k in ("scope", "track_id", "payload_hash"))):
+                prior_day = _comment_record_day(previous, run_date)
+                if prior_day is not None and prior_day < run_date:
+                    return
+    raise ValueError("同一曲目和内容已有执行记录，已阻止重复发送，请复查原请求。")
+
+
 def public_job_dates(record, *, today):
     """Project date labels without modifying receipts or durable intent."""
     result = dict(record)
@@ -238,7 +291,7 @@ def _verify(record, config, session):
     return listed, attempts
 
 
-def execute_comment(config, payload, *, journal_root, recheck=False, execution_allowed=None):
+def execute_comment(config, payload, *, journal_root, recheck=False, execution_allowed=None, run_date=None):
     """Persist intent before create; duplicate IDs or uncertain writes never retry."""
     payload = validate_comment_request(payload, recheck=recheck)
     scope = _scope(config)
@@ -312,6 +365,8 @@ def execute_comment(config, payload, *, journal_root, recheck=False, execution_a
         before = _counter(listed)
         if before is None or not _fresh_task(listed):
             raise ValueError("尚未取得今天唯一有效的评论任务计数，未提交评论。")
+        if run_date is not None and run_date != listed["observed_date"]:
+            raise ValueError("评论任务日期已变化，未提交评论。")
         record.update(counter_before=before, observed_date=listed["observed_date"],
                       baseline_observed_at=listed.get("observed_at"))
         if before["completed_num"] >= before["total_num"]:
@@ -321,13 +376,7 @@ def execute_comment(config, payload, *, journal_root, recheck=False, execution_a
             return _out(record, content=content, listed=listed, attempts=attempts)
         if not _execution_permitted(execution_allowed):
             raise ValueError("汽水执行开关已关闭或连接目标已变化，未提交评论。")
-        # Reserve identical text/track across request IDs before any POST. A
-        # crash or uncertain transport can never turn into another create.
-        try:
-            _write(directory / ("reserved-" + record["payload_hash"] + ".json"),
-                   {"request_id": record["request_id"]}, exclusive=True)
-        except FileExistsError:
-            raise ValueError("同一曲目和内容已有执行记录，已阻止重复发送；请复查原请求。") from None
+        _reserve_comment(directory, record, run_date)
         record.update(status="comment_dispatching", ambiguous=True,
                       message="评论请求已登记为可能发送；不确定结果时禁止重发。")
         _write(path, record)
@@ -336,9 +385,9 @@ def execute_comment(config, payload, *, journal_root, recheck=False, execution_a
                       "执行记录未能持久保存，未提交评论。")
         _write(path, record)
         return _out(record, content=content, listed=listed, attempts=attempts)
-    if not _execution_permitted(execution_allowed):
+    if not _execution_permitted(execution_allowed) or not _fresh_task(listed):
         record.update(status="comment_blocked", accepted=False, ambiguous=False,
-                      message="汽水执行开关已关闭或连接目标已变化，未提交评论；此请求不会重发。")
+                      message="执行已停止、连接目标变化或任务进度已过期，未提交评论。")
         _write(path, record)
         return _out(record, content=content, listed=listed, attempts=attempts)
     try:

@@ -5,10 +5,11 @@ import base64
 from copy import deepcopy
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTime, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QLayout, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton,
+    QScrollArea, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 from .global_checkin import CheckinTask
@@ -60,6 +61,54 @@ def _format_signin_result(summary, logs, targets=None):
     return "\n".join(lines)
 
 
+def _qq_medal_progress(summary):
+    """勋章累计进度与本轮各入口的执行计数分别显示。"""
+    medal = summary.get("medal")
+    if not isinstance(medal, dict):
+        return []
+    lines = []
+    for row in medal.get("medals") or []:
+        if not isinstance(row, dict) or row.get("unselected") or not row.get("task_total"):
+            continue
+        total, done = row["task_total"], row.get("task_done", 0)
+        tasks = [t for t in row.get("tasks") or [] if isinstance(t, dict)]
+        scope = "上次进度，待核对" if row.get("task_verified") is False else "勋章任务"
+        parts = [f"{row.get('name') or '所选歌手'} · {scope} {done}/{total}"]
+        paid = [t for t in tasks if t.get("capability") == "paid"]
+        if paid and len(tasks) == total and len(paid) < total:
+            nonpaid_done = sum(t.get("done") is True for t in tasks if t.get("capability") != "paid")
+            parts.append(f"扣除付费和会员项后 {nonpaid_done}/{total - len(paid)}")
+        if row.get("task_fail"):
+            parts.append(f"主任务失败 {row['task_fail']}")
+        if row.get("extra_fail"):
+            parts.append(f"额外任务失败 {row['extra_fail']}")
+        free_pending = row.get("free_pending") or {}
+        if free_pending.get("total"):
+            parts.append(f"本轮免费待办 {free_pending['total']} 项，其中额外入口 {len(free_pending.get('extra') or [])} 项")
+        lines.append("，".join(parts))
+    return lines
+
+
+def _format_qq_recheck(data):
+    lines = []
+    for row in data.get("medals") or []:
+        name = row.get("name") or "所选歌手"
+        if row.get("task_error"):
+            lines.append(f"{name} · 核对失败，{row['task_error']}")
+            continue
+        if not row.get("task_total"):
+            lines.append(f"{name} · 本次未返回勋章任务")
+            continue
+        lines.extend(_qq_medal_progress({"medal": {"medals": [row]}}))
+        pending = [t for t in row["tasks"] if not t["done"] and t["capability"] != "paid"]
+        if not pending:
+            lines.append("  未发现待完成的非付费项目。")
+        for task in pending:
+            progress = f"{task['finish']}/{task['need']}" if task["need"] else "未完成"
+            lines.append(f"  {progress}  {task['name']}")
+    return "\n".join(lines) or "本次未返回勋章任务。"
+
+
 def _format_music_result(prefix, summary, logs):
     summary = summary if isinstance(summary, dict) else {}
     if prefix != "/qq" or not summary or summary.get("error"):
@@ -94,6 +143,7 @@ def _format_music_result(prefix, summary, logs):
         lines.append(head + ("：" + "，".join(parts) if parts else "：任务已完成。"))
     else:
         lines.append("执行结果：任务已完成。")
+    lines.extend(_qq_medal_progress(summary))
     details = _task_log_text(logs)
     if details:
         lines.extend(("本次日志：", details))
@@ -107,6 +157,189 @@ class MusicSimplePage(SimpleApiTaskPage):
         self.title = title
         self.setProperty("platform", prefix)
         self.start_note.setText("使用当前登录态执行已保存的默认任务配置。")
+        self.recheck_button = None
+        self.schedule_button = None
+        self._checking_medals = False
+        self._schedule_editor = None
+        self._schedule_poll_at = 0
+        if prefix == "/qq":
+            self.schedule_button = _button("自动任务与定时", self._schedule_dialog, self.start_row)
+            self.schedule_button.setEnabled(False)
+            self.start_note.setTextFormat(Qt.TextFormat.PlainText)
+            self.recheck_button = _button("核对勋章进度", self._recheck_medals, self.start_row)
+            self.recheck_button.setToolTip("只查询所选歌手的勋章任务，不执行任务或消耗次数。")
+            self.recheck_button.setEnabled(False)
+
+    def _update_controls(self):
+        super()._update_controls()
+        if getattr(self, "schedule_button", None) is not None:
+            self.schedule_button.setEnabled(self._state_loaded and self._schedule_editor is None)
+        if getattr(self, "recheck_button", None) is not None:
+            self.recheck_button.setEnabled(self._configured and self.start_button.isEnabled()
+                                           and not self._checking_medals)
+
+    def has_pending_account_operation(self):
+        return (self._checking_medals or self._schedule_editor is not None
+                or super().has_pending_account_operation())
+
+    def poll(self):
+        super().poll()
+        if (self.prefix == "/qq" and self.isVisible() and not self.has_pending_account_operation()
+                and (self._state.get("music") or {}).get("schedule_enabled")
+                and time.monotonic() >= self._schedule_poll_at):
+            self._schedule_poll_at = time.monotonic() + 20
+            self.refresh()
+
+    def _fit_schedule_note(self):
+        if self.prefix == "/qq" and self.isVisible():
+            label = self.start_note
+            label.setMinimumHeight(max(0, label.heightForWidth(label.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_schedule_note()
+
+    def _schedule_dialog(self):
+        if self._schedule_editor is not None or not self._state_loaded:
+            return
+        config = self._state.get("music") or {}
+        dialog = QDialog(self)
+        self._schedule_editor = dialog
+        self._update_controls()
+        dialog.setWindowTitle("QQ 音乐 · 自动任务设置")
+        dialog.setMinimumWidth(480)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(_label("免费任务 · 点击启动和每日定时都生效"))
+        farm_options = {}
+        for key, title, default in (
+            ("http_only", "任务仅用 HTTP，不启动浏览器或客户端", True),
+            ("farm_rewards_enable", "自动领取农场每日签到和免费通行证奖励", True),
+            ("farm_harvest_enable", "种乐迷花没有空地时，允许收获 1 株成熟普通作物", False),
+            ("miner_browser_enable", "星光矿工使用独立网页自动玩免费局，核对奖励后关闭", False),
+        ):
+            option = QCheckBox(title)
+            option.setObjectName(key)
+            option.setChecked(config.get(key, default) is True)
+            farm_options[key] = (option, option.isChecked())
+            layout.addWidget(option)
+        http_mode = farm_options["http_only"][0]
+        miner_option = farm_options["miner_browser_enable"][0]
+        miner_option.setEnabled(not http_mode.isChecked())
+        http_mode.toggled.connect(lambda checked: miner_option.setEnabled(not checked))
+        layout.addWidget(_label("广告和广告换次数均属于免费任务。仅 HTTP 模式会保留尚未接入的客户端任务，不会打开本机窗口。"))
+        layout.addWidget(_label("仅处理所选歌手的农场。先核实花种，再收一株普通单季作物。果实保留在仓库，不买种、不催熟。"))
+        layout.addSpacing(8)
+        layout.addWidget(_label("每日定时"))
+        row = QHBoxLayout()
+        enabled = QCheckBox("每天按北京时间执行")
+        enabled.setObjectName("schedule_enabled")
+        enabled.setChecked(config.get("schedule_enabled") is True)
+        at = QTimeEdit()
+        at.setDisplayFormat("HH:mm")
+        value = QTime.fromString(str(config.get("schedule_time")), "HH:mm")
+        at.setTime(value if value.isValid() else QTime(9, 30))
+        row.addWidget(enabled)
+        row.addWidget(at)
+        layout.addLayout(row)
+        follow = QCheckBox("执行后自动核对进度，补做新开放的免费浏览和乐迷花种收")
+        follow.setObjectName("schedule_followup")
+        follow.setChecked(config.get("schedule_followup", True) is True)
+        layout.addWidget(follow)
+        supported = all(config.get(k, True) is True
+                        for k in ("auto_all_free", "medal_enable", "medal_tasks_enable"))
+
+        def toggle(checked):
+            at.setEnabled(checked)
+            follow.setEnabled(checked and supported)
+
+        toggle(enabled.isChecked())
+        enabled.toggled.connect(toggle)
+        layout.addWidget(_label("应用需保持运行。错过时间会补跑一次，当天已触发后不重复。"))
+        if supported:
+            layout.addWidget(_label("结束后约 2 分钟、30 分钟和 3 小时核对所选歌手。仅使用已有的普通乐迷花，不重复抽卡或开局。"))
+        else:
+            layout.addWidget(_label("自动复核需同时开启乐迷勋章、勋章页任务和全部免费任务。"))
+        note = _label("")
+        note.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(note)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        layout.addLayout(actions)
+
+        def close(_result):
+            self._schedule_editor = None
+            self._update_controls()
+            dialog.deleteLater()
+
+        def failed(message):
+            if self._schedule_editor is dialog:
+                note.setText("保存失败，" + str(message or "请稍后再试。"))
+                dialog.setEnabled(True)
+
+        def saved(data):
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                failed(data.get("error") if isinstance(data, dict) else "")
+                return
+            if self._schedule_editor is dialog:
+                dialog.accept()
+            self._serial += 1
+            self._refresh_inflight = False
+            self.refresh()
+
+        def submit():
+            dialog.setEnabled(False)
+            changes = {"schedule_enabled": enabled.isChecked(), "schedule_time": at.time().toString("HH:mm"),
+                       "schedule_followup": follow.isChecked()}
+            changes.update({key: option.isChecked() for key, (option, original) in farm_options.items()
+                            if option.isChecked() != original})
+            try:
+                self.api.post("/qq/api/save", saved, body={"music": changes}, quiet=True, error=failed)
+            except Exception as exc:
+                failed(str(exc))
+
+        _button("取消", dialog.reject, actions)
+        _button("保存", submit, actions, "primary")
+        dialog.finished.connect(close)
+        dialog.open()
+
+    def _recheck_medals(self):
+        if not self.recheck_button or not self.recheck_button.isEnabled():
+            return
+        self._checking_medals = True
+        self._update_controls()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("QQ 音乐 · 所选勋章进度")
+        dialog.resize(600, 410)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(_label("只读核对勋章主任务。下方列出尚未完成的非付费项目，本次执行日志保持不变。"))
+        content = QPlainTextEdit("正在核对所选歌手的勋章进度…", dialog)
+        content.setReadOnly(True)
+        layout.addWidget(content)
+        _button("关闭", dialog.close, layout)
+        dialog.open()
+
+        def finish(text):
+            self._checking_medals = False
+            self._update_controls()
+            if dialog.isVisible():
+                content.setPlainText(text)
+                dialog.finished.connect(dialog.deleteLater)
+            else:
+                dialog.deleteLater()
+
+        def loaded(data):
+            if isinstance(data, dict) and data.get("ok") is True:
+                finish(_format_qq_recheck(data))
+            else:
+                finish("未取得有效的勋章进度，请稍后再试。")
+
+        def failed(message):
+            finish("勋章进度核对失败，" + str(message or "请稍后再试。"))
+
+        try:
+            self.api.get("/qq/api/medal-progress", loaded, quiet=True, error=failed)
+        except Exception as exc:
+            failed(str(exc))
 
     def _render_login(self, data):
         overview = overview_data(self.prefix, data)
@@ -119,6 +352,19 @@ class MusicSimplePage(SimpleApiTaskPage):
         self._configured = configured
         if self.prefix == "/qq":
             name = str(cached.get("nickname") or "").strip()
+            schedule = data.get("scheduler") or {}
+            self._schedule_poll_at = time.monotonic() + 20
+            if not config.get("schedule_enabled"):
+                note = "可开启每日自动执行，按所选歌手运行。"
+            elif schedule.get("active") is False:
+                note = "定时服务未启动，请重新打开应用。"
+            elif not configured:
+                note = "已开启定时，请先登录 QQ 音乐。"
+            else:
+                note = schedule.get("message") or "每日定时已开启，应用需保持运行。"
+            self.start_note.setText(note)
+            self.start_note.setToolTip(note)
+            self._fit_schedule_note()
         elif self.prefix == "/netease-fans":
             name = str(group.get("name") or config.get("artist_name") or "").strip()
         else:
@@ -148,8 +394,21 @@ class MusicSimplePage(SimpleApiTaskPage):
         if self._prefer_local_result:
             return
         text = _format_music_result(self.prefix, self._summary, self._last_logs)
+        if self.prefix == "/qq":
+            schedule = self._state.get("scheduler") or {}
+            trigger = schedule.get("last_trigger") or {}
+            if not text and trigger.get("result") and schedule.get("today") == trigger.get("date"):
+                text = "今日定时记录\n" + str(schedule.get("message") or "")
+            elif text and self._summary and schedule.get("progress"):
+                text = "主任务结束时的记录（最新进度见上方复核结果）\n" + text
         if text:
+            scroll = self.result_view.verticalScrollBar()
+            show_summary = (self.prefix == "/qq" and self._summary and text != self._result_text
+                            and not self.result_view.textCursor().hasSelection()
+                            and scroll.value() >= scroll.maximum() - 1)
             self._set_result(text)
+            if show_summary:
+                scroll.setValue(scroll.minimum())
 
     def _after_login(self):
         if self.prefix == "/kugou":

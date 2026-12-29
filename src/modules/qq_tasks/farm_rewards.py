@@ -1,4 +1,4 @@
-"""农场免费通行证领奖：仅领取已达标的赛季种子袋，不开袋或付费。"""
+"""飞花免费轨领奖，核对档位及库存。日常任务只处理明确直接发放的种子。"""
 from __future__ import annotations
 
 import time
@@ -9,6 +9,7 @@ from .farm_actions import FarmError, _same_singer
 _API = "/game_smanor.Api/"
 _ACTIVITY = 1
 _ALLOWED = (104, 1018)
+_DIRECT_SEED = (100, 274)  # 天山雪莲。与乐迷花和需要展开的赛季种子袋分开核对。
 
 
 class SeasonPassError(FarmError):
@@ -69,7 +70,7 @@ def _reward_list(rows, *, allowed=False):
         count = _number(row.get("itemNum"), positive=True)
         if (row.get("cts") != [] or row.get("score") != ""
                 or _number(row.get("Bid")) != 0
-                or (allowed and (kind, item) != _ALLOWED)):
+                or (allowed and (kind, item) not in (_ALLOWED, _DIRECT_SEED))):
             raise SeasonPassError("通行证奖励超出已核对的免费范围，未重复领取")
         counts[kind, item] = counts.get((kind, item), 0) + count
     return tuple((kind, item, count) for (kind, item), count in sorted(counts.items()))
@@ -210,7 +211,7 @@ def _inventory(data):
     return total
 
 
-def _readback(farm, singer, season, end, before, inventory, expected, clock, seed_before):
+def _readback(farm, singer, season, end, before, inventory, expected, clock, seed_before, *, direct=False):
     """未知写结果也只读一次；单项失败不妨碍取得其余安全状态。"""
     result = {"complete": False, "singer_matches": False, "activity_matches": False,
               "reward_states_confirmed": False, "progress_unchanged": False,
@@ -243,7 +244,10 @@ def _readback(farm, singer, season, end, before, inventory, expected, clock, see
     except Exception as exc:
         result["errors"].append(_safe_error(exc, "pass_info"))
     try:
-        after_count = _inventory(farm.request(_API + "PropList", {}))
+        if direct:
+            after_count = _seed_totals(farm.request(_API + "SeedList", {})).get(_DIRECT_SEED[1], 0)
+        else:
+            after_count = _inventory(farm.request(_API + "PropList", {}))
         result.update(inventory_after=after_count, inventory_delta=after_count - inventory,
                       inventory_confirmed=after_count == inventory + expected)
     except Exception as exc:
@@ -251,6 +255,8 @@ def _readback(farm, singer, season, end, before, inventory, expected, clock, see
     result["complete"] = bool(not result["errors"] and all(result.get(key) is True for key in (
         "singer_matches", "activity_matches", "premium_locked", "reward_states_confirmed",
         "progress_unchanged", "inventory_confirmed")))
+    if direct:
+        return result
     # 只读诊断：BOX预览可能被服务端直接展开。它不替代既有成功门槛。
     try:
         seed_after = _seed_totals(farm.request(_API + "SeedList", {}))
@@ -269,8 +275,8 @@ def _readback(farm, singer, season, end, before, inventory, expected, clock, see
     return result
 
 
-def claim_free_season_pass(farm, singer, *, clock=time.time):
-    """完整预览后最多一次领取；仅104/1018免费轨，独立回读，不开种子袋。"""
+def claim_free_season_pass(farm, singer, *, clock=time.time, direct_only=False):
+    """接口一次领取所有可领档位。奖励混合或不在核对范围内时整批保留。"""
     try:
         _same_singer(farm, singer)
         activity = _activity(farm.request(_API + "Activity", {"aid": -1}), clock())
@@ -286,14 +292,21 @@ def claim_free_season_pass(farm, singer, *, clock=time.time):
         eligible = [row for row in rows if row["eligible"]]
         if not eligible:
             return _result("nothing_available", verified=True)
+        kinds = {reward[:2] for row in eligible for reward in row["free"]}
+        direct = kinds == {_DIRECT_SEED}
+        if not direct and (direct_only or kinds != {_ALLOWED}):
+            return _result("skipped")
         amount = sum(reward[2] for row in eligible for reward in row["free"])
-        expected = ((_ALLOWED[0], _ALLOWED[1], amount),)
-        inventory = _inventory(farm.request(_API + "PropList", {}))
+        expected = ((*(_DIRECT_SEED if direct else _ALLOWED), amount),)
         seed_before, seed_error = None, None
-        try:
-            seed_before = _seed_totals(farm.request(_API + "SeedList", {}))
-        except Exception as exc:
-            seed_error = _safe_error(exc, "seed_before")
+        if direct:
+            inventory = _seed_totals(farm.request(_API + "SeedList", {})).get(_DIRECT_SEED[1], 0)
+        else:
+            inventory = _inventory(farm.request(_API + "PropList", {}))
+            try:
+                seed_before = _seed_totals(farm.request(_API + "SeedList", {}))
+            except Exception as exc:
+                seed_error = _safe_error(exc, "seed_before")
         _same_singer(farm, singer)
     except SeasonPassError:
         raise
@@ -310,7 +323,8 @@ def claim_free_season_pass(farm, singer, *, clock=time.time):
             raise SeasonPassError("免费通行证返回奖励与完整预览不一致")
     except Exception as exc:
         failure = _safe_error(exc, "claim")
-    readback = _readback(farm, singer, season, end, rows, inventory, amount, clock, seed_before)
+    readback = _readback(farm, singer, season, end, rows, inventory, amount, clock, seed_before,
+                         direct=direct)
     readback["response_shape"] = response_shape
     if seed_error is not None:
         readback["seed_readback"]["preview_error"] = seed_error

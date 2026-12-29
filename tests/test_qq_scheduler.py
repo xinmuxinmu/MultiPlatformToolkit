@@ -49,6 +49,7 @@ class SchedulerTests(unittest.TestCase):
     def test_config_validation(self):
         scheduler.validate_config({})
         for values in ({"schedule_enabled": 1}, {"schedule_enabled": "true"},
+                       {"schedule_followup": 1}, {"schedule_followup": "false"},
                        {"schedule_time": "9:30"}, {"schedule_time": "24:00"},
                        {"schedule_time": "00:60"}, {"schedule_time": None},
                        {"schedule_time": "09:30\n"}):
@@ -217,6 +218,22 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(routes.run(), {"ok": True, "error": ""})
         self.assertEqual(self.task.calls, 1)
         self.assertFalse(self.records.exists())
+
+    def test_saving_schedule_only_preserves_account_store_and_does_not_copy_credentials(self):
+        from modules.account_center import cookies
+        from modules.qq_tasks import routes
+        path = Path(self.temp.name) / "music.json"
+        initial = {**routes.core.DEFAULT_MUSIC, "medal_selected_ids": ["one"],
+                   "medal_task_types": ["browse"], "auto_all_free": False}
+        path.write_text(json.dumps(initial), "utf-8")
+        active = {**initial, "cookie": "uin=test; qqmusic_key=private"}
+        with (patch.object(routes.core, "MUSIC_CONFIG", path),
+              patch.object(routes.core, "load_music", return_value=active),
+              patch.object(cookies, "set_credentials") as change):
+            changes = {"schedule_enabled": True, "schedule_time": "08:35", "schedule_followup": False}
+            self.assertEqual(routes.save({"music": changes}), {"ok": True})
+        change.assert_not_called()
+        self.assertEqual(json.loads(path.read_text("utf-8")), {**initial, **changes})
 
 
 if __name__ == "__main__":

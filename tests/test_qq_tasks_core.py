@@ -130,7 +130,7 @@ class TaskRoutingTests(unittest.TestCase):
                 self.assertEqual(result["tasks"][0]["done"], credited)
                 self.assertEqual(result["pending"], [] if credited else [before["Title"]])
 
-    def test_blind_box_browse_without_condition_stays_manual_while_share_and_ad_attempt_report(self):
+    def test_blind_box_without_browse_or_ad_action_stays_manual(self):
         url = ("https://i2.y.qq.com/n3/medal_collection/pages/"
                "medal_collection_v3/skin_blind_box.html?blindbox_id=36")
         browse = task("page_browsed", BtnJumpURL=url, NeedReportCondition=0)
@@ -147,10 +147,13 @@ class TaskRoutingTests(unittest.TestCase):
                 client = client_for([before])
                 result = core.complete_medal_tasks(client, "1")
                 client.visit_task.assert_not_called()
-                getattr(client, method).assert_called_once_with("1", before)
                 self.assertEqual(result["auto"], 0)
-                self.assertEqual(result["pending"], [before["Title"]])
-                self.assertEqual(len(result["manual"]), 0)
+                if kind == "watch_ads_blind_box_singer":
+                    getattr(client, method).assert_not_called()
+                    self.assertEqual(len(result["manual"]), 1)
+                else:
+                    getattr(client, method).assert_called_once_with("1", before)
+                    self.assertEqual(result["pending"], [before["Title"]])
 
     def test_share_tasks_attempt_condition_report_without_visit(self):
         for kind in ("share_song", "share_medal"):
@@ -193,12 +196,12 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertIn("核对任务前置条件", out["failed"][0])
         self.assertNotIn("观看对应视频", out["failed"][0])
 
-    def test_rejected_conditions_keep_failure_counts_and_offer_task_specific_steps(self):
+    def test_known_client_requirements_never_report_in_place_of_a_real_action(self):
         cases = [
-            ("watch_ads_new", 20555, "观看对应视频"),
-            ("watch_ads_blind_box_singer", 20555, "观看对应视频"),
-            ("second_click_ads_singer", 20555, "观看对应视频"),
-            ("listen_song", 10014, "对应歌曲收听"),
+            ("watch_ads_new", 20555, "观看视频"),
+            ("watch_ads_blind_box_singer", 20555, "观看视频"),
+            ("second_click_ads_singer", 20555, "观看视频"),
+            ("listen_song", 10014, "完整收听"),
             ("mp_reward_light", 10014, "歌曲推广"),
             ("ai_sing_singer", 10014, "演唱应援"),
         ]
@@ -208,27 +211,27 @@ class TaskRoutingTests(unittest.TestCase):
                 client = client_for([before])
                 client.report_task.return_value = (False, code)
                 out = core.complete_medal_tasks(client, "1")
-                client.report_task.assert_called_once_with("1", before)
-                self.assertEqual((out["auto"], out["fail"], out["skipped"]), (0, 1, 0))
-                self.assertEqual(out["pending"], [before["Title"]])
+                client.report_task.assert_not_called()
+                self.assertEqual((out["auto"], out["fail"], out["skipped"]), (0, 0, 1))
+                self.assertEqual(out["pending"], [])
                 self.assertFalse(out["tasks"][0]["done"])
-                self.assertIn(f"code={code}", out["failed"][0])
-                self.assertIn(hint, out["failed"][0])
+                self.assertIn(hint, out["manual"][0])
 
     def test_unknown_report_code_keeps_the_original_error(self):
-        before = task("watch_ads_new")
+        before = task("page_browsed")
         client = client_for([before])
         client.report_task.return_value = (False, 12345)
         out = core.complete_medal_tasks(client, "1")
         self.assertEqual(out["failed"], ["免费任务（上报被拒绝（code=12345））"])
 
-    def test_rejected_report_can_only_be_counted_done_after_server_confirmation(self):
+    def test_client_action_credited_during_run_is_not_claimed_as_automatic_completion(self):
         before = task("listen_song")
         after = {**before, "Status": 2, "AchievedTimes": 1}
         client = client_for([before], [after])
         client.report_task.return_value = (False, 10014)
         out = core.complete_medal_tasks(client, "1")
-        self.assertEqual((out["auto"], out["fail"]), (1, 0))
+        self.assertEqual((out["auto"], out["fail"]), (0, 0))
+        client.report_task.assert_not_called()
         self.assertEqual(out["failed"], [])
         self.assertTrue(out["tasks"][0]["done"])
 
@@ -318,7 +321,7 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertEqual(out["auto"], 1)
         self.assertEqual(out["failed"], [])
 
-    def test_extra_ad_tasks_require_progress_readback_before_completion(self):
+    def test_extra_client_ad_tasks_remain_pending_without_reporting(self):
         for kind in ("second_click_ads_singer", "npickone_task_extra_watch_ad",
                      "blind_task_extra_watch_ad", "watch_ads_blind_box_singer"):
             with self.subTest(kind=kind):
@@ -328,9 +331,9 @@ class TaskRoutingTests(unittest.TestCase):
                 client.report_share.return_value = (True, 0)
                 client.extra_tasks.return_value = [deepcopy(extra)]
                 out = core.complete_medal_tasks(client, "1")
-                client.report_share.assert_called_once_with("1", extra)
+                client.report_share.assert_not_called()
                 self.assertEqual(out["auto"], 0)
-                self.assertEqual(len(out["failed"]), 1)
+                self.assertEqual(len(out["manual"]), 1)
 
     def test_failed_readback_never_invents_completed_status(self):
         before = task("set_medal_role_ai_player_singer", BtnJumpURL=COMPANION_URL)
@@ -343,10 +346,10 @@ class TaskRoutingTests(unittest.TestCase):
         self.assertTrue(out["verify_error"])
 
     def test_free_reportable_tasks_attempt_report_while_paid_and_unknown_stay_blocked(self):
-        attempt = ["watch_ads_new", "watch_ads_blind_box_singer", "mp_reward_light",
-                   "listen_song", "calendar_reminder", "ai_sing_singer"]
+        attempt = ["calendar_reminder"]
         paid = ["watch_ads_spbox_singer", "buy_product_singer"]
-        other = ["farm_game_plant_fan_flower", "mini_game_singer", "future_action"]
+        other = ["farm_game_plant_fan_flower", "mini_game_singer", "future_action",
+                 "watch_ads_new", "watch_ads_blind_box_singer", "mp_reward_light", "listen_song", "ai_sing_singer"]
         before = [task(kind, **({"SuperBoxOnly": True} if kind == "watch_ads_spbox_singer" else {}))
                   for kind in attempt + paid + other]
         client = client_for(before)
@@ -465,6 +468,90 @@ class TaskRoutingTests(unittest.TestCase):
         out = core.complete_medal_tasks(client, "1")
         client.play_http_game.assert_not_called()
         self.assertEqual(out["auto"], 0)
+
+    def test_readback_picks_up_new_and_newly_open_free_visits_only_once(self):
+        first = task(TaskID="first")
+        locked = task(TaskID="locked", BtnState=1)
+        opened = {**locked, "BtnState": 0}
+        new = task(TaskID="fresh")
+        excluded = [task(TaskID="pay", Title="开通会员"), task(TaskID="empty", BtnJumpURL=""),
+                    task(TaskID="other", NeedReportCondition=0), task(TaskID="", Title="无标识"),
+                    task("mini_game_singer", BtnJumpURL=MERGE_URL), task("listen_song"),
+                    task("medal_card_draw_card", BtnJumpURL=CARD_URL)]
+        appeared = [first, opened, new, *excluded]
+        final = [first, dict(opened, Status=2), dict(new, Status=2), *excluded,
+                 task(TaskID="would_require_third_pass")]
+        client = Mock()
+        client.task_list.side_effect = [[first, locked], appeared, final]
+        client.extra_tasks.return_value = []
+        client.report_task.side_effect = [(False, 12345), (True, 0), (True, 0)]
+        out = core.complete_medal_tasks(client, "one", allow_card_draw=True)
+        self.assertEqual([c.args[0] for c in client.visit_task.call_args_list], [first, opened, new])
+        client.play_http_game.assert_not_called()
+        client.draw_card.assert_not_called()
+        self.assertEqual((out["followup_count"], out["done"], out["auto"], out["fail"]), (2, 2, 2, 1))
+        self.assertEqual(client.task_list.call_count, 3)
+        self.assertEqual(out["unavailable"], [])
+        self.assertEqual(out["card_pools"], [])
+        self.assertIn("12345", out["failed"][0])
+
+    def test_followup_respects_manual_selection_and_does_not_retry_indeterminate_writes(self):
+        first = task(TaskID="first")
+        second = task(TaskID="second")
+        for selected in ([], ["listen_song"], ["page_browsed"]):
+            client = Mock()
+            client.task_list.side_effect = [[first], [first, second], core.QQError("offline"),
+                                            core.QQError("offline")]
+            client.extra_tasks.return_value = []
+            client.report_task.return_value = (True, 0)
+            with self.subTest(selected=selected):
+                out = core.complete_medal_tasks(client, "one", selected)
+                enabled = "page_browsed" in selected
+                self.assertEqual(client.report_task.call_count, 2 if enabled else 0)
+                self.assertEqual(out["auto"], 0)
+                self.assertEqual(bool(out["verify_error"]), enabled)
+                self.assertEqual([t["verified"] for t in out["tasks"]], [not enabled] * 2)
+
+    def test_latest_list_skips_already_credited_or_removed_later_tasks(self):
+        first = task(TaskID="first", TotalTimes=2)
+        before = [first, task(TaskID="other"), task("mini_game_singer", BtnJumpURL=MERGE_URL)]
+        mid = [dict(first, AchievedTimes=1), dict(before[1], Status=2)]
+        client = Mock()
+        client.extra_tasks.return_value = []
+        client.task_list.side_effect = [before, mid, [dict(first, Status=2), mid[1]]]
+        client.report_task.return_value = (True, 0)
+        out = core.complete_medal_tasks(client, "one")
+        self.assertEqual(client.visit_task.call_count, 2)
+        client.play_http_game.assert_not_called()
+        self.assertEqual((out["done"], out["auto"]), (2, 1))
+
+    def test_same_id_replaced_with_another_completed_task_is_not_credit(self):
+        first = task(TaskID="shared")
+        client = client_for([first], [task("listen_song", TaskID="shared", Status=2)])
+        out = core.complete_medal_tasks(client, "one")
+        self.assertEqual(out["auto"], 0)
+        self.assertIn("未确认完成", out["pending_log"][0])
+
+    def test_duplicate_entry_skipped_but_different_identifiers_with_same_title_are_distinct(self):
+        main = task("watch_ads_new", TaskID="main", Title="视频")
+        extra = [task("second_click_ads_singer", TaskID=str(i), Title="二次激励") for i in range(3)]
+        client = client_for([main])
+        client.extra_tasks.return_value = [main, *extra, extra[-1]]
+        client.report_task.return_value = client.report_share.return_value = (False, 20555)
+        out = core.complete_medal_tasks(client, "one")
+        self.assertEqual((client.report_task.call_count, client.report_share.call_count), (0, 0))
+        self.assertEqual((out["fail"], out["extra_fail"], len(set(out["manual"]))), (0, 0, 4))
+        self.assertEqual(out["remaining"], [])
+        self.assertEqual(out["pending_log"], [])
+        self.assertEqual(out["tasks"][0]["capability"], "manual")
+
+    def test_extra_only_completion_is_separate_from_medal_progress(self):
+        current = task("watch_ads_lottery", TaskID="extra")
+        client = client_for([task("sign_in", Status=2)])
+        client.extra_tasks.side_effect = [[current], [dict(current, Status=2)]]
+        result = core.complete_medal_tasks(client, "one")
+        self.assertEqual((result["auto"], result["extra_auto"], result["total"], result["done"]),
+                         (1, 1, 1, 1))
 
     def test_real_action_failure_is_reported_once_and_other_tasks_continue(self):
         before = [task("mini_game", BtnJumpURL=FLIP_URL), task()]
@@ -619,12 +706,71 @@ class DrawCardTests(unittest.TestCase):
 
 
 class ConfigAndDispatchTests(unittest.TestCase):
+    def test_december_run_reconciles_medal_extra_and_card_failure_counts(self):
+        client = Mock()
+        client.medals.return_value = [{"id": "one", "name": "所选歌手"},
+                                      {"id": "two", "name": "未选歌手"}]
+        client.sign_status.return_value = {"signed": True, "continue_days": 2}
+        client.medal_status.return_value = {"signed": True}
+        client.task_list.return_value = (
+            [task("medal_card_draw_card", Status=2, BtnJumpURL=CARD_URL)] +
+            [task(Status=2, TaskID=f"done-{i}") for i in range(13)] +
+            [task("buy_product_singer", TaskID=f"paid-{i}") for i in range(13)] +
+            [task(kind, Title=kind) for kind in ("watch_ads_new", "watch_ads_blind_box_singer",
+                                                "listen_song", "mp_reward_light", "ai_sing_singer")] +
+            [task("farm_game_plant_fan_flower", Title="乐迷花", TotalTimes=3, BtnJumpURL=FARM_URL),
+             task("mini_game_singer", Title="翻卡挑战", TaskID="flip", BtnJumpURL=FLIP_URL,
+                  ExtInfoStr='{"PlayedCount":3,"TotalPlayCount":6}'),
+             task("mini_game_singer", Title="合成挑战", TaskID="merge", BtnJumpURL=MERGE_URL)])
+        client.extra_tasks.return_value = [task("second_click_ads_singer", TaskID=f"extra-{i}",
+                                                Title="二次激励") for i in range(6)] + [
+            task(kind, Title="") for kind in core.EXTRA_API_TASK_TYPES]
+        client.report_task.side_effect = [(False, 20555)] * 2 + [(False, 10014)] * 3
+        client.report_share.return_value = (False, 20555)
+        client.report_extra_task.return_value = (False, 10000)
+        client.grow_free_fan_flowers.return_value = {"msg": "商店未确认可领的免费库存"}
+        client.play_http_game.side_effect = [{"msg": "服务器确认获得 21 乐迷值", "played": 3},
+                                             {"message": "今日免费体力已用完", "played": 0}]
+        client.card_pool_signin.return_value = {"already": True}
+        client.complete_card_pool_visits.return_value = {"ok": True, "done": 0}
+        client.flip_card_challenge.return_value = {"played": 0}
+        client.match_card_challenge.side_effect = core.QQError("卡了个卡入口版本变化，未开局")
+        config = {**core.DEFAULT_MUSIC, "cookie": "offline", "medal_selected_ids": ["one"],
+                  "family_id": "offline", "card_draw_enable": True, "farm_rewards_enable": False}
+        job, skipped = core.Task(), {"done": 0, "skipped": 1, "fail": 0}
+        tree = {"state": "claimed", "verified": True, "readback": {"unit": "water", "inventory_delta": 50}}
+        with (patch.object(core, "MusicClient", return_value=client), patch.object(core.time, "sleep"),
+              patch.object(core, "load_state", return_value={}), patch.object(core, "save_state"),
+              patch.object(job, "_run_moneytree", return_value=tree),
+              patch.object(job, "_run_lottery", return_value=skipped),
+              patch.object(job, "_run_redpack", return_value=skipped),
+              patch.object(job, "_run_family", return_value=skipped)):
+            job._run(config)
+        self.assertEqual([job.summary[k] for k in ("done", "skipped", "fail")], [1, 26, 1])
+        client.report_task.assert_not_called()
+        client.report_share.assert_not_called()
+        client.report_extra_task.assert_not_called()
+        selected, unselected = job.summary["medal"]["medals"]
+        self.assertEqual([selected[k] for k in ("task_done", "task_total", "task_fail", "extra_fail")],
+                         [14, 35, 0, 0])
+        self.assertTrue(unselected["unselected"])
+        client.medal_status.assert_called_once_with("one")
+        client.draw_card.assert_not_called()
+        logs = "\n".join(row["m"] for row in job.logs)
+        self.assertIn("所选歌手今天已签到 1/1", logs)
+        self.assertIn("水滴 +50", logs)
+        self.assertIn("21 乐迷值。勋章进度 3/6", logs)
+        self.assertIn("核对新老用户资格", logs)
+        for label in ("watch_ads_new", "翻卡挑战", "合成挑战", "乐迷花", "listen_song"):
+            self.assertEqual(logs.count(label), 1)
+        self.assertIn("本次完成 1 · 失败 1 · 跳过 26", logs)
+
     def test_medal_results_preserve_every_detail_beyond_the_first_six(self):
         categories = {
             "remaining": ("info", "已选任务未完成"),
             "failed": ("warn", "处理失败"),
             "pending": ("info", "已处理但任务尚未完成"),
-            "manual": ("info", "需要手动完成"),
+            "manual": ("info", "当前自动流程未完成"),
             "paid": ("info", "付费任务已跳过"),
             "unavailable": ("info", "任务暂未开放"),
         }
@@ -810,7 +956,7 @@ class ConfigAndDispatchTests(unittest.TestCase):
             self.assertEqual(core.load_music(), cfg)
             for extra in ({"schedule_time": "25:00"}, {"auto_all_free": "false"},
                           {"card_draw_enable": 1}, {"schedule_enabled": 1},
-                          {"moneytree_enable": 1}):
+                          {"moneytree_enable": 1}, {"farm_harvest_enable": 1}, {"farm_rewards_enable": "yes"}):
                 with self.subTest(extra=extra), self.assertRaises(ValueError):
                     core.save_music({**cfg, **extra})
             self.assertEqual(core.load_music(), cfg)
@@ -832,7 +978,8 @@ class ConfigAndDispatchTests(unittest.TestCase):
                  patch.object(job, "_run_medals", return_value={}) as run:
                 job._run()
             self.assertTrue(job.done)
-            run.assert_called_once_with(cfg["cookie"], True, expected, ["one"], allow_card_draw=True)
+            run.assert_called_once_with(cfg["cookie"], True, expected, ["one"], allow_card_draw=True,
+                                        allow_farm_harvest=False, farm_rewards=True, monthly_rewards=automatic)
 
 
 class ExtraTaskSourceTests(unittest.TestCase):
@@ -867,42 +1014,25 @@ class ExtraTaskSourceTests(unittest.TestCase):
         self.assertIn(("music.medalHall.MedalExtraTaskSrv",
                        "GetWatchAdPickOneModule", {"MedalID": "1"}), calls)
 
-    def test_extra_condition_tasks_use_extra_report_api_not_cgi_report(self):
-        surprise = task("extra_download_watch_ads", TaskID="s", TotalTimes=3)
-        pick = task("watch_ad_pick_one_reward", TaskID="p", TotalTimes=4)
-        from12 = task("second_click_ads_singer", TaskID="f", TotalTimes=5)
-        client = Mock()
-        client.task_list.return_value = [task("sign_in")]
-        client.extra_tasks.side_effect = [
-            [deepcopy(surprise), deepcopy(pick), deepcopy(from12)],
-            [deepcopy(surprise), deepcopy(pick), deepcopy(from12)],
-        ]
-        client.report_extra_task.return_value = (False, 10000)
-        client.report_share.return_value = (False, 20555)
-        out = core.complete_medal_tasks(client, "1")
-        self.assertEqual(client.report_extra_task.call_count, 2)
-        client.report_share.assert_called_once_with("1", from12)
-        self.assertEqual(len(out["failed"]), 3)
-        self.assertTrue(any("10000" in item for item in out["failed"]))
-        self.assertTrue(any("20555" in item for item in out["failed"]))
+    def test_restricted_extra_tasks_never_send_a_blank_token_or_a_main_report(self):
+        rows = [task(kind) for kind in core.EXTRA_API_TASK_TYPES + ("second_click_ads_singer",)]
+        client = client_for([task("sign_in")])
+        client.extra_tasks.return_value = rows
+        result = core.complete_medal_tasks(client, "1")
+        self.assertEqual(len(result["manual"]), len(rows))
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["auto"], 0)
+        client.extra_tasks.assert_called_once_with("1")
+        client.report_task.assert_not_called()
+        client.report_extra_task.assert_not_called()
+        client.report_share.assert_not_called()
 
-    def test_report_extra_task_uses_official_payload(self):
-        calls = []
-
-        def fake_call(module, method, param):
-            calls.append((module, method, param))
-            return 0, {}
-
-        client = object.__new__(core.MusicClient)
-        client.cookie = "uin=123; qqmusic_key=offline"
-        client._medal_call = fake_call
-        ok, code = client.report_extra_task(
-            "1", {"TaskType": "extra_download_watch_ads"})
-        self.assertTrue(ok)
-        self.assertEqual(code, 0)
-        self.assertEqual(calls, [(
-            "music.medalHall.MedalExtraTaskSrv", "ExtraReportCondition",
-            {"TaskType": "extra_download_watch_ads", "MedalID": "1", "Token": ""})])
+    def test_client_only_task_stays_on_server_progress_even_if_the_title_suggests_free(self):
+        for kind in core.CLIENT_VIDEO_TYPES | set(core.EXTRA_API_TASK_TYPES):
+            row = task(kind, Title="免费领取", NeedReportCondition=1)
+            self.assertFalse(core._attempt_report_only(row))
+            self.assertEqual(core._task_capability(row)[0], "manual")
+            self.assertEqual(core._task_capability(dict(row, Title="购买"))[0], "paid")
 
     def test_card_pool_visit_wrapper_merges_type2_report_result(self):
         from modules.qq_tasks import card_tasks

@@ -249,6 +249,12 @@ def _seed_count(seeds, pid):
                if _int(s.get("pId")) == pid)
 
 
+def _ordinary_seed(seeds, flower_ids):
+    return next((s for s in seeds if _int(s.get("pId")) in flower_ids
+                 and _int(s.get("num")) > 0 and _int(s.get("bId")) > 0
+                 and s.get("cts") == [] and _int(s.get("score"), 0) <= 30), None)
+
+
 def _claim_free_flower(farm, flower_ids, seeds, singer, clock):
     """官方 buyType=0 免费分支，每日仅领一颗；SeedList 独立确认到账。"""
     shop = farm.request("/game_smanor.Api/ShopList",
@@ -261,16 +267,20 @@ def _claim_free_flower(farm, flower_ids, seeds, singer, clock):
     today = datetime.fromtimestamp(clock(), timezone(timedelta(hours=8))).strftime("%y%m%d")
     if not isinstance(round_value, str) or round_value != today:
         raise FarmError("免费乐迷花库存日期尚未确认，未领取")
-    item = next((i for i in items if i.get("name") == "乐迷花"
-                 and _int(i.get("oriId")) in flower_ids and _int(i.get("goodType")) == 1
-                 and _int(i.get("buyType")) == 0 and i.get("isKb") is False
-                 and _int(i.get("packId")) == 0 and _int(i.get("adId")) == 0
-                 and _int(i.get("adWatchCount")) == 0
-                 and _int(i.get("lNum")) == 1 and _int(i.get("num")) == 1
-                 and _int(i.get("dNum")) == 1 and _int(i.get("alBuyNum")) == 0
-                 and _int(i.get("id")) > 0), None)
+    free = [i for i in items if i.get("name") == "乐迷花"
+            and _int(i.get("oriId")) in flower_ids and _int(i.get("goodType")) == 1
+            and _int(i.get("buyType")) == 0 and i.get("isKb") is False
+            and _int(i.get("packId")) == 0 and _int(i.get("adId")) == 0
+            and _int(i.get("adWatchCount")) == 0 and _int(i.get("num")) == 1
+            and _int(i.get("dNum")) == 1 and _int(i.get("id")) > 0]
+    item = next((i for i in free if _int(i.get("lNum")) == 1
+                 and _int(i.get("alBuyNum")) == 0), None)
     if item is None:
-        return seeds, 0
+        if free and all(_int(i.get("lNum")) == 0 and _int(i.get("alBuyNum")) == 1 for i in free):
+            return seeds, 0, "今日免费种子已领完，暂无可种的普通乐迷花种子"
+        if not items:
+            return seeds, 0, "商店未返回种子，暂无可种的普通乐迷花种子"
+        return seeds, 0, "暂无可种的普通乐迷花种子，商店未确认可领的免费库存"
     _same_singer(farm, singer)
     tid = farm.request("/game_smanor.Api/Tid", {}).get("tid")
     if not isinstance(tid, str) or not tid or len(tid) > 512:
@@ -286,7 +296,7 @@ def _claim_free_flower(farm, flower_ids, seeds, singer, clock):
             raise FarmError("免费乐迷花已提交领取，库存尚未确认，未重复领取")
     except FarmError as exc:
         raise FarmError(str(exc), changed=True) from None
-    return after, 1
+    return after, 1, ""
 
 
 def _sign_in_page(page, clock):
@@ -337,28 +347,9 @@ def _sign_in_rewards(rows):
 
 
 def claim_free_daily_sign_in(farm, singer, *, clock=time.time):
-    """待实测排障的独立基础签到探针；未接入自动种收，不得重放未知写入。"""
-    _same_singer(farm, singer)
-    date, count, signed, day = _sign_in_page(
-        farm.request("/game_smanor.Api/SignInPage", {}), clock)
-    if signed:
-        return {"state": "already_signed", "rewards": []}
-    expected = _sign_in_rewards(day.get("rewardArr"))
-    # 已核对官方 GetSignInReward -> HttpSignIn({})，不附加广告或补签参数。
-    try:
-        result = farm.request("/game_smanor.Api/SignIn", {})
-        if (_int(result.get("signedCount")) != count + 1
-                or _sign_in_rewards(result.get("rewardArr")) != expected):
-            raise FarmError("农场基础签到已提交，返回奖励尚未确认，未重复签到")
-        after_date, after_count, after_signed, _ = _sign_in_page(
-            farm.request("/game_smanor.Api/SignInPage", {}), clock)
-        if after_date != date or not after_signed or after_count != count + 1:
-            raise FarmError("农场基础签到已提交，今日状态尚未确认，未重复签到")
-    except FarmError as exc:
-        raise FarmError(str(exc) + "；农场基础签到已提交，结果尚未完整确认，未重复签到",
-                        changed=True, farm_sign_in={"state": "unconfirmed", "rewards": []},
-                        error_source=exc.error_source, error_code=exc.error_code) from None
-    return {"state": "signed", "rewards": expected}
+    """只领取当天基础奖励，并核对实际道具、种子或金币的库存变化。"""
+    from .farm_signin import claim_daily
+    return claim_daily(farm, singer, clock)
 
 
 def _quest_reward_message(farm_quest):
@@ -374,7 +365,7 @@ def _quest_reward_message(farm_quest):
 
 
 def _result(planted, harvested, changed, claimed=0, sign_in=None, season_pass=None,
-            farm_quest=None):
+            farm_quest=None, stop_reason="", cleared=0):
     sign_in = sign_in or {"state": "not_checked", "rewards": []}
     season_pass = season_pass or {"state": "not_checked", "claimed_tiers": 0,
                                   "rewards": [], "changed": False, "verified": False}
@@ -391,14 +382,20 @@ def _result(planted, harvested, changed, claimed=0, sign_in=None, season_pass=No
         prefix += _quest_reward_message(farm_quest)
     elif farm_quest.get("state") == "failed":
         prefix += "农场免费任务领奖预检未通过，本次未领取；"
-    return {"ok": True, "planted": planted, "harvested": harvested,
-            "claimed": claimed, "changed": changed,
+    if cleared:
+        prefix += "已收获 1 株成熟普通作物腾地，果实已入库。"
+    progress = f"乐迷花免费领取 {claimed} 颗、实际种植 {planted} 朵、收获 {harvested} 朵"
+    if stop_reason:
+        progress = f"{progress}。{stop_reason}" if any((claimed, planted, harvested)) else stop_reason
+    return {"ok": True, "planted": planted, "harvested": harvested, "stop_reason": stop_reason,
+            "claimed": claimed, "changed": changed, "cleared": cleared,
             "farm_sign_in": sign_in, "season_pass": season_pass, "farm_quest": farm_quest,
-            "msg": prefix + f"乐迷花免费领取 {claimed} 颗、实际种植 {planted} 朵、收获 {harvested} 朵，等待勋章进度核对"}
+            "msg": prefix + progress}
 
 
 def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
-                  claim_season_rewards=False, claim_quest_rewards=False):
+                  claim_season_rewards=False, claim_quest_rewards=False,
+                  existing_only=False, can_continue=None, allow_harvest=False):
     """真实种收至多三朵，等待自然成熟；完成勋章仍须由调用方回读确认。"""
     need = min(3, max(0, _int(need, 0)))
     if not need:
@@ -428,10 +425,11 @@ def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
                 raise
             farm_quest = {"state": "failed", "claimed_tasks": 0, "rewards": [],
                           "changed": False, "verified": False}
-    planted = harvested = claimed = 0
+    planted = harvested = claimed = cleared = 0
     changed = bool((season_pass and season_pass.get("changed"))
                    or (farm_quest and farm_quest.get("changed")))
     claim_checked = False
+    stop_reason = ""
     try:
         for _ in range(need):
             lands = _rows(farm, "Lands", "lds")
@@ -441,24 +439,44 @@ def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
                        and _int(l.get("packId")) == 0 and _int(l.get("score"), 0) <= 30]
             land = min(flowers, key=lambda l: _int(l.get("endT"))) if flowers else None
             if land is None:
-                seeds = _rows(farm, "SeedList", "seeds")
-                seed = next((s for s in seeds if _int(s.get("pId")) in flower_ids
-                             and _int(s.get("num")) > 0 and _int(s.get("bId")) > 0
-                             and s.get("cts") == [] and _int(s.get("score"), 0) <= 30), None)
-                empty = next((l for l in lands if l.get("isUk") is True
-                              and l.get("lock") is False and _int(l.get("pId")) == 0
-                              and _int(l.get("seq")) > 0), None)
-                if seed is None and empty is not None and not claim_checked:
-                    claim_checked = True
-                    seeds, claimed = _claim_free_flower(farm, flower_ids, seeds, singer, clock)
-                    changed = changed or claimed > 0
-                    seed = next((s for s in seeds if _int(s.get("pId")) in flower_ids
-                                 and _int(s.get("num")) > 0 and _int(s.get("bId")) > 0
-                                 and s.get("cts") == [] and _int(s.get("score"), 0) <= 30), None)
-                if seed is None or empty is None:
+                usable = [l for l in lands if l.get("isUk") is True and l.get("lock") is False
+                          and _int(l.get("pT", 0)) == 0 and _int(l.get("seq")) > 0]
+                empty = next((l for l in usable if _int(l.get("pId")) == 0), None)
+                if not usable or (empty is None and existing_only):
+                    stop_reason = "没有可用空地，也没有可直接收获的普通乐迷花"
                     break
+                # 满地时也先确认种子。只在已经有可种的普通乐迷花时才考虑腾地。
+                seeds = _rows(farm, "SeedList", "seeds")
+                seed = _ordinary_seed(seeds, flower_ids)
+                if seed is None and existing_only:
+                    stop_reason = "尚无补充的普通乐迷花种子"
+                    break
+                if seed is None and not claim_checked:
+                    claim_checked = True
+                    seeds, claimed, stop_reason = _claim_free_flower(farm, flower_ids, seeds, singer, clock)
+                    changed = changed or claimed > 0
+                    seed = _ordinary_seed(seeds, flower_ids)
+                if seed is None:
+                    stop_reason = stop_reason or "已领每日免费种子，暂无更多可种的普通种子"
+                    break
+                if empty is None:
+                    if allow_harvest is not True or cleared:
+                        stop_reason = "没有可用空地，普通乐迷花种子已保留，未收取其他作物"
+                        break
+                    from .farm_plot import make_flower_plot
+                    empty, cleared, stop_reason = make_flower_plot(
+                        farm, singer, config, lands, clock=clock, can_continue=can_continue)
+                    changed = changed or bool(cleared)
+                    if empty is None:
+                        break
+                    seed = _ordinary_seed(_rows(farm, "SeedList", "seeds"), flower_ids)
+                    if seed is None:
+                        stop_reason = "普通乐迷花种子库存已变化，未继续种植"
+                        break
                 seq, pid = _int(empty["seq"]), _int(seed["pId"])
                 _same_singer(farm, singer)
+                if can_continue is not None and not can_continue():
+                    raise FarmError("自动复核已停止，未继续种植")
                 rd = int((clock() * 1000) % 10_000_000 + 1_000_000 * seq
                          + 10_000_000 * random.random())
                 changed = True
@@ -475,6 +493,7 @@ def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
                 raise FarmError("乐迷花生长状态不完整，未收获")
             remaining = _int(land["endT"]) - clock()
             if remaining > 90:
+                stop_reason = "乐迷花还需超过 90 秒自然成熟，本次未催熟"
                 break
             if remaining > 0:
                 # 等待真实生长，不调用催熟或修改时间/收获凭证。
@@ -483,6 +502,8 @@ def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
                     interval = min(30, wait)
                     sleep(interval)
                     wait -= interval
+                    if can_continue is not None and not can_continue():
+                        raise FarmError("自动复核已停止，待自然成熟后再收获")
             current = next((l for l in _rows(farm, "Lands", "lds")
                             if _int(l.get("seq")) == seq), {})
             if (current.get("lock") is not False or _int(current.get("pId")) != pid
@@ -493,6 +514,8 @@ def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
             tid = farm.request("/game_smanor.Api/Tid", {}).get("tid")
             if not isinstance(tid, str) or not tid or len(tid) > 512:
                 raise FarmError("未取得有效收获流水，未收获")
+            if can_continue is not None and not can_continue():
+                raise FarmError("自动复核已停止，未继续收获")
             changed = True
             result = farm.request("/game_smanor.Api/Harvest", {"seq": seq, "pId": pid,
                                   "guideId": 0, "tid": tid, "ver": 1})
@@ -503,14 +526,22 @@ def run_free_farm(farm, singer, need, *, clock=time.time, sleep=time.sleep,
             if _int(after.get("pId")) != 0:
                 raise FarmError("乐迷花收获已提交，地块尚未确认，未重复收获")
             harvested += 1
+        if (harvested or cleared) and claim_quest_rewards:
+            from modules.qq_tasks.farm_quests import claim_after_growth
+            farm_quest = claim_after_growth(farm, singer, farm_quest,
+                                            planted=planted, harvested=harvested + cleared)
     except FarmError as exc:
-        raise FarmError(_quest_reward_message(farm_quest) + str(exc),
-                        changed=changed or exc.changed, farm_quest=farm_quest) from None
+        progress = ("已收获 1 株成熟普通作物腾地，果实已入库。" if cleared else "")
+        if claimed:
+            progress += "已确认领取 1 颗免费乐迷花种子。"
+        raise FarmError(_quest_reward_message(farm_quest) + progress + str(exc),
+                        changed=changed or exc.changed, farm_quest=exc.farm_quest or farm_quest,
+                        error_source=exc.error_source, error_code=exc.error_code) from None
     return _result(planted, harvested, changed, claimed, season_pass=season_pass,
-                   farm_quest=farm_quest)
+                   farm_quest=farm_quest, stop_reason=stop_reason, cleared=cleared)
 
 
-def perform_free_farm(client, task):
+def perform_free_farm(client, task, *, allow_harvest=False):
     singer = parse_farm_target(task)
     need = max(0, _int(task.get("TotalTimes"), 0) - _int(task.get("AchievedTimes"), 0))
     if not need:
@@ -520,4 +551,16 @@ def perform_free_farm(client, task):
                       "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"))
     # 通行证首次实测档位已变已领，但道具库存未增加；保留独立排障入口，
     # 未确认到账前不在日常种收中再次尝试。
-    return run_free_farm(farm, singer, need, claim_quest_rewards=True)
+    return run_free_farm(farm, singer, need, claim_quest_rewards=True,
+                         allow_harvest=allow_harvest)
+
+
+def resume_free_flowers(client, task, can_continue):
+    """仅接续已有普通乐迷花的种收，不再领种、签到或领取农场奖励。"""
+    singer = parse_farm_target(task)
+    need = _int(task.get("TotalTimes"), 0) - _int(task.get("AchievedTimes"), 0)
+    if not 0 < need <= 3 or not can_continue():
+        return _result(0, 0, False)
+    from modules.qq_tasks.core import QQ_UA
+    return run_free_farm(FarmClient(client.cookie, QQ_UA), singer, need,
+                         existing_only=True, can_continue=can_continue)

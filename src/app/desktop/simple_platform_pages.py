@@ -257,6 +257,7 @@ class SimplePlatformPage(QWidget):
         start_row = QHBoxLayout()
         self.start_note = _label("使用当前登录账号执行默认免费任务。")
         start_row.addWidget(self.start_note, 1)
+        self.start_row = start_row
         self.start_button = _button("启动", self.start, start_row, "primary")
         start_card.box.addLayout(start_row)
         layout.addWidget(start_card)
@@ -753,7 +754,7 @@ class DouyinFansSimplePage(SimplePlatformPage):
 
     def __init__(self, api, parent=None):
         super().__init__(api, parent)
-        self.start_note.setText("使用当前登录账号执行抖音圈子签到与汽水音乐默认免费任务。")
+        self.start_note.setText("执行抖音圈子签到与汽水音乐免费任务。评论优先选没用过默认文案的歌，再按上次评论日期轮换，同日不重发。")
         self._known_provider = ""
         self._phase = ""
         self._checkin_text = ""

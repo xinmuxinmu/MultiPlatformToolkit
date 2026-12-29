@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 import gzip
 import hashlib
@@ -27,8 +28,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
+from app.file_io import replace_file
 from app.paths import DATA_ROOT
 
 VERSION = "1.6.0"
@@ -53,14 +56,16 @@ DEFAULT_MUSIC = {"cookie": "", "sign_enable": True, "medal_enable": True,
                  "medal_tasks_enable": True, "medal_task_types": None,
                  "medal_selected_ids": None, "card_pool_enable": True,
                  "moneytree_enable": True,
+                 "farm_rewards_enable": True, "farm_harvest_enable": False,
+                 "http_only": True,
+                 "miner_browser_enable": False,
                  "auto_all_free": True, "card_draw_enable": False,
                  "lottery_enable": True, "family_enable": True, "family_id": "",
                  "redpack_enable": True,
-                 "schedule_enabled": False, "schedule_time": "09:30"}
+                 "schedule_enabled": False, "schedule_time": "09:30",
+                 "schedule_followup": True}
 
-# 与官方勋章 H5 的跳转逻辑一致：明确声明 NeedReportCondition 的浏览任务
-# 先真实访问再上报。2026-12-22 用户要求移除早期“不能空动作上报”的约束，
-# 以下非付费动作类型也直接尝试官方 CgiReportCondition，并以服务端回读为准。
+# 浏览任务先实际访问。需要客户端完成或核实资格的任务只回读进度。
 REPORT_TASK_TYPES = ("page_browsed", "homepage_browsed", "comm_jump",
                      "jump_external_app_singer")
 SHARE_TASK_TYPES = ("share_song", "share_medal")
@@ -77,12 +82,16 @@ REPORT_ONLY_TASK_TYPES = (
 # 勋章详情页其余入口的单条任务：GetTaskInfo 用 From 区分入口。
 # From=12 是“好礼n选1-二次激励”，此前漏接。
 EXTRA_TASK_FROMS = (1, 2, 3, 5, 6, 7, 12)
-# 使用 MedalExtraTaskSrv / ExtraReportCondition 的额外任务。
+# 独立任务入口还需要实际下载、资格或视频完成回调。
 EXTRA_API_TASK_TYPES = (
     "watch_ad_pick_one_reward",
     "extra_download_watch_ads", "extra_download_active_user",
     "extra_download_new_user",
 )
+CLIENT_VIDEO_TYPES = frozenset({"watch_ads_new", "watch_ads_blind_box_singer",
+                                "second_click_ads_singer", "npickone_task_extra_watch_ad",
+                                "blind_task_extra_watch_ad", "extra_download_watch_ads",
+                                "watch_ad_pick_one_reward"})
 # 单次执行里每个「直接上报」类任务最多上报几次，以及两次上报之间的间隔。
 REPORT_MAX_ROUNDS = 20
 SHARE_REPORT_INTERVAL = 1.6
@@ -119,7 +128,7 @@ def _save(path: Path, cfg: dict):
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
-        tmp.replace(path)
+        replace_file(tmp, path)
 
 def load_music() -> dict:
     data = _load(MUSIC_CONFIG, DEFAULT_MUSIC)
@@ -130,15 +139,16 @@ def load_music() -> dict:
         data["cookie"] = cookie_accounts.get_credentials("qq_music", account_id).get("cookie", "")
     return data
 
-def save_music(cfg: dict):
+def save_music(cfg: dict, *, update_credentials: bool = True):
     data = {k: cfg.get(k, v) for k, v in DEFAULT_MUSIC.items()}
     if not isinstance(data["cookie"], str):
         raise ValueError("Cookie 必须是文本")
     data["cookie"] = norm_cookie(data["cookie"])
     for key in ("sign_enable", "medal_enable", "medal_tasks_enable", "card_pool_enable",
-                "moneytree_enable",
+                "moneytree_enable", "farm_rewards_enable", "farm_harvest_enable",
+                "http_only", "miner_browser_enable",
                 "auto_all_free", "card_draw_enable", "lottery_enable", "family_enable",
-                "redpack_enable", "schedule_enabled"):
+                "redpack_enable", "schedule_enabled", "schedule_followup"):
         if not isinstance(data[key], bool):
             raise ValueError(f"{key} 必须是布尔值")
     if not isinstance(data["family_id"], str):
@@ -152,6 +162,11 @@ def save_music(cfg: dict):
             data[key] = list(dict.fromkeys(str(x).strip() for x in data[key] if str(x).strip()))
     from modules.qq_tasks import scheduler
     scheduler.validate_config(data)
+    if not update_credentials:
+        # 只改定时时保留原配置中的旧值，不把账号中心的当前登录态写回此文件。
+        data["cookie"] = _load(MUSIC_CONFIG, DEFAULT_MUSIC)["cookie"]
+        _save(MUSIC_CONFIG, data)
+        return
     _save(MUSIC_CONFIG, data)
     from modules.account_center import cookies as cookie_accounts
     if data["cookie"] or cookie_accounts.active_account_id("qq_music"):
@@ -288,6 +303,7 @@ def _flatten_tasks(data: dict) -> list[dict]:
 
 class MusicClient:
     def __init__(self, cookie: str):
+        self.allow_farm_harvest = False
         self.cookie = norm_cookie(cookie)
         ck = parse_cookie(self.cookie)
         self.uin = _uin_of(ck)
@@ -408,15 +424,6 @@ class MusicClient:
         """
         return self.report_task(medal_id, task)
 
-    def report_extra_task(self, medal_id: str, task: dict) -> tuple[bool, int]:
-        """MedalExtraTaskSrv 入口任务的条件上报（限时惊喜、好礼N选1）。"""
-        code, _ = self._medal_call(
-            "music.medalHall.MedalExtraTaskSrv", "ExtraReportCondition",
-            {"TaskType": str(task.get("TaskType") or ""),
-             "MedalID": str(medal_id),
-             "Token": ""})
-        return code == 0, code
-
     def extra_tasks(self, medal_id: str) -> list[dict]:
         """勋章详情页其它入口的单条任务（抽奖球、二次激励、盲盒、N选1 等）。
 
@@ -511,8 +518,13 @@ class MusicClient:
     def grow_free_fan_flowers(self, task: dict) -> dict:
         from modules.qq_tasks.farm_actions import FarmError, perform_free_farm
         try:
-            return perform_free_farm(self, task)
+            result = perform_free_farm(self, task, allow_harvest=self.allow_farm_harvest)
+            if result.get("cleared"):
+                self.allow_farm_harvest = False
+            return result
         except FarmError as exc:
+            if exc.changed:
+                self.allow_farm_harvest = False
             raise QQError(str(exc)) from None
 
     def praise_rank(self, medal_id: str, need: int) -> tuple[int, int]:
@@ -673,6 +685,16 @@ class MusicClient:
         except FlipGameError as exc:
             raise QQError(str(exc)) from None
 
+    def miner_challenge(self, pool_id: str) -> dict:
+        """在独立官方网页使用一次免费体力，核对余额并关闭网页。"""
+        from modules.qq_tasks.miner_game import MinerGameError, play_free_miner_game
+        try:
+            return play_free_miner_game(self, pool_id)
+        except MinerGameError as exc:
+            error = QQError(str(exc))
+            error.changed, error.readback = exc.changed, exc.readback
+            raise error from None
+
     def _act_call(self, method: str, param: dict):
         payload = {
             "comm": {**self._comm(), "ct": 23, "cv": 0, "mesh_devops": "DevopsBase"},
@@ -727,6 +749,33 @@ class MusicClient:
         return True, "签到成功" + (f"（{'，'.join(tail)}）" if tail else "")
 
 # ---------------------------------------------------------------- 乐迷勋章
+
+def selected_medal_progress(config: dict) -> dict:
+    """只回读所选歌手的主清单，不改写运行记录或返回任务凭据、跳转地址。"""
+    ids = config.get("medal_selected_ids")
+    wanted = None if ids is None else {str(x) for x in ids} if isinstance(ids, list) else set()
+    if wanted is not None and not wanted:
+        raise QQError("尚未选择要核对的歌手")
+    client = MusicClient(config["cookie"])
+    rows = []
+    for medal in client.medals():
+        mid = str(medal["id"])
+        if wanted is not None and mid not in wanted:
+            continue
+        row = {"name": medal.get("name") or "乐迷勋章"}
+        try:
+            views = [_task_view(t, allow_card_draw=config.get("card_draw_enable") is True)
+                     for t in client.task_list(mid)]
+            row.update(task_total=len(views), task_done=sum(v["done"] for v in views),
+                       tasks=[{k: v[k] for k in ("name", "finish", "need", "done", "capability")}
+                              for v in views])
+        except QQError as exc:
+            row["task_error"] = str(exc)
+        rows.append(row)
+    if not rows:
+        raise QQError("当前账号未找到所选勋章，请核对账号和歌手选择")
+    return {"ok": True, "medals": rows, "at": int(time.time())}
+
 
 def refresh_medals(cookie: str) -> dict:
     """只读拉取账号全部乐迷勋章的今日签到状态。"""
@@ -818,26 +867,40 @@ def _linkless_browsed(task: dict) -> bool:
     return scheme in ("qqmusic", "qqmusiclite")
 
 
+def _client_requirement(typ: str) -> str:
+    if typ in ("extra_download_active_user", "extra_download_new_user"):
+        return "请在 QQ 音乐限时惊喜任务中核对新老用户资格及活动条件"
+    if typ in CLIENT_VIDEO_TYPES or typ.startswith("second_click_ads"):
+        return "免费广告任务，当前 HTTP 执行器尚不能完成观看视频和奖励验证"
+    if "listen" in typ or typ.startswith("song_listening"):
+        return "请在 QQ 音乐客户端完整收听对应歌手的歌曲"
+    if typ.startswith("mp_reward_light"):
+        return "免费歌曲推广任务，当前 HTTP 执行器尚未接入对应广告播放和奖励验证"
+    if typ == "ai_sing_singer":
+        return "请在 QQ 音乐核实免费制作资格并完成演唱应援，程序不上传或发布作品"
+    return ""
+
+
 def _attempt_report_only(task: dict) -> bool:
     typ = str(task.get("TaskType") or "").strip()
+    if _client_requirement(typ):
+        return False
     return bool(
         typ in SHARE_TASK_TYPES or typ in REPORT_ONLY_TASK_TYPES
         or (typ == "page_browsed" and not _task_url(task) and _linkless_browsed(task))
-        or typ.startswith("mp_reward_light")
-        or "watch_ad" in typ or typ.startswith("second_click_ads")
-        or "listen" in typ or typ.startswith("song_listening")
-        or "share" in typ or typ == "calendar_reminder"
-        or typ == "ai_sing_singer")
+        or "share" in typ or typ == "calendar_reminder")
 
 
 def _report_rejection(task: dict, code) -> str:
     message = f"上报被拒绝（code={code}）"
-    if code not in (20555, 10014):
+    typ = str(task.get("TaskType") or "").strip()
+    if code not in (20555, 10014) and not (code == 10000 and typ in EXTRA_API_TASK_TYPES):
         return message
     # 错误码本身不能证明具体缺少哪项条件；按任务类型提供官方处理入口，
     # 不把拒绝误报成网络故障，也不承诺重复上报可以完成任务。
-    typ = str(task.get("TaskType") or "").strip()
-    if "watch_ad" in typ or typ.startswith("second_click_ads"):
+    if typ in ("extra_download_active_user", "extra_download_new_user"):
+        hint = "请在QQ音乐限时惊喜任务中核对新老用户资格及活动条件"
+    elif "watch_ad" in typ or typ.startswith("second_click_ads"):
         hint = "请在QQ音乐官方入口完整观看对应视频并确认奖励后刷新"
     elif "listen" in typ or typ.startswith("song_listening"):
         hint = "请在QQ音乐官方客户端完成对应歌曲收听后刷新"
@@ -876,26 +939,17 @@ def _task_capability(task: dict, *, allow_card_draw: bool = False) -> tuple[str,
         return "unavailable", "服务端暂未开放此任务，请查看官方页面的前置条件"
     if typ == "sign_in":
         return "auto", "由每日勋章签到处理"
+    requirement = _client_requirement(typ)
+    if requirement:
+        return "manual", requirement
     if typ == "medal_praised_singer":
         return "auto", "对排行榜中尚未点赞的乐迷实际点赞"
     if typ == "medal_card_draw_card":
         if allow_card_draw and _pool_id(task):
             return "auto", "仅普通卡池使用1次已有抽卡次数；付费卡池或余额不明时跳过"
         return "manual", "需开启“允许使用已有普通抽卡次数”，每任务最多1次，不自动购买"
-    if typ in SHARE_TASK_TYPES or typ in REPORT_ONLY_TASK_TYPES:
-        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
-    if typ == "page_browsed" and not _task_url(task) and _linkless_browsed(task):
-        return "auto", "无网页入口或仅客户端唤醒链接，尝试官方条件上报，以服务端回读为准"
-    if typ.startswith("mp_reward_light"):
-        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
-    if "watch_ad" in typ or typ.startswith("second_click_ads"):
-        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
-    if "listen" in typ or typ.startswith("song_listening"):
-        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
-    if "share" in typ or typ == "calendar_reminder":
-        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
-    if typ == "ai_sing_singer":
-        return "auto", "已移除早期限制，尝试官方条件上报，以服务端回读为准"
+    if _attempt_report_only(task):
+        return "auto", "尝试提交任务条件，以官方进度为准。未计入时请在 QQ 音乐完成对应操作后核对"
     if typ == "set_medal_role_ai_player_singer":
         from modules.qq_tasks.free_actions import ActionError, parse_companion_target
         try:
@@ -960,13 +1014,15 @@ def _task_view(task: dict, *, verified: bool = True, allow_card_draw: bool = Fal
                 finish, need = played, total
     return {
         "id": _task_identity(task),
-        "name": str(task.get("Title") or task.get("TaskName") or typ or "未命名任务"),
+        "name": _task_title(task) or "未命名任务",
         "type": typ,
         "finish": finish,
         "need": need,
         "done": _task_done(task),
         "auto": capability == "auto",
         "capability": capability,
+        "free": capability != "paid",
+        "client_required": capability == "manual" and bool(_client_requirement(typ)),
         "reason": reason,
         "url": _task_url(task),
         "verified": verified,
@@ -978,6 +1034,83 @@ def _selected_task_types(selected) -> set[str] | None:
     return {str(x).strip() for x in selected if str(x or "").strip()}
 
 
+def _free_pending_summary(main, extra, picked):
+    """Keep every selected unpaid task visible, independently of executor support.
+
+    Extra task identifiers, URLs and reporting proofs stay inside the worker.
+    These safe rows describe remaining work and never imply an action occurred.
+    """
+    def pending(rows):
+        return [{key: row[key] for key in ("name", "type", "finish", "need",
+                                           "client_required", "reason", "verified")}
+                for row in rows if not row["done"] and row["free"]
+                and row["type"] != "sign_in"
+                and (picked is None or row["type"] in picked)]
+
+    main_rows, extra_rows = pending(main), pending(extra)
+    return {"main": main_rows, "extra": extra_rows,
+            "total": len(main_rows) + len(extra_rows),
+            "client_required": sum(row["client_required"] for row in main_rows + extra_rows)}
+
+
+def _task_title(task: dict) -> str:
+    typ = str(task.get("TaskType") or "").strip()
+    fallback = {"extra_download_active_user": "限时惊喜 · 活跃用户任务",
+                "extra_download_new_user": "限时惊喜 · 新用户任务"}
+    title = str(task.get("Title") or task.get("TaskName") or typ)
+    return fallback.get(typ, typ) if title == typ else title
+
+
+def _eligible_visit(task: dict) -> bool:
+    """补做只限能实际访问的免费网页，不追加抽卡、游戏或仅上报的动作。"""
+    return (task.get("TaskType") in REPORT_TASK_TYPES and bool(_task_url(task))
+            and _enabled(task.get("NeedReportCondition"))
+            and _task_capability(task)[0] == "auto")
+
+
+def _run_medal_action(client, medal_id, task, need, read_tasks, *, allow_card_draw):
+    typ = str(task.get("TaskType") or "").strip()
+    if typ == "medal_praised_singer":
+        got, _bad = client.praise_rank(medal_id, min(need, 20))
+        if got < min(need, 20):
+            raise QQError(f"本次点赞 {got}/{need}，可能没有可点赞对象")
+        return None
+    if typ == "set_medal_role_ai_player_singer":
+        return client.set_free_companion(task)
+    if typ == "medal_card_draw_card":
+        return client.draw_card(_pool_id(task), allow_existing_chances=allow_card_draw)
+    if typ == "farm_game_plant_fan_flower":
+        return client.grow_free_fan_flowers(task)
+    if "game" in typ or "farm" in typ or typ in ("play_bounce", "play_guess"):
+        return client.play_http_game(task)
+
+    # 每一步都使用同一任务最新的入口和参数。回读未增长时不重复提交。
+    identity = _task_identity(task)
+    report_only = _attempt_report_only(task)
+    rounds = min(need, REPORT_MAX_ROUNDS)
+    for sent in range(1, rounds + 1):
+        if not report_only:
+            client.visit_task(task)
+        reporter = client.report_share if "share" in typ else client.report_task
+        ok, code = reporter(medal_id, task)
+        if not ok:
+            raise QQError(_report_rejection(task, code))
+        if sent == rounds:
+            break
+        time.sleep(1.0)
+        current = read_tasks().get(identity)
+        if (current is None or _task_done(current)
+                or str(current.get("TaskType") or "").strip() != typ
+                or _task_capability(current, allow_card_draw=allow_card_draw)[0] != "auto"
+                or _attempt_report_only(current) != report_only
+                or _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes"))):
+            break
+        task = current
+    if report_only:
+        return {"msg": f"条件上报 {sent} 次"}
+    return None
+
+
 def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
                          allow_card_draw: bool = False) -> dict:
     """执行真实动作并以服务端回读为准；写请求不盲目重试。"""
@@ -986,104 +1119,98 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
     except QQError:
         time.sleep(1.0)
         tasks = client.task_list(medal_id)
-    before = {_task_identity(t): _task_done(t) for t in tasks}
-    last_confirmed_tasks = tasks
+    initial = {_task_identity(t): t for t in tasks}
+    latest = initial
+    seen = set(initial)
+    paused_farms = {}
     picked = _selected_task_types(selected)
-    fail = 0
-    failures, manual, paid, unavailable, attempted = {}, [], [], [], set()
-    action_messages = []
+    failures, extra_failures, actions = {}, {}, {}
+    manual, paid, unavailable = [], [], []
+    attempted = {}
+    extra_messages = []
     card_pools = {_pool_id(t) for t in tasks if _pool_id(t)}
-    for task in tasks:
-        if _task_done(task):
-            continue
-        typ = str(task.get("TaskType") or "").strip()
-        if typ == "sign_in" or (picked is not None and typ not in picked):
-            continue
-        capability, reason = _task_capability(task, allow_card_draw=allow_card_draw)
-        title = str(task.get("Title") or task.get("TaskName") or typ)
-        if capability != "auto":
-            row = f"{title}（{reason}）"
-            if capability == "paid":
-                paid.append(row)
-            elif capability == "unavailable":
-                unavailable.append(row)
-            else:
-                manual.append(row)
-            continue
-        need = max(0, _number(task.get("TotalTimes"), 1)
-                   - _number(task.get("AchievedTimes")))
-        if not need:
-            continue
-        try:
-            attempted.add(_task_identity(task))
-            action = None
-            if typ == "medal_praised_singer":
-                got, _bad = client.praise_rank(medal_id, min(need, 20))
-                if got < min(need, 20):
-                    raise QQError(f"本次点赞 {got}/{need}，可能没有可点赞对象")
-            elif typ == "set_medal_role_ai_player_singer":
-                client.set_free_companion(task)
-            elif typ == "medal_card_draw_card":
-                client.draw_card(_pool_id(task), allow_existing_chances=allow_card_draw)
-            elif typ == "farm_game_plant_fan_flower":
-                action = client.grow_free_fan_flowers(task)
-            elif "game" in typ or "farm" in typ or typ in ("play_bounce", "play_guess"):
-                action = client.play_http_game(task)
-            else:
-                # 每次拿新 TaskID / ExtInfoStr；阶梯式任务完成一次后参数可能变化。
-                current = task
-                report_only = _attempt_report_only(task)
-                sent = 0
-                for n in range(min(need, 20)):
-                    if not report_only:
-                        client.visit_task(current)
-                    if typ in SHARE_TASK_TYPES or "share" in typ:
-                        ok, code = client.report_share(medal_id, current)
-                    else:
-                        ok, code = client.report_task(medal_id, current)
-                    if not ok:
-                        raise QQError(_report_rejection(current, code))
-                    sent += 1
-                    if n + 1 < min(need, 20):
-                        time.sleep(1.0)
-                        refreshed = client.task_list(medal_id)
-                        last_confirmed_tasks = refreshed
-                        current = next((t for t in refreshed
-                                        if _task_identity(t) == _task_identity(task)), None)
-                        if current is None or _task_done(current):
-                            break
-                        # 新阶梯的能力/类型可能已变化，不能沿用上一阶梯的可执行判断。
-                        if (str(current.get("TaskType") or "").strip() != typ
-                                or _task_capability(current, allow_card_draw=allow_card_draw)[0] != "auto"):
-                            break
-                        # 没有确认进度增长时不重复提交同一条件。
-                        if _number(current.get("AchievedTimes")) <= _number(task.get("AchievedTimes")):
-                            break
-                        task = current
-                if report_only and sent:
-                    action = {"msg": f"条件上报 {sent} 次，以服务端回读为准"}
-            if isinstance(action, dict):
-                message = action.get("msg") or action.get("message")
-                if isinstance(message, str) and message:
-                    action_messages.append(f"{title}：{message}")
-        except QQError as exc:
-            failures[_task_identity(task)] = f"{title}（{exc}）"
 
-    # 详情页其它入口的单条任务（如「看视频赠抽奖球」）：不在 GetTaskList 里，
-    # 需要按 From 单独读；它们同样可能「服务端只按客户端声明计数」。
+    def read_tasks():
+        nonlocal latest
+        latest = {_task_identity(t): t for t in client.task_list(medal_id)}
+        seen.update(latest)
+        return latest
+
+    def verify_tasks():
+        try:
+            read_tasks()
+        except QQError:
+            time.sleep(1.0)
+            try:
+                read_tasks()
+            except QQError as exc:
+                return str(exc)  # 保留上一次已确认进度，不补造完成状态。
+        return ""
+
+    def run_main(rows, *, followup=False):
+        for identity, original in rows.items():
+            # 此前的阶梯回读可能已完成、撤下或改变了后续任务。
+            task = latest.get(identity)
+            if (task is None or identity in attempted or _task_done(original) or _task_done(task)
+                    or original.get("TaskType") != task.get("TaskType")):
+                continue
+            typ = str(task.get("TaskType") or "").strip()
+            if typ == "sign_in" or (picked is not None and typ not in picked):
+                continue
+            if task is not original and _task_capability(original, allow_card_draw=allow_card_draw)[0] != "auto":
+                continue
+            if followup and not _eligible_visit(task):
+                continue
+            if _task_capability(task, allow_card_draw=allow_card_draw)[0] != "auto":
+                continue
+            need = _number(task.get("TotalTimes"), 1) - _number(task.get("AchievedTimes"))
+            if need <= 0:
+                continue
+            attempted[identity] = task
+            title = _task_title(task)
+            try:
+                action = _run_medal_action(client, medal_id, task, need, read_tasks,
+                                           allow_card_draw=allow_card_draw)
+                if isinstance(action, dict):
+                    if (typ == "farm_game_plant_fan_flower" and action.get("ok") is True
+                            and action.get("stop_reason") and task.get("TaskID")
+                            and type(action.get("harvested")) is int and action["harvested"] >= 0):
+                        # 只在已收获的花全部计入勋章后，才允许下一轮使用新库存。
+                        paused_farms[identity] = _number(task.get("AchievedTimes")) + action["harvested"]
+                    message = action.get("msg") or action.get("message")
+                    if isinstance(message, str) and message:
+                        actions[identity] = message
+            except QQError as exc:
+                failures[identity] = f"{title}（{exc}）"
+
+    run_main(initial)
+
+    # 额外入口和主清单有时会返回同一任务，不重复提交或把额外奖励算入主清单。
     extra_auto = 0
     try:
-        extra_rows = list(client.extra_tasks(medal_id))
-    except Exception:  # noqa: BLE001 - 测试替身或接口异常都不能中断主流程
+        extra_rows = list(client.extra_tasks(medal_id)) if picked is None or picked else []
+    except (QQError, AttributeError, TypeError):
         extra_rows = []
-    for task in extra_rows:
+    extra_titles = Counter(_task_title(t) for t in extra_rows)
+    main_ids = set(initial) | set(latest)
+    extra_ids = set()
+    extra_views = {}
+    for index, task in enumerate(extra_rows, 1):
+        identity = _task_identity(task)
+        if identity in main_ids or identity in extra_ids:
+            continue
+        extra_ids.add(identity)
         typ = str(task.get("TaskType") or "").strip()
-        if typ not in REPORT_ONLY_TASK_TYPES or _task_done(task):
+        if _task_done(task):
             continue
         if picked is not None and typ not in picked:
             continue
+        extra_views[identity] = _task_view(task, allow_card_draw=allow_card_draw)
         capability, reason = _task_capability(task, allow_card_draw=allow_card_draw)
-        title = str(task.get("Title") or task.get("TaskName") or typ)
+        title = _task_title(task)
+        if extra_titles[title] > 1:
+            # 同名的二次激励可能是不同任务。只显示本轮序号，避免输出凭据。
+            title += f"（额外入口 {index}）"
         if capability != "auto":
             row = f"{title}（{reason}）"
             if capability == "paid":
@@ -1093,23 +1220,49 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
             else:
                 manual.append(row)
             continue
+        if typ not in REPORT_ONLY_TASK_TYPES:
+            # Use the same verified page-visit flow for declared extra browse tasks.
+            # Other extra actions stay visible until their own flow is supported.
+            if not task.get("TaskID") or not _eligible_visit(task):
+                reason = "此额外任务尚无可验证的 HTTP 执行流程"
+                extra_views[identity].update(auto=False, capability="manual", reason=reason)
+                manual.append(f"{title}（{reason}）")
+                continue
+            try:
+                def read_extra():
+                    return {_task_identity(row): row for row in client.extra_tasks(medal_id)}
+
+                need = max(0, _number(task.get("TotalTimes"), 1)
+                           - _number(task.get("AchievedTimes")))
+                if not need:
+                    continue
+                _run_medal_action(client, medal_id, task, need, read_extra,
+                                  allow_card_draw=allow_card_draw)
+                current = read_extra().get(identity)
+                if current is None or current.get("TaskType") != typ:
+                    raise QQError("额外浏览任务回读发生变化，未确认完成")
+                extra_views[identity] = _task_view(current, allow_card_draw=allow_card_draw)
+                if _task_done(current):
+                    extra_auto += 1
+                    extra_messages.append(f"{title}已实际访问并由服务端确认完成")
+                else:
+                    extra_messages.append(f"{title}已实际访问，服务端进度 "
+                                          f"{_number(current.get('AchievedTimes'))}/"
+                                          f"{_number(current.get('TotalTimes'))}")
+            except QQError as exc:
+                extra_views[identity]["verified"] = False
+                extra_failures[identity] = f"{title}（{exc}）"
+            continue
         need = max(0, _number(task.get("TotalTimes"), 1)
                    - _number(task.get("AchievedTimes")))
         if not need:
             continue
-        attempted.add(_task_identity(task))
         sent = 0
         original = task
         try:
             rounds = min(need, REPORT_MAX_ROUNDS)
             for n in range(rounds):
-                if typ in EXTRA_API_TASK_TYPES:
-                    reporter = getattr(client, "report_extra_task", None)
-                    if not callable(reporter):
-                        raise QQError("客户端缺少额外任务上报入口")
-                    ok, code = reporter(medal_id, task)
-                else:
-                    ok, code = client.report_share(medal_id, task)
+                ok, code = client.report_share(medal_id, task)
                 if not ok:
                     if not sent:
                         raise QQError(_report_rejection(task, code))
@@ -1132,58 +1285,121 @@ def complete_medal_tasks(client: MusicClient, medal_id: str, selected=None, *,
             refreshed = list(client.extra_tasks(medal_id))
             verified = next((t for t in refreshed
                              if _task_identity(t) == _task_identity(original)), None)
-            if verified is not None and _task_done(verified):
+            if verified is None or verified.get("TaskType") != original.get("TaskType"):
+                raise QQError("额外任务已变化，未确认完成")
+            extra_views[identity] = _task_view(verified, allow_card_draw=allow_card_draw)
+            if _task_done(verified):
                 extra_auto += 1
-                action_messages.append(f"{title}：已上报 {sent} 次，服务端已确认完成")
-            elif (verified is not None
-                  and _number(verified.get("AchievedTimes"))
-                  > _number(original.get("AchievedTimes"))):
-                action_messages.append(
+                extra_messages.append(f"{title}：已上报 {sent} 次，服务端已确认完成")
+            elif _number(verified.get("AchievedTimes")) > _number(original.get("AchievedTimes")):
+                extra_messages.append(
                     f"{title}：已上报 {sent} 次，当前进度 "
                     f"{_number(verified.get('AchievedTimes'))}/"
                     f"{_number(verified.get('TotalTimes'))}")
             else:
                 raise QQError("上报未被服务端计入任务进度")
         except QQError as exc:
-            failures[_task_identity(task)] = f"{title}（{exc}）"
+            extra_views[identity]["verified"] = False
+            extra_failures[identity] = f"{title}（{exc}）"
 
-    verify_error = ""
-    try:
-        after = client.task_list(medal_id)
-    except QQError:
-        time.sleep(1.0)
-        try:
-            after = client.task_list(medal_id)
-        except QQError as exc:
-            verify_error = str(exc)
-            after = last_confirmed_tasks  # 保留上次确认进度，绝不能补造 Status=2。
-    views = [_task_view(t, verified=not bool(verify_error), allow_card_draw=allow_card_draw)
-             for t in after]
+    verify_error = verify_tasks()
+    followup_count = 0
     if not verify_error:
-        for task in after:
-            if _task_done(task):
-                failures.pop(_task_identity(task), None)
-    failed = list(failures.values())
-    fail = len(failed)
-    auto_done = sum(1 for t in after if _task_identity(t) in attempted
-                    and not before.get(_task_identity(t), False) and _task_done(t)) if not verify_error else 0
-    selected_views = [v for v in views if v["type"] != "sign_in"
-                      and (picked is None or v["type"] in picked)]
-    pending = [v["name"] for v in views if v["id"] in attempted and not v["done"]]
+        # 一轮回读后可能新出现网页任务，或原先灰色的按钮已开放。只补一轮，
+        # 只处理有稳定 ID、从未尝试过的免费浏览，不重放失败或未确认的动作。
+        unlocked = {key: row for key, row in latest.items()
+                    if row.get("TaskID") and key not in attempted and key not in extra_ids
+                    and (key not in initial or (
+                        not _task_done(initial[key])
+                        and initial[key].get("TaskType") == row.get("TaskType")
+                        and _task_capability(initial[key])[0] == "unavailable"))
+                    and _eligible_visit(row)}
+        previous = len(attempted)
+        run_main(unlocked, followup=True)
+        followup_count = len(attempted) - previous
+        if followup_count:
+            verify_error = verify_tasks()
+    views = [_task_view(t, verified=not bool(verify_error), allow_card_draw=allow_card_draw)
+             for t in latest.values()]
+    auto_done = 0
+    pending, pending_log, remaining, action_messages = [], [], [], []
+    buckets = {"manual": manual, "paid": paid, "unavailable": unavailable}
+    unmatched = set()
+    blocked_visits = []
+    for key, original in attempted.items():
+        current = latest.get(key)
+        if current is None or current.get("TaskType") != original.get("TaskType"):
+            unmatched.add(key)
+            if key not in failures:
+                pending.append(_task_title(original))
+                details = f"{actions[key]}。" if key in actions else ""
+                pending_log.append(f"{_task_title(original)}（{details}回读时任务已变化，未确认完成）")
+    for view in views:
+        key = view["id"]
+        if key in unmatched:
+            continue
+        if key in actions:
+            view["action_message"] = actions[key]
+            message = f"{view['name']}：{actions[key]}"
+            if view["verified"] and view["need"] > 1:
+                message += f"。勋章进度 {view['finish']}/{view['need']}"
+            elif view["verified"] and _attempt_report_only(attempted[key]):
+                message += "，勋章已完成" if view["done"] else "，勋章尚未完成"
+            action_messages.append(message)
+        if view["done"]:
+            if key in attempted and not verify_error:
+                failures.pop(key, None)
+                auto_done += 1
+                view["run_status"] = "completed"
+            continue
+        if key in attempted:
+            # pending 保留原 API 的“尝试后未完成”口径，日志只补尚无单独说明的项目。
+            pending.append(view["name"])
+            if key in failures:
+                view["run_status"] = "failed"
+                view["reason"] = failures[key]
+            else:
+                view["run_status"] = "pending"
+                if (key in paused_farms and view["verified"] and view["auto"]
+                        and view["finish"] >= paused_farms[key]
+                        and view["need"] == _number(attempted[key].get("TotalTimes"))
+                        and view["url"] == _task_url(attempted[key])):
+                    view["waiting_for_flowers"] = True
+                if key in actions:
+                    view["reason"] = actions[key]
+                else:
+                    pending_log.append(view["name"])
+            continue
+        if view["type"] == "sign_in" or (picked is not None and view["type"] not in picked):
+            continue
+        if view["auto"]:
+            remaining.append(view["name"])
+        else:
+            if (view["capability"] == "unavailable" and view["type"] in REPORT_TASK_TYPES
+                    and latest[key].get("TaskID") and key not in extra_ids
+                    and (key not in initial or (
+                        not _task_done(initial[key]) and initial[key].get("TaskType") == view["type"]
+                        and _task_capability(initial[key])[0] == "unavailable"))):
+                blocked_visits.append(key)
+            buckets[view["capability"]].append(f"{view['name']}（{view['reason']}）")
+    failed = [*failures.values(), *extra_failures.values()]
     unfinished = sum(1 for v in views if not v["done"])
-    # “跳过”只统计本次没有实际尝试的未完成任务。已执行但尚未被任务列表
-    # 确认的项目属于 pending，不能再重复算作跳过。
     skipped = sum(1 for v in views if not v["done"] and v["id"] not in attempted
                   and v["type"] != "sign_in")
     return {
         "total": len(views), "done": sum(1 for v in views if v["done"]),
-        "auto": auto_done + extra_auto, "fail": fail,
+        "auto": auto_done + extra_auto, "fail": len(failed),
+        "extra_auto": extra_auto, "extra_fail": len(extra_failures),
+        "followup_count": followup_count,
+        "seen_task_ids": sorted((seen | extra_ids) - latest.keys()),
+        "blocked_visit_ids": blocked_visits,
         "skipped": skipped, "unfinished": unfinished,
         "unselected": sum(1 for v in views if not v["done"] and v["type"] != "sign_in"
                           and picked is not None and v["type"] not in picked),
-        "remaining": [v["name"] for v in selected_views if not v["done"] and v["auto"]],
-        "manual": manual, "paid": paid, "unavailable": unavailable,
-        "failed": failed, "pending": pending, "action_messages": action_messages,
+        "remaining": remaining, "manual": manual, "paid": paid, "unavailable": unavailable,
+        "failed": failed, "pending": pending, "pending_log": pending_log,
+        "action_messages": action_messages + extra_messages,
+        "free_pending": _free_pending_summary(views, extra_views.values(), picked),
         "verify_error": verify_error, "tasks": views, "card_pools": sorted(card_pools),
     }
 
@@ -1197,6 +1413,7 @@ class Task:
         self.running = False
         self.done = False
         self.summary = {}
+        self.run_id = ""
 
     def log(self, level, msg):
         with self.lock:
@@ -1205,25 +1422,38 @@ class Task:
                               "t": time.strftime("%H:%M:%S")})
 
     def start(self):
+        return self._start()
+
+    def start_scheduled(self, config, on_finished):
+        """绑定调度时选中的账号和歌手，将本轮结果交回当天的调度记录。"""
+        return self._start(config, on_finished)
+
+    def _start(self, config=None, on_finished=None):
         with self.lock:
             if self.running:
                 return False
             # Capture the selected account before acknowledging this run. The
             # worker may wait for a refresh while the user switches accounts.
-            config = deepcopy(load_music())
+            config = deepcopy(load_music() if config is None else config)
+            self.run_id = uuid.uuid4().hex
             self.running = True
             self.done = False
             self.logs = []
             self.seq = 0
             self.summary = {}
-        threading.Thread(target=self._run, args=(config,), daemon=True).start()
+        try:
+            threading.Thread(target=self._run, args=(config, on_finished), daemon=True).start()
+        except Exception:
+            with self.lock:
+                self.running = False
+            raise
         return True
 
-    def _run(self, config=None):
+    def _run(self, config=None, on_finished=None):
         with OPERATION_LOCK:
-            self._run_locked(config)
+            self._run_locked(config, on_finished)
 
-    def _run_locked(self, config=None):
+    def _run_locked(self, config=None, on_finished=None):
         result = {"music": {}}
         done = fail = skipped = 0
         try:
@@ -1267,7 +1497,11 @@ class Task:
                 tree = self._run_moneytree(cookie)
                 result["moneytree"] = tree
                 if tree.get("state") == "claimed" and tree.get("verified") is True:
-                    self.log("success", "摇钱树：普通免费签到到账已核实")
+                    readback = tree.get("readback") or {}
+                    unit = {"water": "水滴", "coin": "金币"}.get(readback.get("unit"))
+                    delta = readback.get("inventory_delta")
+                    reward = f"，{unit} +{delta}" if unit and type(delta) is int and delta > 0 else ""
+                    self.log("success", "摇钱树：普通免费签到到账已核实" + reward)
                     done += 1
                 elif tree.get("state") == "unconfirmed" and tree.get("changed") is True:
                     self.log("warn", "摇钱树：签到请求已提交但结果未核实；不会重试")
@@ -1299,7 +1533,10 @@ class Task:
                 medal = self._run_medals(cookie, mc.get("medal_tasks_enable", True),
                                          None if mc.get("auto_all_free", True) else mc.get("medal_task_types"),
                                          mc.get("medal_selected_ids"),
-                                         allow_card_draw=mc.get("card_draw_enable", False) is True)
+                                         allow_card_draw=mc.get("card_draw_enable", False) is True,
+                                         allow_farm_harvest=mc.get("farm_harvest_enable") is True,
+                                         farm_rewards=mc.get("farm_rewards_enable", True) is True,
+                                         monthly_rewards=mc.get("auto_all_free", True) is True)
                 if medal:
                     result["medal"] = medal
                     done += medal.get("done", 0)
@@ -1317,8 +1554,12 @@ class Task:
                 self.log("warn", "QQ 音乐还没登录，抽卡页跳过")
                 skipped += 1 if pools else 0
             elif pools or pool_errors:
+                if mc.get("http_only", True) is not False and mc.get("miner_browser_enable") is True:
+                    self.log("info", "当前为仅 HTTP 模式，不启动星光矿工网页，该游戏仍待完成")
                 card = self._run_card_pools(
                     cookie, pools, discovery_errors=pool_errors,
+                    play_miner=(mc.get("http_only", True) is False
+                                and mc.get("miner_browser_enable") is True),
                     play_free_games=(mc.get("auto_all_free", True)
                                      and mc.get("medal_enable", True)
                                      and mc.get("medal_tasks_enable", True)))
@@ -1365,10 +1606,24 @@ class Task:
             self.log("error", f"出了点意外：{exc}")
             result["error"] = str(exc)
         finally:
-            save_state({**load_state(), **result, "fetched_at": int(time.time())})
-            self.log("info", f"完成 {done} · 失败 {fail} · 未处理 {skipped}")
+            # 不将额外入口、已撤下任务的编号放入状态 API 和日志。仅调度回调需要这些信息。
+            rows = (result.get("medal") or {}).get("medals") or []
+            review_rows = [dict(row) for row in rows] if on_finished else []
+            for row in rows:
+                row.pop("seen_task_ids", None)
+                row.pop("blocked_visit_ids", None)
+            save_state({**load_state(), **result, "fetched_at": int(time.time()),
+                        "last_run_id": self.run_id})
+            self.log("info", f"本次完成 {done} · 失败 {fail} · 跳过 {skipped}")
+            summary = {**result, "done": done, "fail": fail, "skipped": skipped}
+            if on_finished is not None:
+                try:
+                    on_finished(self.run_id, {**summary, "medal": {"medals": review_rows}})
+                except Exception:
+                    self.log("warn", "定时结果记录失败，未安排后续补做，主任务不会自动重跑。")
             with self.lock:
-                self.summary = result
+                # 签到和摇钱树没有子计数，桌面不能通过累加部分子模块重建总数。
+                self.summary = summary
                 self.running = False
                 self.done = True
 
@@ -1384,7 +1639,9 @@ class Task:
             except QQError as exc:
                 self.log("warn", f"乐迷抽抽乐 {mid}：{exc}")
                 fail += 1
-                rows.append({"medal_id": mid, "ok": False, "error": str(exc)})
+                rows.append({"medal_id": mid, "ok": False, "error": str(exc),
+                             "changed": getattr(exc, "changed", False) is True,
+                             "readback": getattr(exc, "readback", {})})
                 continue
             except LotteryError as exc:
                 self.log("warn", f"乐迷抽抽乐 {mid}：{exc}")
@@ -1468,9 +1725,11 @@ class Task:
                 "at": int(time.time())}
 
     def _run_medals(self, cookie: str, tasks_enable: bool = True, selected=None,
-                    medal_ids=None, *, allow_card_draw: bool = False) -> dict:
+                    medal_ids=None, *, allow_card_draw: bool = False,
+                    allow_farm_harvest=False, farm_rewards=False, monthly_rewards=False) -> dict:
         try:
             client = MusicClient(cookie)
+            client.allow_farm_harvest = allow_farm_harvest is True
             medals = client.medals()
         except QQError as exc:
             self.log("error", f"乐迷勋章：{exc}")
@@ -1515,6 +1774,7 @@ class Task:
 
         done = fail = skipped = 0
         card_pools = set()
+        farm_checked = set()
         for i, m in enumerate(medals):
             mid = m["id"]
             name = m.get("name") or f"勋章 {mid}"
@@ -1549,35 +1809,63 @@ class Task:
                 try:
                     tr = complete_medal_tasks(client, mid, selected,
                                               allow_card_draw=allow_card_draw)
+                    extra_done, extra_fail = tr.get("extra_auto", 0), tr.get("extra_fail", 0)
+                    main_done = tr["auto"] - extra_done
+                    main_fail = tr["fail"] - extra_fail
                     m.update({"task_total": tr["total"], "task_done": tr["done"],
-                              "task_auto": tr["auto"], "task_skipped": tr["skipped"],
+                              "task_auto": main_done, "task_skipped": tr["skipped"],
+                              "task_fail": main_fail, "extra_auto": extra_done, "extra_fail": extra_fail,
                               "tasks": tr["tasks"], "task_verified": not bool(tr["verify_error"]),
+                              "seen_task_ids": tr.get("seen_task_ids", []),
+                              "blocked_visit_ids": tr.get("blocked_visit_ids", []),
                               "task_pending": tr["pending"], "task_failed": tr["failed"],
+                              "free_pending": tr.get("free_pending", {}),
                               "task_error": tr["verify_error"]})
                     done += tr["auto"]
                     fail += tr["fail"]
                     skipped += tr["skipped"]
                     card_pools.update(tr.get("card_pools") or [])
-                    tail = f"，本次自动完成 {tr['auto']} 项" if tr["auto"] else ""
-                    rest = (f"（未完成 {tr['unfinished']} 项，其中本次未处理 {tr['skipped']} 项）"
-                            if tr["unfinished"] else "")
-                    self.log("info", f"{name}：任务 {tr['done']}/{tr['total']}{tail}{rest}")
+                    detail = f"{name}：勋章任务 {tr['done']}/{tr['total']}，本次新增 {main_done} 项"
+                    if tr["unfinished"]:
+                        detail += f"，未完成 {tr['unfinished']} 项，其中跳过 {tr['skipped']} 项、失败 {main_fail} 项"
+                    self.log("info", detail)
+                    free_pending = tr.get("free_pending") or {}
+                    if free_pending.get("total"):
+                        self.log("info", f"{name}还有免费待办 {free_pending['total']} 项"
+                                 f"（勋章 {len(free_pending['main'])} 项、额外入口 {len(free_pending['extra'])} 项，"
+                                 f"其中 {free_pending['client_required']} 项客户端流程尚未接入 HTTP 执行器）")
+                    if extra_done or extra_fail:
+                        self.log("info", f"{name}：额外任务完成 {extra_done} 项、失败 {extra_fail} 项，不计入勋章任务总数")
+                    if tr.get("followup_count"):
+                        self.log("info", f"{name}：回读后补做了 {tr['followup_count']} 项新开放的免费浏览任务")
                     for message in tr.get("action_messages", []):
                         self.log("info", f"{name}：{message}")
-                    for item in tr["tasks"]:
-                        if (item["type"] == "mini_game_singer"
-                                and "starlight_game" in item["url"] and item["need"] > 1):
-                            self.log("info", f"{name}：翻卡进度 {item['finish']}/{item['need']} 局"
-                                             "（按服务器实际记录，免费次数用完后不看广告）")
-                        elif item["type"] == "farm_game_plant_fan_flower":
-                            self.log("info", f"{name}：乐迷花进度 {item['finish']}/{item['need']} 朵"
-                                             "（按服务器实际记录，免费种子用完后等待补充）")
+                    if farm_rewards and not tr["verify_error"]:
+                        from .farm_signin import run_selected_rewards
+                        rewards = run_selected_rewards(client, tr["tasks"], selected, farm_checked)
+                        if rewards:
+                            m["farm_rewards"] = rewards
+                            done += rewards["done"]
+                            fail += rewards["fail"]
+                            for level, message in rewards["logs"]:
+                                self.log(level, f"{name}：{message}")
+                    if monthly_rewards and tr["tasks"] and not tr["verify_error"]:
+                        from .monthly_box import claim_available
+                        box = claim_available(client, mid)
+                        if box["state"] != "skipped":
+                            m["monthly_box"] = box
+                            claimed = box.get("verified") is True and box["state"] == "claimed"
+                            error = box["state"] in ("error", "unconfirmed")
+                            done += int(claimed)
+                            fail += int(error)
+                            self.log("success" if claimed else "warn" if error else "info",
+                                     f"{name}：{box['msg']}")
                     # 每项独立保留，避免只显示前六项或将全部失败挤在一行。
                     for level, label, key in (
                         ("info", "已选任务未完成", "remaining"),
                         ("warn", "处理失败", "failed"),
-                        ("info", "已处理但任务尚未完成", "pending"),
-                        ("info", "需要手动完成", "manual"),
+                        ("info", "已处理但任务尚未完成", "pending_log" if "pending_log" in tr else "pending"),
+                        ("info", "当前自动流程未完成", "manual"),
                         ("info", "付费任务已跳过", "paid"),
                         ("info", "任务暂未开放", "unavailable"),
                     ):
@@ -1590,6 +1878,7 @@ class Task:
                         self.log("info", f"{name}：未勾选 {tr['unselected']} 项")
                 except QQError as exc:
                     self.log("warn", f"{name}：任务处理失败 {exc}")
+                    m.update(task_verified=False, task_error=str(exc))
                     fail += 1
 
             elif load_music().get("card_pool_enable", True):
@@ -1607,8 +1896,8 @@ class Task:
                for m in all_medals]
         signed = sum(1 for m in out if m.get("signed"))
         total = len(out)
-        self.log("info", f"乐迷勋章：今天已签到 {signed}/{total} 枚"
-                         + (f"（本次处理 {len(medals)} 枚）" if wanted is not None else ""))
+        picked_signed = sum(m.get("signed") is True for m in medals)
+        self.log("info", f"乐迷勋章：所选歌手今天已签到 {picked_signed}/{len(medals)} 枚")
         return {"ok": True, "signed": signed, "total": total, "medals": out,
                 "all_total": all_total, "card_pools": sorted(card_pools),
                 "done": done, "fail": fail, "skipped": skipped,
@@ -1632,8 +1921,8 @@ class Task:
         return sorted(pools), errors
 
     def _run_card_pools(self, cookie: str, pools: list[str], *, discovery_errors=None,
-                        play_free_games: bool = False) -> dict:
-        """每日签到；全部免费模式通过 HTTP 处理已验证的访问和卡牌游戏。"""
+                        play_free_games: bool = False, play_miner: bool = False) -> dict:
+        """每日签到和免费游戏；星光矿工需额外开启独立网页。"""
         client = MusicClient(cookie)
         errors = list(discovery_errors or [])
         result = {"pools": [], "done": 0, "fail": len(errors), "skipped": 0, "pending": 0,
@@ -1641,7 +1930,8 @@ class Task:
         for error in errors:
             self.log("warn", error)
         for pool in pools:
-            row = {"pool": pool, "signin": None, "visits": None, "flip": None, "match": None}
+            row = {"pool": pool, "signin": None, "visits": None, "flip": None,
+                   "match": None, "miner": None}
             try:
                 row["signin"] = client.card_pool_signin(pool)
                 if row["signin"].get("already"):
@@ -1710,6 +2000,26 @@ class Task:
                     self.log("warn", f"抽卡页 {pool}：{exc}")
                     result["fail"] += 1
                     result["pending"] += int(changed)
+                if play_miner:
+                    try:
+                        miner = row["miner"] = client.miner_challenge(pool)
+                        confirmed = (miner.get("played") and miner.get("verified") is True
+                                     and miner.get("settled") is True and miner.get("ok") is True)
+                        result["done"] += int(bool(confirmed))
+                        pending = bool(not confirmed and (miner.get("played") or miner.get("pending")))
+                        result["pending"] += int(pending)
+                        result["skipped"] += int(not miner.get("played") and not pending)
+                        result["fail"] += int(miner.get("ok") is not True)
+                        self.log("success" if confirmed else "warn" if pending
+                                 or miner.get("ok") is not True else "info",
+                                 f"抽卡页 {pool}：{miner.get('msg') or '星光矿工状态已核对'}")
+                    except QQError as exc:
+                        changed = getattr(exc, "changed", False) is True
+                        row["miner"] = {"ok": False, "error": str(exc), "changed": changed,
+                                        "readback": getattr(exc, "readback", {})}
+                        result["fail"] += 1
+                        result["pending"] += int(changed)
+                        self.log("warn", f"抽卡页 {pool}：{exc}")
             else:
                 row["flip"] = {"ok": False, "manual": True,
                                "reason": "开启全部免费任务后可自动使用免费翻卡次数"}

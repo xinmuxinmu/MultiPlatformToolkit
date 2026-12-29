@@ -282,7 +282,9 @@ def _claim_free_quest(farm, singer, quest_id, quest_kind, rewards):
         if task["rewards"] != rewards:
             raise QuestRewardError(f"农场任务 {quest_id} 奖励超出已核实范围，未领取")
         if task["claimed"] or task["over"] or task["finish"] < 1:
-            return _result("nothing_available", verified=True, quest_id=quest_id)
+            result = _result("nothing_available", verified=True, quest_id=quest_id)
+            result["awaiting_action"] = not task["claimed"] and not task["over"] and task["finish"] == 0
+            return result
         if task["finish"] != 1:
             raise QuestRewardError(f"农场任务 {quest_id} 进度超出已核实范围，未领取")
         gold = _gold_assets(farm.request(_API + "RefreshItem", {"type": 8}))
@@ -361,3 +363,24 @@ def claim_free_quests(farm, singer):
             exc.changed = exc.farm_quest["changed"]
             raise
     return _aggregate(results)
+
+
+def claim_after_growth(farm, singer, previous, *, planted, harvested):
+    """种收前明确未达标的普通任务，实际种收后再核对一次。"""
+    if not previous or previous.get("verified") is not True:
+        return previous
+    quests = {q["quest_id"]: q for q in previous.get("quests", [])}
+    if set(quests) != {16, 17}:
+        return previous
+    # 16 种植达标后可能解锁 17。只有两项均未提交时才可重新走完整检查。
+    if (planted and quests[16].get("awaiting_action") and not previous["changed"]):
+        return claim_free_quests(farm, singer)
+    if harvested and quests[17].get("awaiting_action") and not quests[17]["changed"]:
+        try:
+            result = claim_free_quest17(farm, singer)
+        except QuestRewardError as exc:
+            exc.farm_quest = _aggregate([quests[16], exc.farm_quest],
+                                        "unconfirmed" if exc.changed else "failed")
+            raise
+        return _aggregate([quests[16], result])
+    return previous

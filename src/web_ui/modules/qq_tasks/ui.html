@@ -84,6 +84,7 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
         <span class="s" id="missionSummary">—</span>
       </div>
       <div id="missionList"><div class="empty">暂无数据</div></div>
+      <div class="note" id="scheduleOverview"></div>
     </div>
 
     <div class="card" id="medalCard">
@@ -133,6 +134,24 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
       </div>
       <div class="note">仅当官方状态明确提供免广告普通签到且奖励可确认全为水滴时执行；签到后独立核对签到状态和水滴余额。</div>
       <div class="field">
+        <label for="farm_rewards_enable">农场基础签到和免费通行证领奖</label>
+        <label class="switch"><input type="checkbox" id="farm_rewards_enable" checked><span></span></label>
+      </div>
+      <div class="field">
+        <label for="farm_harvest_enable">种乐迷花没有空地时，允许收获 1 株成熟普通作物</label>
+        <label class="switch"><input type="checkbox" id="farm_harvest_enable"><span></span></label>
+      </div>
+      <div class="field">
+        <label for="http_only">任务仅用 HTTP，不启动浏览器或客户端</label>
+        <label class="switch"><input type="checkbox" id="http_only" checked><span></span></label>
+      </div>
+      <div class="note">广告和广告换次数均属于免费任务。仅 HTTP 模式保留尚未接入的客户端任务，不启动本机窗口。</div>
+      <div class="field">
+        <label for="miner_browser_enable">星光矿工使用独立网页自动玩免费局，核对奖励后关闭</label>
+        <label class="switch"><input type="checkbox" id="miner_browser_enable"><span></span></label>
+      </div>
+      <div class="note">只在已有可种的乐迷花种子时腾地。只收普通单季作物，保留果实，不购买、催熟或出售。关闭后仍会领取当天可领的免费花种。</div>
+      <div class="field">
         <label for="card_draw_enable">允许使用已有普通抽卡次数</label>
         <label class="switch"><input type="checkbox" id="card_draw_enable"><span></span></label>
       </div>
@@ -145,6 +164,11 @@ header{position:sticky;top:0;z-index:30;background:var(--mp-bg);padding:10px 0;m
         <label for="schedule_time">执行时间（北京时间）</label>
         <input type="time" id="schedule_time" value="09:30" required>
       </div>
+      <div class="field">
+        <label for="schedule_followup">定时执行后自动核对并补做</label>
+        <label class="switch"><input type="checkbox" id="schedule_followup"><span></span></label>
+      </div>
+      <div class="note">开启乐迷勋章、勋章页任务和全部免费任务后，定时执行结束约 2 分钟、30 分钟和 3 小时复核所选歌手。仅补做新开放的免费网页浏览和已有普通乐迷花的种收，不重复抽卡或开局。</div>
       <div class="note" id="scheduleStatus">定时仅在应用运行期间生效；错过当日时间会补跑一次，当天已触发后不重复运行。</div>
       <div class="note">
         需要 <b>uin</b> 和 <b>qqmusic_key</b>。签到走积分中心
@@ -286,7 +310,11 @@ function paintState(){
     $('promotionResult').textContent = '点「刷新状态」读取；只读，不确认广告奖励';
   }
   if (moneytree.state === 'claimed' && moneytree.verified === true){
-    $('moneytreeResult').textContent = '普通签到已完成，水滴到账已核实';
+    const readback = moneytree.readback || {};
+    const unit = {water: '水滴', coin: '金币'}[readback.unit];
+    $('moneytreeResult').textContent = unit && Number.isInteger(readback.inventory_delta)
+      ? '普通签到已完成，已核实' + unit + ' +' + readback.inventory_delta
+      : '普通签到已完成，奖励到账已核实';
   }else if (moneytree.state === 'unconfirmed' && moneytree.changed === true){
     $('moneytreeResult').textContent = '签到已提交，结果待核对；不会自动重试';
   }else if (moneytree.state === 'unsupported_reward'){
@@ -303,29 +331,47 @@ function paintState(){
   renderMedal(cached);
   renderMedalPick();
   renderTaskPick();
-  const scheduler = state.scheduler || {};
-  const scheduleConfig = state.music || {};
-  const trigger = scheduler.last_trigger || {};
-  $('scheduleStatus').textContent = !scheduleConfig.schedule_enabled
-    ? '定时未启用。启用后按北京时间运行，应用需保持打开。'
-    : `${scheduleConfig.schedule_time || '09:30'} 北京时间 · ${scheduler.active ? '定时运行中' : '后台调度未启动，请重启应用'}`
-      + (trigger.date ? ` · 最近触发 ${trigger.date}（仅表示启动，完成情况见任务进度）` : '')
-      + (scheduler.last_error ? ' · 调度异常，请查看日志' : '')
-      + '。错过当日时间会补跑一次，当天已触发后不重复运行。';
+  renderSchedule(state.scheduler || {});
   if (!taskPickDirty && !medalPickDirty
       && Array.isArray((state.music || {}).medal_task_types)){
     setPickSaveState('勾选已保存', '#22c55e');
   }
 }
 
+function renderSchedule(schedule){
+  const enabled = schedule.enabled ?? (state.music || {}).schedule_enabled;
+  const text = !enabled ? '定时未启用。启用后按北京时间运行，应用需保持打开。'
+    : (schedule.time || (state.music || {}).schedule_time || '09:30') + ' 北京时间 · '
+      + (schedule.active ? (schedule.message || '定时运行中') : '后台调度未启动，请重启应用')
+      + (schedule.last_error ? ' · 调度异常，请查看日志' : '');
+  $('scheduleStatus').textContent = text;
+  $('scheduleOverview').textContent = enabled ? text : '';
+}
+
+async function refreshSchedule(){
+  if (document.visibilityState === 'hidden' || running || !(state.music || {}).schedule_enabled) return;
+  try {
+    const res = await fetch(API + '/schedule', {cache: 'no-store'});
+    if (res.ok){
+      state.scheduler = await res.json();
+      renderSchedule(state.scheduler);
+      renderMissions(state.cached);
+    }
+  } catch(e) { /* 等待下次本机调度状态读取 */ }
+}
+
 function renderMissions(cached){
   const m = (cached && cached.music) || {};
   const md = (cached && cached.medal) || {};
   const sg = (cached && cached.sign) || {};
-  const total = md.total || 0, signed = md.signed || 0;
+  const selected = (state.music || {}).medal_selected_ids;
+  const wanted = Array.isArray(selected) ? new Set(selected.map(String)) : null;
+  const picked = (md.medals || []).filter(x => !x.unselected && (!wanted || wanted.has(String(x.id))));
+  const total = picked.length, signed = picked.filter(x => x.signed === true).length;
   const medalOk = total > 0 && signed >= total;
-  const taskTotal = (md.medals || []).reduce((n, x) => n + (x.task_total || 0), 0);
-  const taskDone = (md.medals || []).reduce((n, x) => n + (x.task_done || 0), 0);
+  const verified = (state.scheduler || {}).progress;
+  const taskTotal = verified ? verified.total : picked.reduce((n, x) => n + (x.task_total || 0), 0);
+  const taskDone = verified ? verified.done : picked.reduce((n, x) => n + (x.task_done || 0), 0);
   const medalDesc = total
     ? `已签到 ${signed}/${total} 枚` + (taskTotal ? ` · 任务 ${taskDone}/${taskTotal}` : '')
     : '点「刷新状态」拉取勋章列表';
@@ -337,7 +383,7 @@ function renderMissions(cached){
   const rows = [
     {t: 'QQ 音乐签到', d: signDesc, ok: signOk,
      badge: signOk ? '已签到' : (useSign ? '未签到' : (m.msg ? '未完成' : '待执行'))},
-    {t: '乐迷勋章签到',
+    {t: '所选乐迷勋章签到',
      d: medalDesc,
      ok: medalOk,
      badge: !total ? '未获取' : (medalOk ? '已完成' : `剩 ${total - signed} 枚`)},
@@ -378,10 +424,15 @@ function renderMedal(cached){
     if (x.continue_days) bits.push(`连续 ${x.continue_days} 天`);
     if (x.sign_number) bits.push(`累计 ${x.sign_number} 次`);
     if (x.task_total) bits.push(`任务 ${x.task_done || 0}/${x.task_total}`);
+    if (picked && (x.free_pending || {}).total) bits.push(`免费待办 ${x.free_pending.total} 项`);
     if (x.msg && !ok) bits.push(x.msg);
     const tasks = x.tasks || [];
     const rows = tasks.map(t => {
-      const badge = t.verified === false ? '待核对' : (t.done ? '已完成' : (t.capability === 'paid' ? '付费跳过' : (t.capability === 'unavailable' ? '未开放' : (t.capability === 'auto' ? `剩 ${Math.max(0, t.need - t.finish)}` : '需手动'))));
+      const badge = t.verified === false ? '待核对' : t.done ? '已完成'
+        : t.run_status === 'failed' ? '处理失败' : t.capability === 'paid' ? '付费跳过'
+        : t.capability === 'unavailable' ? '未开放' : t.client_required ? '客户端流程待接入'
+        : t.capability !== 'auto' ? '需手动'
+        : t.need > t.finish ? '剩 ' + (t.need - t.finish) : '待确认';
       return `
       <div class="mission">
         <div class="m-body">
@@ -391,6 +442,12 @@ function renderMedal(cached){
         <span class="badge ${t.done ? 'ok' : 'wait'}">${esc(badge)}</span>
       </div>`;
     }).join('');
+    const extraPending = picked ? ((x.free_pending || {}).extra || []) : [];
+    const extraRows = extraPending.map(t => `<div class="mission">
+      <div class="m-body"><div class="m-title">${esc(t.name)}</div>
+      <div class="m-desc">${esc(`${t.finish}/${t.need}`)} · ${esc(t.reason || '')}</div></div>
+      <span class="badge wait">${t.verified === false ? '待核对' : t.client_required ? '客户端流程待接入' : '待完成'}</span>
+    </div>`).join('');
     return `
     <div class="medal-block">
       <div class="mission">
@@ -401,6 +458,7 @@ function renderMedal(cached){
         <span class="badge ${ok ? 'ok' : 'wait'}">${ok ? '已签到' : (picked ? '未签到' : '未选')}</span>
       </div>
       ${tasks.length ? `<details class="task-more"><summary>查看全部任务（${x.task_done || 0}/${x.task_total || 0}）</summary>${rows}</details>` : ''}
+      ${extraPending.length ? `<details class="task-more"><summary>额外免费待办（${extraPending.length} 项，不计入勋章总数）</summary>${extraRows}</details>` : ''}
     </div>`;
   }).join('');
   box.onclick = event => {
@@ -532,8 +590,14 @@ function fillForm(){
   $('card_pool_enable').checked = mc.card_pool_enable !== false;
   $('moneytree_enable').checked = mc.moneytree_enable !== false;
   $('card_draw_enable').checked = mc.card_draw_enable === true;
+  $('farm_rewards_enable').checked = mc.farm_rewards_enable !== false;
+  $('farm_harvest_enable').checked = mc.farm_harvest_enable === true;
+  $('http_only').checked = mc.http_only !== false;
+  $('miner_browser_enable').checked = mc.miner_browser_enable === true;
+  $('miner_browser_enable').disabled = $('http_only').checked;
   $('auto_all_free').checked = mc.auto_all_free !== false;
   $('schedule_enabled').checked = mc.schedule_enabled === true;
+  $('schedule_followup').checked = mc.schedule_followup !== false;
   $('schedule_time').value = mc.schedule_time || '09:30';
 }
 
@@ -558,9 +622,15 @@ async function saveAll(silent, reload = true){
                     card_pool_enable: $('card_pool_enable').checked,
                     moneytree_enable: $('moneytree_enable').checked,
                     card_draw_enable: $('card_draw_enable').checked,
+                    farm_rewards_enable: $('farm_rewards_enable').checked,
+                    farm_harvest_enable: $('farm_harvest_enable').checked,
+                    http_only: $('http_only').checked,
+                    miner_browser_enable: $('miner_browser_enable').checked,
                     auto_all_free: $('auto_all_free').checked,
                     schedule_enabled: $('schedule_enabled').checked,
+                    schedule_followup: $('schedule_followup').checked,
                     schedule_time: $('schedule_time').value};
+    if (music.cookie === ((state.music || {}).cookie || '')) delete music.cookie;
     // 自动模式不固化任务类型；自选与歌手选择仅在读取到列表后提交。
     if (medalPickLoaded){
       music.medal_selected_ids = [...document.querySelectorAll('#medalPick input[type=checkbox]')]
@@ -857,6 +927,9 @@ $('auto_all_free').onchange = () => {
   renderTaskPick();
   schedulePickSave();
 };
+$('http_only').onchange = () => {
+  $('miner_browser_enable').disabled = $('http_only').checked;
+};
 $('btnSave').onclick = () => saveAll(false);
 $('btnRefresh').onclick = refreshLive;
 $('btnLoadTasks').onclick = loadTaskList;
@@ -864,6 +937,7 @@ $('btnRun').onclick = run;
 
 (async () => {
   await refresh();
+  setInterval(refreshSchedule, 20000);
   try{
     const r = await fetch(API + '/logs?since=0');
     const d = await r.json();

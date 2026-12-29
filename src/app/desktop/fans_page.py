@@ -456,7 +456,9 @@ class FansPage(QWidget):
         self.qishui_accounts_card = qishui_accounts_card
         execution_access = _Card("汽水默认任务")
         execution_access.box.addWidget(_label(
-            "开始后优先使用所选歌曲，按今日剩余量轮换同歌手有效歌曲，补足评论（4条）、歌曲分享（2次）和静音听歌（20分钟）；已完成的任务自动跳过。单项操作只执行所选的一首。", "caption"))
+            "按今日剩余量轮换同歌手有效歌曲，补足评论（4条）、歌曲分享（2次）和听歌（20分钟）。"
+            "评论先选没用过这段文案的歌，再从最早有回执的歌开始轮换，同一天不重发。同等条件下优先使用所选歌曲。"
+            "单项操作只执行所选的一首。", "caption"))
         run_actions = QHBoxLayout()
         self.qishui_manual_button = QToolButton()
         self.qishui_manual_button.setText("单项操作")
@@ -813,7 +815,7 @@ class FansPage(QWidget):
         qishui = self.provider.currentData() == "qishui"
         problem = self._run_context_problem()
         self.qishui_run_start.setEnabled(qishui and not problem)
-        self.qishui_run_start.setToolTip(problem or "先核对今日剩余任务，优先所选歌曲，再轮换同歌手有效歌曲；按预设评论、分享歌曲并静音听歌。")
+        self.qishui_run_start.setToolTip(problem or "只执行今日剩余任务。评论优先选未使用当前文案的歌曲，跳过今天已发和结果不明的记录。")
         job = self._qishui.get("run_job") or {}
         active = (self._run_start_pending or
                   (self._running and bool(self._run_active_request_id)) or

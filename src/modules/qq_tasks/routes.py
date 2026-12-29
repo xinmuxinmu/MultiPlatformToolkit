@@ -41,6 +41,12 @@ def state():
     }
 
 
+@router.get("/api/schedule")
+def schedule_status():
+    """仅读取本机调度结果，页面轮询无需重新拉取账号和任务配置。"""
+    return scheduler.snapshot()
+
+
 @router.post("/api/save")
 def save(body: dict = Body(...)):
     music = core.load_music()
@@ -54,10 +60,26 @@ def save(body: dict = Body(...)):
         music["cookie"] = core.norm_cookie(music["cookie"])
     try:
         scheduler.validate_config(music)
-        core.save_music(music)
+        core.save_music(music, update_credentials="cookie" in m)
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     return {"ok": True}
+
+
+@router.get("/api/medal-progress")
+def medal_progress():
+    """桌面主动核对进度，不执行签到、上报、领奖或游戏。"""
+    if not _refresh_lock.acquire(blocking=False):
+        return JSONResponse({"ok": False, "error": "正在核对或执行任务，请稍后再试"}, status_code=409)
+    try:
+        cfg = core.load_music()
+        if not cfg.get("cookie"):
+            raise core.QQError("请先登录 QQ 音乐")
+        return core.selected_medal_progress(cfg)
+    except core.QQError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    finally:
+        _refresh_lock.release()
 
 
 @router.post("/api/refresh")

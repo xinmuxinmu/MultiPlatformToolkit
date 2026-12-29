@@ -22,25 +22,38 @@ _PLAY_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 class LotteryError(Exception):
-    pass
+    def __init__(self, message, *, changed=False, readback=None):
+        super().__init__(message)
+        self.changed = changed
+        self.readback = readback or {}
 
 
 def _count(value):
     if type(value) is int and 0 <= value <= 100:
         return value
-    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value) and int(value) <= 100:
         return int(value)
     raise LotteryError("抽奖球数量字段未经确认")
 
 
+def _call(client, method, params):
+    try:
+        result = client._medal_call(MODULE, method, params)
+        if (not isinstance(result, (list, tuple)) or len(result) != 2
+                or type(result[0]) is not int):
+            raise ValueError
+        return result
+    except Exception:
+        raise LotteryError("抽抽乐 HTTP 响应未确认，未重试") from None
+
+
 def lottery_status(client, medal_id: str) -> dict:
     """只读：返回普通/超会奖池的剩余抽奖球。"""
-    code, data = client._medal_call(MODULE, "GetLotteryTicket",
-                                    {"MedalID": str(medal_id)})
+    code, data = _call(client, "GetLotteryTicket", {"MedalID": str(medal_id)})
     if code != 0 or not isinstance(data, dict):
         raise LotteryError(f"抽奖球状态读取失败（code={code}）")
-    normal = data.get("NormalTicket") or {}
-    super_ticket = data.get("SuperTicket") or {}
+    normal = data.get("NormalTicket")
+    super_ticket = data.get("SuperTicket")
     if not isinstance(normal, dict) or not isinstance(super_ticket, dict):
         raise LotteryError("抽奖球状态结构异常")
     play_id = str(normal.get("PlayID") or "")
@@ -48,83 +61,126 @@ def lottery_status(client, medal_id: str) -> dict:
     for value in (play_id, super_play):
         if value and not _PLAY_RE.fullmatch(value):
             raise LotteryError("抽奖活动标识格式异常")
-    return {
+    state = {
         "play_id": play_id,
         "super_play_id": super_play,
-        "normal": _count(normal.get("Cnt", 0)),
-        "super": _count(super_ticket.get("Cnt", 0)),
+        "normal": _count(normal.get("Cnt")),
+        "super": _count(super_ticket.get("Cnt")),
     }
+    if ((state["normal"] and not play_id) or (state["super"] and not super_play)
+            or (play_id and play_id == super_play)):
+        raise LotteryError("已有抽奖球的奖池归属未确认")
+    return state
 
 
-def _draw_pool(client, medal_id: str, pool: str, label: str, play_id: str,
-               count: int, max_draws: int) -> tuple[int, list[str]]:
-    """在单个奖池里抽到没有球为止；每次抽完都回读该池剩余。"""
-    played, prizes = 0, []
-    for index in range(min(count, max_draws)):
-        code, bill = client._medal_call(MODULE, "GenerateBillNo",
-                                        {"MedalID": medal_id})
-        bill_no = (bill or {}).get("BillNo") if isinstance(bill, dict) else None
-        if code != 0 or not isinstance(bill_no, str) or not _BILL_RE.fullmatch(bill_no):
-            raise LotteryError(f"{label}抽奖流水号生成失败，已停止且未继续抽奖")
-        code, result = client._medal_call(MODULE, "DrawLottery", {
-            "MedalID": medal_id, "PlayID": play_id, "BillNo": bill_no})
-        if code != 0:
-            raise LotteryError(f"{label}抽奖被拒绝（code={code}）")
-        if not isinstance(result, dict):
-            raise LotteryError(f"{label}抽奖响应缺少结果，已停止")
-        played += 1
-        for item in (result.get("PrizeList") or []):
+def _transition(before, after, drawn=None):
+    """Check both pools after each draw, including newly granted free balls."""
+    bonus = {}
+    for pool, key in (("normal", "play_id"), ("super", "super_play_id")):
+        if before[key] and before[key] != after[key]:
+            raise LotteryError("抽奖活动已变化，已停止且未继续抽奖")
+        expected = before[pool] - int(pool == drawn)
+        if after[pool] < expected or (pool == drawn and after[pool] != expected):
+            raise LotteryError("抽奖后剩余数量与预期不一致，已停止")
+        bonus[pool] = after[pool] - expected
+    return bonus
+
+
+def play_free_lottery(client, medal_id: str, *, max_draws: int = MAX_DRAWS) -> dict:
+    """使用已有及本轮赠送的免费球，两池分别限次，不购买或伪造广告奖励。"""
+    mid = str(medal_id)
+    if type(max_draws) is not int or not 1 <= max_draws <= MAX_DRAWS:
+        raise LotteryError("抽奖次数上限无效")
+    before = lottery_status(client, mid)
+    if not before["normal"] and not before["super"]:
+        return {"ok": True, "played": 0, "normal_played": 0, "super_played": 0,
+                "before": before, "after": before, "prizes": [],
+                "msg": "今日没有可用抽奖球"}
+    played_by_pool = {"normal": 0, "super": 0}
+    bonuses = {"normal": 0, "super": 0}
+    state = before
+    idle_read = False
+    submitted = set()
+    prizes: list[str] = []
+    while True:
+        pool = next((key for key in ("normal", "super")
+                     if state[key] > 0 and played_by_pool[key] < max_draws), None)
+        if pool is None:
+            if idle_read:
+                break
+            # One independent reread also catches a delayed progress bonus.
+            try:
+                after = lottery_status(client, mid)
+            except LotteryError as exc:
+                raise LotteryError(str(exc), changed=bool(submitted),
+                                   readback={"normal": state["normal"],
+                                             "super": state["super"]}) from None
+            try:
+                bonus = _transition(state, after)
+            except LotteryError as exc:
+                raise LotteryError(str(exc), changed=bool(submitted),
+                                   readback={"normal": after["normal"],
+                                             "super": after["super"]}) from None
+            for key in bonuses:
+                bonuses[key] += bonus[key]
+            state, idle_read = after, True
+            continue
+        label = "幸运奖池" if pool == "normal" else "超会奖池"
+        play_id = state["play_id" if pool == "normal" else "super_play_id"]
+        try:
+            code, bill = _call(client, "GenerateBillNo", {"MedalID": mid})
+        except LotteryError as exc:
+            raise LotteryError(str(exc), changed=bool(submitted),
+                               readback={"normal": state["normal"],
+                                         "super": state["super"]}) from None
+        bill_no = bill.get("BillNo") if isinstance(bill, dict) else None
+        if (code != 0 or not isinstance(bill_no, str) or not _BILL_RE.fullmatch(bill_no)
+                or bill_no in submitted):
+            raise LotteryError(f"{label}抽奖流水号未确认或已用过，已停止",
+                               changed=bool(submitted),
+                               readback={"normal": state["normal"], "super": state["super"]})
+        submitted.add(bill_no)
+        error, result = None, None
+        try:
+            code, result = _call(client, "DrawLottery", {
+                "MedalID": mid, "PlayID": play_id, "BillNo": bill_no})
+            if code != 0:
+                error = f"{label}抽奖被拒绝（code={code}），未重试"
+            elif not isinstance(result, dict):
+                error = f"{label}抽奖响应缺少结果，已停止"
+        except LotteryError as exc:
+            error = str(exc)
+        # Always reread once after a submitted draw, including a lost response.
+        try:
+            after = lottery_status(client, mid)
+        except LotteryError:
+            raise LotteryError("抽抽乐已提交，剩余次数未确认，未继续抽奖", changed=True) from None
+        if error:
+            raise LotteryError(error, changed=True, readback={"normal": after["normal"],
+                                                              "super": after["super"]})
+        try:
+            bonus = _transition(state, after, pool)
+        except LotteryError as exc:
+            raise LotteryError(str(exc), changed=True, readback={"normal": after["normal"],
+                                                                "super": after["super"]}) from None
+        for key in bonuses:
+            bonuses[key] += bonus[key]
+        played_by_pool[pool] += 1
+        state = after
+        prize_list = result.get("PrizeList")
+        for item in prize_list if isinstance(prize_list, list) else []:
             if isinstance(item, dict):
                 desc = str(item.get("Desc") or "").strip()
                 if desc:
                     prizes.append(desc)
                 elif item.get("PicURL"):
                     prizes.append("获得奖品")
-        state = lottery_status(client, medal_id)
-        left = state[pool]
-        # 当前奖池必须严格按次递减；赠送发生在另一个池（普通抽奖送超会球）。
-        if left != count - played:
-            raise LotteryError(f"{label}抽奖后剩余数量与预期不一致，已停止")
-        if left == 0:
-            break
-        if index + 1 < min(count, max_draws):
+        if any(state[key] and played_by_pool[key] < max_draws for key in played_by_pool):
             time.sleep(random.uniform(*DRAW_INTERVAL))
-    return played, prizes
-
-
-def play_free_lottery(client, medal_id: str, *, max_draws: int = MAX_DRAWS) -> dict:
-    """使用已有抽奖球抽奖（含超会奖池）；不购买、不看广告换球。"""
-    mid = str(medal_id)
-    if type(max_draws) is not int or not 1 <= max_draws <= MAX_DRAWS:
-        raise LotteryError("抽奖次数上限无效")
-    before = lottery_status(client, mid)
-    plans = []
-    if before["normal"] > 0 and before["play_id"]:
-        plans.append(("normal", "幸运奖池", before["play_id"], before["normal"]))
-    if before["super"] > 0 and before["super_play_id"]:
-        plans.append(("super", "超会奖池", before["super_play_id"], before["super"]))
-    if not plans:
-        return {"ok": True, "played": 0, "normal_played": 0, "super_played": 0,
-                "before": before, "after": before, "prizes": [],
-                "msg": "今日没有可用抽奖球"}
-    played = normal_played = super_played = 0
-    prizes: list[str] = []
-    for pool, label, play_id, count in plans:
-        got, list_prizes = _draw_pool(client, mid, pool, label, play_id, count, max_draws)
-        prizes.extend(list_prizes)
-        played += got
-        if pool == "super":
-            super_played += got
-        else:
-            normal_played += got
-    after = lottery_status(client, mid)
-    # 抽满进度时服务端会赠送超会奖池球，所以「剩余变多」是正常的赠送；
-    # 只有「剩余比预期还少」才说明多抽了，必须停止。
-    expected_normal = before["normal"] - normal_played
-    expected_super = before["super"] - super_played
-    if after["normal"] != expected_normal or after["super"] < expected_super:
-        raise LotteryError("抽奖后服务端剩余抽奖球与本次结果不一致")
-    bonus_super = after["super"] - expected_super
+    after = state
+    normal_played, super_played = played_by_pool["normal"], played_by_pool["super"]
+    played = normal_played + super_played
+    bonus_super = bonuses["super"]
     parts = []
     if normal_played:
         parts.append(f"幸运奖池 {normal_played} 个")
@@ -132,8 +188,13 @@ def play_free_lottery(client, medal_id: str, *, max_draws: int = MAX_DRAWS) -> d
         parts.append(f"超会奖池 {super_played} 个")
     tail = f"，抽中 {'、'.join(prizes[:4])}" if prizes else ""
     bonus = f"，服务端另赠超会球 {bonus_super} 个" if bonus_super else ""
+    if bonuses["normal"]:
+        bonus += f"，另赠幸运球 {bonuses['normal']} 个"
+    limited = any(after[key] and played_by_pool[key] >= max_draws for key in played_by_pool)
+    limit_note = "，已达本轮上限，保留剩余免费球" if limited else ""
     return {"ok": True, "played": played, "normal_played": normal_played,
             "super_played": super_played, "bonus_super": bonus_super,
+            "bonus_normal": bonuses["normal"], "limited": limited,
             "before": before, "after": after, "prizes": prizes,
             "msg": f"使用 {' + '.join(parts)} 抽奖球，剩余幸运 {after['normal']} / "
-                   f"超会 {after['super']}{bonus}{tail}"}
+                   f"超会 {after['super']}{bonus}{tail}{limit_note}"}

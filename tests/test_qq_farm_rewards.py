@@ -86,6 +86,41 @@ class FakeFarm:
 
 
 class SeasonPassTests(unittest.TestCase):
+    def test_direct_seed_tier_only_with_matching_seed_inventory(self):
+        for mode in ("verified", "stock_missing", "response_wrong", "missing_before"):
+            with self.subTest(mode=mode):
+                farm = FakeFarm()
+                seeds = [reward(1, kind=100, item=274)]
+                farm.info["orderList"][0]["rewards"] = seeds
+                farm.response = {"rewards": seeds if mode != "response_wrong" else [reward()]}
+                farm.seeds = ([{"pId": 274, "num": "2"}] if mode != "missing_before" else None)
+                if mode != "stock_missing":
+                    farm.after_overrides["SeedList"] = {"seeds": [{"pId": 274, "num": "2"},
+                                                                {"pId": 274, "num": "1"}]}
+                def run():
+                    return claim_free_season_pass(farm, 42, clock=lambda: farm.now, direct_only=True)
+                if mode == "verified":
+                    outcome = run()
+                    self.assertTrue(outcome["verified"])
+                    self.assertEqual(outcome["readback"]["inventory_delta"], 1)
+                    self.assertEqual(outcome["rewards"][0]["itemId"], 274)
+                    self.assertEqual(run()["state"], "nothing_available")
+                else:
+                    with self.assertRaises(SeasonPassError) as caught:
+                        run()
+                    self.assertEqual(caught.exception.changed, mode != "missing_before")
+                self.assertEqual(len(farm.writes()), int(mode != "missing_before"))
+                self.assertNotIn("PropList", [method for method, _ in farm.calls])
+
+    def test_auto_mode_does_not_take_bags_or_mixed_tiers(self):
+        for mixed in (False, True):
+            farm = FakeFarm()
+            if mixed:
+                farm.info["orderList"][0]["rewards"].append(reward(1, kind=100, item=274))
+            result = claim_free_season_pass(farm, 42, clock=lambda: farm.now, direct_only=True)
+            self.assertFalse(result["changed"])
+            self.assertFalse(farm.writes())
+
     def test_free_claim_exact_protocol_and_independent_readback(self):
         farm = FakeFarm()
         result = farm.run()

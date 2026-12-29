@@ -5,6 +5,7 @@ from pathlib import Path
 import random
 import sys
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -450,18 +451,53 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(headers, {"user-agent"})
 
     def test_asset_hashes_and_both_pinned_maps_are_checked(self):
-        entry = b"src/settings.2c21c.js main.4929c.js cocos2d-js-min.15c89.js"
-        body = b"pinned numerical code"
-        assets = (("assets/main/index.62521.js", hashlib.sha256(body).hexdigest()),)
-        payload = {game._ENTRY: entry, game._ROOT + assets[0][0]: body}
-        for level, (name, _digest) in rules.MAP_ASSETS.items():
-            payload[game._ROOT + name] = (FIXTURES / f"level_{level}.json").read_bytes()
-        with patch.object(game, "_ASSETS", assets), \
-                patch.object(game, "_public_bytes", side_effect=lambda url, *_: payload[url]):
-            self.assertEqual(set(game._verify_assets()), {1, 2})
-            payload[game._ROOT + assets[0][0]] += b"changed"
-            with self.assertRaises(game.MatchCardGameError):
-                game._verify_assets()
+        for attr, entry in (
+                ("_ASSETS", b"src/settings.2c21c.js main.4929c.js cocos2d-js-min.15c89.js"),
+                ("_DECEMBER_ASSETS", b"src/settings.966db.js main.20588.js cocos2d-js-min.c0156.js")):
+            release = getattr(game, attr)
+            self.assertIs(game._release_assets(entry), release)
+            self.assertEqual(len(release), 6)
+            for _, digest in release:
+                self.assertRegex(digest, r"^[a-f0-9]{64}$")
+            assets = [(name, hashlib.sha256(name.encode()).hexdigest()) for name, _ in release]
+            payload = {game._ROOT + name: name.encode() for name, _ in release}
+            payload[game._ENTRY] = entry
+            for level, (name, _digest) in rules.MAP_ASSETS.items():
+                payload[game._ROOT + name] = (FIXTURES / f"level_{level}.json").read_bytes()
+            with self.subTest(release=attr), patch.object(game, attr, assets), \
+                    patch.object(game, "_public_bytes", side_effect=lambda url, *_: payload[url]) as read:
+                self.assertEqual(set(game._verify_assets()), {1, 2})
+                self.assertEqual(len(payload), read.call_count)
+                for url in payload.keys() - {game._ENTRY}:
+                    with patch.dict(payload, {url: payload[url] + b"changed"}):
+                        read.reset_mock()
+                        with self.assertRaisesRegex(game.MatchCardGameError, "校验失败.*未开局"):
+                            game._verify_assets()
+                        self.assertEqual(sum(c.args[0] == url for c in read.call_args_list), 1)
+
+    def test_mixed_unknown_or_incomplete_bootstrap_never_selects_a_release(self):
+        for entry in (b"src/settings.966db.js main.4929c.js cocos2d-js-min.c0156.js",
+                      b"src/settings.new.js main.20588.js cocos2d-js-min.c0156.js",
+                      b"src/settings.966db.js main.20588.js",
+                      b"src/settings.966db.js main.20588.js cocos2d-js-min.c0156.js main.other.js"):
+            with self.subTest(entry=entry), patch.object(game, "_public_bytes", return_value=entry) as read:
+                with self.assertRaisesRegex(game.MatchCardGameError, "入口版本.*未开局") as error:
+                    game._verify_assets()
+                self.assertFalse(error.exception.changed)
+                read.assert_called_once_with(game._ENTRY, 200_000)
+
+    def test_only_transient_public_reads_are_retried_once(self):
+        with patch.object(game.time, "sleep"), \
+                patch.object(game, "_public_bytes", side_effect=[TimeoutError(), b"ok"]) as read:
+            self.assertEqual(game._read_asset(""), b"ok")
+            self.assertEqual(read.call_count, 2)
+        for status, count in ((503, 2), (302, 1), (404, 1)):
+            exc = urllib.error.HTTPError("https://example.org/private", status, "private", {}, None)
+            with patch.object(game.time, "sleep"), patch.object(game, "_public_bytes", side_effect=exc) as read:
+                with self.assertRaisesRegex(game.MatchCardGameError, "资源读取失败.*未开局") as error:
+                    game._verify_assets()
+                self.assertNotIn("private", str(error.exception))
+                self.assertEqual(read.call_count, count)
 
 
 if __name__ == "__main__":

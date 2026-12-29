@@ -8,11 +8,13 @@ Only that executed trajectory can produce ClearInfo.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import random
 import re
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,6 +28,10 @@ _HEARTBEAT_SERVICE = "behavior_anti_cheat.AntiCheatApi"
 _HOME_MODULE = "music.medalCard.MedalCardSrv"
 _TASK_MODULE = "music.medalCard.MedalCardTaskSrv"
 _DEFAULT_UA = "MultiPlatformToolkit/HTTP-match-card"
+_UPGRADE_ASSET = (
+    "assets/resources/import/0c/0ceced919.92914.json",
+    "bdbd09dad4a175e75fc4e5f1fefa97a2cab30ea6749c8af88b8691ac60d39bb8",
+)
 _ASSETS = (
     ("src/settings.2c21c.js",
      "258b2a60baa3f5636c40d9abf8299589178d039ad6dbe3f92f78a25ca94acafe"),
@@ -37,9 +43,24 @@ _ASSETS = (
      "76b1d1d705f23043f9b0ffcaafa9bd2ea220be9c159ed23aca4f932f31bf0978"),
     ("assets/resources/config.da966.json",
      "d8648b968a90d2116e810424195afe3efd15a53ccb1bd541b449d4b147b39dd7"),
-    ("assets/resources/import/0c/0ceced919.92914.json",
-     "bdbd09dad4a175e75fc4e5f1fefa97a2cab30ea6749c8af88b8691ac60d39bb8"),
+    _UPGRADE_ASSET,
 )
+# The December release changes the bootstrap and resource manifest. Its maps
+# and upgrade animation have the same digests as the November release.
+_DECEMBER_ASSETS = (
+    ("src/settings.966db.js",
+     "da089a7cdf73d9deaade8030e1daf2e464565e02f23863f6d20d1acf23510bf0"),
+    ("main.20588.js",
+     "ca6c2f0a38a32c617754612c2571b166b0b567d0c9604f409feed7866dc35836"),
+    ("assets/main/index.dc856.js",
+     "7e7823ab967408f20e6a26bcbb85d89ca9b02039813eb982fe29cc16b2d1ebba"),
+    ("cocos2d-js-min.c0156.js",
+     "d7f611954b5e656c687ff979063e20112d85d02c74c25acb5dcd1e03be7acd39"),
+    ("assets/resources/config.a3a0b.json",
+     "7675f355b9179a5f311152f42a3c4ae1bd11e97b063e7b5875726f85bc64f289"),
+    _UPGRADE_ASSET,
+)
+_BOOTSTRAP = re.compile(rb"(?<![\w.-])(?:src/settings|main|cocos2d-js-min)\.[\w-]+\.js(?![\w.-])")
 _ENTRANCE_SECONDS = rules.ENTRY_SECONDS
 _UPGRADE_SECONDS = rules.UPGRADE_ENTER_SECONDS + rules.UPGRADE_DISMISS_SECONDS
 
@@ -244,21 +265,48 @@ def _public_bytes(url, maximum=2_000_000):
         return raw
 
 
+def _release_assets(entry):
+    """Only allow a complete known release. Never use a URL from the HTML."""
+    scripts = set(_BOOTSTRAP.findall(entry))
+    for release in (_DECEMBER_ASSETS, _ASSETS):
+        expected = {name.encode() for name, _ in release if not name.startswith("assets/")}
+        if len(expected) == 3 and scripts == expected:
+            return release
+    raise MatchCardGameError("卡了个卡官方入口版本已变化或不完整，未开局")
+
+
+def _read_asset(name):
+    """A single retry is safe only for transient public GET errors, before ordering."""
+    for attempt in range(2):
+        try:
+            if name:
+                return _public_bytes(_ROOT + name)
+            return _public_bytes(_ENTRY, 200_000)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code not in (502, 503, 504):
+                break
+        except (TimeoutError, ConnectionError, http.client.IncompleteRead, urllib.error.URLError):
+            pass
+        except (OSError, ValueError, http.client.HTTPException):
+            break
+        if not attempt:
+            time.sleep(0.5)
+    raise MatchCardGameError(f"卡了个卡官方资源读取失败（{name or '入口页'}），未开局") from None
+
+
 def _verify_assets():
     """Pin the active bootstrap, rules, engine, popup animation and both maps."""
-    try:
-        entry = _public_bytes(_ENTRY, 200_000)
-        for name in ("src/settings.2c21c.js", "main.4929c.js", "cocos2d-js-min.15c89.js"):
-            if name.encode() not in entry:
-                raise ValueError
-        for name, digest in _ASSETS:
-            raw = _public_bytes(_ROOT + name)
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise ValueError
-        return {level: rules.parse_map_asset(_public_bytes(_ROOT + name), level)
-                for level, (name, _digest) in rules.MAP_ASSETS.items()}
-    except Exception:
-        raise MatchCardGameError("卡了个卡官方JS、动画或地图版本校验失败，未开局") from None
+    for name, digest in _release_assets(_read_asset("")):
+        if hashlib.sha256(_read_asset(name)).hexdigest() != digest:
+            raise MatchCardGameError(f"卡了个卡官方资源校验失败（{name}），未开局")
+    maps = {}
+    for level, (name, _digest) in rules.MAP_ASSETS.items():
+        try:
+            maps[level] = rules.parse_map_asset(_read_asset(name), level)
+        except rules.MatchRulesError:
+            raise MatchCardGameError(f"卡了个卡第 {level} 关地图校验失败，未开局") from None
+    return maps
 
 
 def _levels(start):
