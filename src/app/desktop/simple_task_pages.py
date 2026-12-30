@@ -1186,6 +1186,17 @@ class SigninSimplePage(SimpleApiTaskPage):
         self._settings_dirty = True
         self.save_hint.setText("配置已修改，保存后生效；启动时会自动保存。")
 
+    def background_safe(self):
+        # 微博消息失败时会回退浏览器，吾爱破解默认用浏览器签到。
+        if self.target == "tieba":
+            return True
+        if self._settings_dirty or self._saving_settings or not self._settings_loaded:
+            return False
+        config = self.settings.config.get(self.target) or {}
+        if self.target == "pojie":
+            return config.get("pojie_mode") == "http"
+        return not (config.get("dm_enable") or config.get("group_enable"))
+
     def _sync_settings(self, config):
         scoped = {key: deepcopy(config[key]) for key in (
             [self.target] if self.target else SIGNIN_TARGETS) if isinstance(config.get(key), dict)}

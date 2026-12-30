@@ -1,4 +1,4 @@
-"""统一入口的界面设置（目前只有无头模式开关）。
+"""统一入口的界面设置。
 
 存在 data/ui_settings.json，供各模块在启动浏览器前读取：
 - 火花 Selenium 初始化 / 定时任务
@@ -36,6 +36,8 @@ def load_settings() -> dict:
     theme = THEME_ALIASES.get(theme, theme)
     lang = str(data.get("lang") or "zh")
     return {
+        "midnight_checkin": data.get("midnight_checkin", True) is True,
+        "last_midnight_checkin": str(data.get("last_midnight_checkin") or ""),
         "headless": bool(data.get("headless", False)),
         "theme": theme if theme in THEMES else "dark",
         "lang": lang if lang in LANGS else "zh",
@@ -45,6 +47,10 @@ def load_settings() -> dict:
 def save_settings(settings: dict) -> dict:
     with _SAVE_LOCK:
         current = load_settings()
+        if "midnight_checkin" in settings:
+            current["midnight_checkin"] = bool(settings["midnight_checkin"])
+        if "last_midnight_checkin" in settings:
+            current["last_midnight_checkin"] = str(settings["last_midnight_checkin"])
         if "headless" in settings:
             current["headless"] = bool(settings["headless"])
         if "theme" in settings:

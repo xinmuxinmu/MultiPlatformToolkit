@@ -1,7 +1,9 @@
 """Native workbench, styled after the user's yd reference."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import html
+import os
 from importlib import import_module
 import sys
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl
@@ -104,6 +106,14 @@ class Sidebar(QWidget):
             self.one_click_button.clicked.connect(one_click)
         one_click_row.addWidget(self.one_click_button)
         header_layout.addLayout(one_click_row)
+        schedule_row = QHBoxLayout()
+        schedule_row.setContentsMargins(14, 0, 12, 10)
+        self.midnight_checkin = QCheckBox("每日 00:00 自动签到")
+        self.midnight_checkin.setToolTip("北京时间，需保持工具箱运行。仅执行支持后台运行的一键签到任务，错过零点不补跑。")
+        self.midnight_checkin.setChecked(load_settings().get("midnight_checkin", True))
+        self.midnight_checkin.toggled.connect(lambda enabled: save_settings({"midnight_checkin": enabled}))
+        schedule_row.addWidget(self.midnight_checkin)
+        header_layout.addLayout(schedule_row)
         outer.addWidget(self.header)
         self.navigation_placeholder = QLabel("正在准备功能菜单…")
         self.navigation_placeholder.setObjectName("workbenchGroup")
@@ -369,6 +379,7 @@ class DesktopWindow(QMainWindow):
         self.timer.timeout.connect(self.poll)
         self.timer.start(2000)
         self.global_checkin = GlobalCheckin(self)
+        self._last_midnight_checkin = load_settings().get("last_midnight_checkin", "")
         self.wheel_guard = theme.WheelGuard(self)
         application.installEventFilter(self.wheel_guard)
         self.search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
@@ -436,9 +447,21 @@ class DesktopWindow(QMainWindow):
             if self.on_ready:
                 self.on_ready()
 
+    def _check_midnight(self):
+        if not self.side.midnight_checkin.isChecked() or os.environ.get("APP_DISABLE_SCHEDULES") == "1":
+            return
+        now = datetime.now(timezone(timedelta(hours=8)))
+        if now.hour or now.minute or self.global_checkin.preparing:
+            return
+        today = now.date().isoformat()
+        if today != self._last_midnight_checkin and self.global_checkin.start(background_only=True):
+            self._last_midnight_checkin = today
+            save_settings({"last_midnight_checkin": today})
+
     def poll(self):
         if not self._service_ready:
             return
+        self._check_midnight()
         current = self.pages.currentWidget()
         function = getattr(current, "poll", None)
         if function: function()

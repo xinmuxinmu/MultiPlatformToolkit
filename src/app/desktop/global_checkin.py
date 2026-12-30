@@ -40,6 +40,7 @@ class CheckinTask:
     name: str
     state: str = "ready"
     busy: bool = False
+    background_safe: bool = True
 
 
 class GlobalCheckin(QObject):
@@ -48,6 +49,7 @@ class GlobalCheckin(QObject):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        self._background_only = False
         self._preparing = False
         self._pages: list = []
         self._watch: list = []
@@ -77,9 +79,10 @@ class GlobalCheckin(QObject):
         self._preparing = False
 
     # ------------------------------------------------------------------ 入口
-    def start(self) -> bool:
+    def start(self, *, background_only=False) -> bool:
         if self._preparing:
             return False
+        self._background_only = background_only
         self._dispatched = set()
         self._outcomes = {}
         self._pending_launch = {}
@@ -234,6 +237,8 @@ class GlobalCheckin(QObject):
                 self._record(page, task, "loading")
             elif task.state != "ready":
                 self._record(page, task, "unconfigured")
+            elif self._background_only and not task.background_safe:
+                self._record(page, task, "interactive")
             elif task.busy:
                 self._record(page, task, "running")
             else:
@@ -278,6 +283,9 @@ class GlobalCheckin(QObject):
         message = self._summary(names("started"), names("running"), names("failed"),
                                 names("unconfigured") + names("skipped"),
                                 names("loading"), names("disabled"))
+        interactive = names("interactive")
+        if interactive:
+            message += "零点自动签到已跳过可能操作浏览器或窗口的任务：" + "、".join(interactive) + "。"
         pending = names("pending")
         if pending or pending_pages:
             message = message.replace("一键签到：没有可执行的任务。", "一键签到：正在准备任务。")

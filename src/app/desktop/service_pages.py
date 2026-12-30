@@ -696,7 +696,7 @@ class SparkPage(QWidget):
 
     def checkin_tasks(self):
         return [CheckinTask("spark", "spark", self.SPARK_TASK_NAME,
-                            self.checkin_state(), self.checkin_busy())]
+                            self.checkin_state(), self.checkin_busy(), background_safe=False)]
 
     def checkin_start_status(self, keys):
         state = dict(self._checkin_launch) if self._checkin_launch else {}
@@ -1210,7 +1210,7 @@ class StarskyPage(QWidget):
 
     def checkin_tasks(self):
         return [CheckinTask("starsky", "starsky", "StarSky",
-                            self.checkin_state(), self.checkin_busy())]
+                            self.checkin_state(), self.checkin_busy(), background_safe=self._mode == "api")]
 
     def start_checkin(self, keys):
         """侧栏一键签到：不弹确认框直接提交 StarSky 签到。"""

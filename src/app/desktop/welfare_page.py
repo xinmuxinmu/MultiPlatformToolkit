@@ -329,7 +329,8 @@ class WelfarePage(QWidget):
             if page is None:
                 continue
             tasks.append(CheckinTask("signin", key, SIGNIN_LABELS[key],
-                                     page.checkin_state(), page.checkin_busy()))
+                                     page.checkin_state(), page.checkin_busy(),
+                                     background_safe=page.background_safe()))
         return tasks
 
     def start_checkin(self, keys):

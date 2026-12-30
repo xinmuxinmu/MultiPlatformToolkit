@@ -1,5 +1,6 @@
 """侧栏「一键签到」与剩余任务的一键执行开关（火花续期 / StarSky / AI 工具签到 / 高德地图）。"""
 import copy
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
 from PySide6.QtWidgets import QApplication
 
-from app import task_switches
+from app import task_switches, ui_settings
 from app.desktop import window as desktop
 from app.desktop.global_checkin import CheckinTask
 
@@ -451,6 +452,54 @@ class SidebarOneClickTests(unittest.TestCase):
 
     def page_index(self, window, name):
         return next(i for i, spec in enumerate(window.specs) if spec[0] == name)
+
+    def test_midnight_schedule_once_per_beijing_day_across_restart(self):
+        settings_path = self.switch_path.with_name("ui_settings.json")
+        with patch.object(ui_settings, "SETTINGS_FILE", settings_path), \
+                patch.object(desktop, "load_settings", ui_settings.load_settings), \
+                patch.dict(os.environ, APP_DISABLE_SCHEDULES="0"), patch.object(desktop, "datetime") as clock:
+            utc = datetime(2026, 12, 30, 15, 59, 59, tzinfo=timezone.utc)
+            clock.now.side_effect = lambda zone: utc.astimezone(zone)
+            window = self.make_window(FakeApiIo())
+            start = window.global_checkin.start = Mock(return_value=True)
+            self.assertTrue(window.side.midnight_checkin.isChecked())
+            window.poll()
+            start.assert_not_called()
+            utc += timedelta(seconds=1)
+            with patch.dict(os.environ, APP_DISABLE_SCHEDULES="1"):
+                window.poll()
+            start.assert_not_called()
+            window.poll()
+            window.poll()
+            start.assert_called_once_with(background_only=True)
+            self.assertEqual(ui_settings.load_settings()["last_midnight_checkin"], "2026-12-31")
+            window = self.make_window(FakeApiIo())
+            start = window.global_checkin.start = Mock(return_value=True)
+            window.poll()
+            utc += timedelta(days=1)
+            window.side.midnight_checkin.setChecked(False)
+            self.assertFalse(ui_settings.load_settings()["midnight_checkin"])
+            window.poll()
+            utc += timedelta(minutes=1)
+            window.side.midnight_checkin.setChecked(True)
+            window.poll()
+            start.assert_not_called()
+            utc += timedelta(days=1, minutes=-1)
+            window.poll()
+            start.assert_called_once_with(background_only=True)
+
+    def test_midnight_uses_switches_and_skips_interactive_tasks(self):
+        api = FakeApiIo()
+        window = self.make_window(api)
+        task_switches.set_task_enabled("music", "kugou", False)
+        self.assertTrue(window.global_checkin.start(background_only=True))
+        paths = [call[1] for call in api.calls]
+        self.assertIn("/qq/api/run", paths)
+        self.assertNotIn("/kugou/api/run", paths)
+        self.assertNotIn("/spark/Api/Init", paths)
+        self.assertNotIn("/spark/Time/runBatch", paths)
+        self.assertEqual([call[2] for call in api.calls if call[1] == "/signin/api/run"],
+                         [{"targets": ["weibo"]}])
 
     def test_sidebar_button_sits_under_search_in_header_and_disabled_before_ready(self):
         api = FakeApiIo()
