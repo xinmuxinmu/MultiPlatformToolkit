@@ -1,5 +1,6 @@
 """只领取当月普通档已解锁的乐迷值，测试不使用账号。"""
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import Mock, patch
 
@@ -7,6 +8,7 @@ from modules.qq_tasks import core, monthly_box as box
 
 
 NOW = 1798519849
+JAN = int(datetime(2027, 1, 1, 12, tzinfo=timezone(timedelta(hours=8))).timestamp())
 MID = "3100"
 KEY = MID + "-2026-12@2-77"
 
@@ -41,6 +43,32 @@ class MonthlyRewardsTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in music._medal_call.call_args_list],
                          ["GetBoxHomePage", "ClaimBoxRewards", "GetBoxHomePage", "GetBoxHomePage"])
         self.assertEqual(music._medal_call.call_args_list[1].args[2], {"RewardIDs": [KEY]})
+
+    def test_unpadded_month_box_id_and_reward_ids_are_accepted(self):
+        data = fixture()
+        data["BoxID"] = MID + "-2027-1"
+        data["EndTs"] = "1801411199"
+        key = MID + "-2027-1@2-77"
+        data["LevelItems"][0]["NormalRewards"][0]["ID"] = key
+        data["LevelItems"][0]["SuperRewards"][0]["ID"] = key + "1"
+        data["LevelItems"][1]["NormalRewards"][0]["ID"] = MID + "-2027-1@3-77"
+        after = deepcopy(data)
+        after["LevelItems"][0]["NormalRewards"][0]["Status"] = 2
+        music = Mock()
+        music._medal_call.side_effect = [(0, data), (0, {"MapResult": {key: 0}}), (0, after), (0, after)]
+        result = box.claim_available(music, MID, clock=lambda: JAN)
+        self.assertTrue(result["verified"])
+        self.assertEqual((result["count"], result["amount"]), (1, 50))
+        self.assertEqual(music._medal_call.call_args_list[1].args[2], {"RewardIDs": [key]})
+
+    def test_wrong_month_box_id_is_still_rejected(self):
+        data = fixture()
+        data["BoxID"] = MID + "-2027-1"
+        data["EndTs"] = "1801411199"
+        client = Mock()
+        client._medal_call.return_value = (0, data)
+        self.assertEqual(box.claim_available(client, MID, clock=lambda: NOW)["state"], "error")
+        self.assertEqual(client._medal_call.call_count, 1)
 
     def test_ambiguous_eligibility_or_other_singer_never_writes(self):
         for attr, val in (("BoxID", "3100-2026-11"), ("EndTs", "1790000000"), ("BoxStatus", True),

@@ -9,7 +9,9 @@ from .farm_actions import FarmError, _same_singer
 _API = "/game_smanor.Api/"
 _ACTIVITY = 1
 _ALLOWED = (104, 1018)
-_DIRECT_SEED = (100, 274)  # 天山雪莲。与乐迷花和需要展开的赛季种子袋分开核对。
+# 直接发放的赛季种子：274 天山雪莲（赛季 8）、319（2027-01 赛季 9 预览奖励）。
+# 与乐迷花 212 和需要展开的赛季种子袋分开核对。
+_DIRECT_SEEDS = ((100, 274), (100, 319))
 
 
 class SeasonPassError(FarmError):
@@ -70,7 +72,7 @@ def _reward_list(rows, *, allowed=False):
         count = _number(row.get("itemNum"), positive=True)
         if (row.get("cts") != [] or row.get("score") != ""
                 or _number(row.get("Bid")) != 0
-                or (allowed and (kind, item) not in (_ALLOWED, _DIRECT_SEED))):
+                or (allowed and (kind, item) != _ALLOWED and (kind, item) not in _DIRECT_SEEDS)):
             raise SeasonPassError("通行证奖励超出已核对的免费范围，未重复领取")
         counts[kind, item] = counts.get((kind, item), 0) + count
     return tuple((kind, item, count) for (kind, item), count in sorted(counts.items()))
@@ -211,7 +213,7 @@ def _inventory(data):
     return total
 
 
-def _readback(farm, singer, season, end, before, inventory, expected, clock, seed_before, *, direct=False):
+def _readback(farm, singer, season, end, before, inventory, expected, clock, seed_before, *, direct_seed=None):
     """未知写结果也只读一次；单项失败不妨碍取得其余安全状态。"""
     result = {"complete": False, "singer_matches": False, "activity_matches": False,
               "reward_states_confirmed": False, "progress_unchanged": False,
@@ -244,8 +246,8 @@ def _readback(farm, singer, season, end, before, inventory, expected, clock, see
     except Exception as exc:
         result["errors"].append(_safe_error(exc, "pass_info"))
     try:
-        if direct:
-            after_count = _seed_totals(farm.request(_API + "SeedList", {})).get(_DIRECT_SEED[1], 0)
+        if direct_seed:
+            after_count = _seed_totals(farm.request(_API + "SeedList", {})).get(direct_seed[1], 0)
         else:
             after_count = _inventory(farm.request(_API + "PropList", {}))
         result.update(inventory_after=after_count, inventory_delta=after_count - inventory,
@@ -255,7 +257,7 @@ def _readback(farm, singer, season, end, before, inventory, expected, clock, see
     result["complete"] = bool(not result["errors"] and all(result.get(key) is True for key in (
         "singer_matches", "activity_matches", "premium_locked", "reward_states_confirmed",
         "progress_unchanged", "inventory_confirmed")))
-    if direct:
+    if direct_seed:
         return result
     # 只读诊断：BOX预览可能被服务端直接展开。它不替代既有成功门槛。
     try:
@@ -293,14 +295,15 @@ def claim_free_season_pass(farm, singer, *, clock=time.time, direct_only=False):
         if not eligible:
             return _result("nothing_available", verified=True)
         kinds = {reward[:2] for row in eligible for reward in row["free"]}
-        direct = kinds == {_DIRECT_SEED}
-        if not direct and (direct_only or kinds != {_ALLOWED}):
+        single = next(iter(kinds)) if len(kinds) == 1 else None
+        direct_seed = single if single in _DIRECT_SEEDS else None
+        if not direct_seed and (direct_only or kinds != {_ALLOWED}):
             return _result("skipped")
         amount = sum(reward[2] for row in eligible for reward in row["free"])
-        expected = ((*(_DIRECT_SEED if direct else _ALLOWED), amount),)
+        expected = ((*(direct_seed or _ALLOWED), amount),)
         seed_before, seed_error = None, None
-        if direct:
-            inventory = _seed_totals(farm.request(_API + "SeedList", {})).get(_DIRECT_SEED[1], 0)
+        if direct_seed:
+            inventory = _seed_totals(farm.request(_API + "SeedList", {})).get(direct_seed[1], 0)
         else:
             inventory = _inventory(farm.request(_API + "PropList", {}))
             try:
@@ -324,7 +327,7 @@ def claim_free_season_pass(farm, singer, *, clock=time.time, direct_only=False):
     except Exception as exc:
         failure = _safe_error(exc, "claim")
     readback = _readback(farm, singer, season, end, rows, inventory, amount, clock, seed_before,
-                         direct=direct)
+                         direct_seed=direct_seed)
     readback["response_shape"] = response_shape
     if seed_error is not None:
         readback["seed_readback"]["preview_error"] = seed_error

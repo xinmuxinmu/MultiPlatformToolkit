@@ -112,6 +112,19 @@ class SeasonPassTests(unittest.TestCase):
                 self.assertEqual(len(farm.writes()), int(mode != "missing_before"))
                 self.assertNotIn("PropList", [method for method, _ in farm.calls])
 
+    def test_new_season_direct_seed_is_claimed_with_seed_inventory(self):
+        farm = FakeFarm()
+        seeds = [reward(1, kind=100, item=319)]
+        farm.info["orderList"][0]["rewards"] = seeds
+        farm.response = {"rewards": seeds}
+        farm.seeds = []
+        farm.after_overrides["SeedList"] = {"seeds": [{"pId": 319, "num": "1"}]}
+        outcome = claim_free_season_pass(farm, 42, clock=lambda: farm.now, direct_only=True)
+        self.assertTrue(outcome["verified"])
+        self.assertEqual(outcome["rewards"], [{"itemType": 100, "itemId": 319, "itemNum": 1}])
+        self.assertEqual(outcome["readback"]["inventory_delta"], 1)
+        self.assertNotIn("PropList", [method for method, _ in farm.calls])
+
     def test_auto_mode_does_not_take_bags_or_mixed_tiers(self):
         for mixed in (False, True):
             farm = FakeFarm()

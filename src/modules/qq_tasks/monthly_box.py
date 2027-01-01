@@ -26,11 +26,15 @@ def _snapshot(client, mid, clock):
     if data.get("BoxStatus") != 1 or not data.get("BoxID"):
         return None
     now = clock()
-    box = mid + datetime.fromtimestamp(now, _BEIJING).strftime("-%Y-%m")
+    local = datetime.fromtimestamp(now, _BEIJING)
+    box = data["BoxID"]
+    # 2026-12 的服务端 BoxID 为 3100-2026-12，2027-01 变为 3100-2027-1（月份不补零）。
+    month = re.fullmatch(re.escape(mid) + r"-([0-9]{4})-([0-9]{1,2})", box)
     related = data.get("RelatedMedal")
     end = str(data.get("EndTs"))
     if (not isinstance(related, dict) or str(related.get("MedalID")) != mid
-            or data["BoxID"] != box or not re.fullmatch(r"[0-9]{10}", end) or int(end) <= now
+            or not month or int(month.group(1)) != local.year or int(month.group(2)) != local.month
+            or not re.fullmatch(r"[0-9]{10}", end) or int(end) <= now
             or _uint(data.get("BoxStatus")) != 1 or _uint(related.get("State")) not in (1, 2)):
         raise BoxError("宝箱月份或所属勋章未确认")
     exp = _uint(data.get("CurBoxExp"))
