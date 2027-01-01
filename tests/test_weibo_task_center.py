@@ -213,6 +213,31 @@ def test_claim_requires_independent_state_change_and_does_not_replay(tmp_path):
     assert "待确认" in second["items"][0]["reason"]
 
 
+def test_rejected_claim_with_unchanged_readback_allows_later_retry(tmp_path):
+    server = Server([task(status=2, done=1)])
+    original = server.__call__
+    reject_once = {"pending": True}
+
+    def transport(url, **kwargs):
+        if urlparse(url).path == "/c/checkin/ug/score/claim" and reject_once["pending"]:
+            reject_once["pending"] = False
+            return 200, {}, json.dumps({"ok": 0, "errno": 0, "msg": "操作太频繁"})
+        return original(url, **kwargs)
+
+    first = runner(tmp_path, transport).run(execute=True)
+    assert first["verified_claims"] == []
+    assert first["counts"]["claimable"] == 1
+    assert any("操作太频繁" in error for error in first["errors"])
+    assert "明确拒绝" in first["items"][0]["reason"]
+    assert "待确认" not in first["items"][0]["reason"]
+    assert json.loads((tmp_path / "pending.json").read_text("utf-8")) == {}
+
+    server.on_claim = lambda tid: server.rows[0].update(status=3)
+    second = runner(tmp_path, transport).run(execute=True)
+    assert second["verified_claims"] == ["1"]
+    assert second["counts"]["claimed"] == 1
+
+
 def test_timeout_after_server_commit_is_confirmed_without_retry(tmp_path):
     server = Server([task(status=2, done=1)])
 

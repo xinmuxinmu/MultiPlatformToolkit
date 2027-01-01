@@ -65,6 +65,10 @@ class TaskCenterError(RuntimeError):
     pass
 
 
+class TaskCenterRejected(TaskCenterError):
+    """服务端明确返回业务拒绝（ok 非 1），本次操作没有生效。"""
+
+
 class _LocalRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parsed = urlparse(newurl)
@@ -263,7 +267,7 @@ class TaskCenter:
         if str(data.get("ok")) != "1":
             code = self.clean(data.get("errno") or data.get("error_code") or data.get("ok"))
             message = self.clean(data.get("msg") or data.get("message") or "服务端拒绝")
-            raise TaskCenterError(f"任务中心拒绝（{code}）：{message}")
+            raise TaskCenterRejected(f"任务中心拒绝（{code}）：{message}")
         result = data.get("data")
         if not isinstance(result, dict):
             raise TaskCenterError("任务中心 data 字段格式异常")
@@ -418,8 +422,13 @@ class TaskCenter:
         self._remember(key, {"before": {k: row.get(k) for k in ("status", "num_done", "num")}})
         day = self.day
         error = ""
+        rejected = False
         try:
             operation()
+        except TaskCenterRejected as exc:
+            error = str(exc)
+            rejected = True
+            self.report["errors"].append(error)
         except TaskCenterError as exc:
             error = str(exc)
             self.report["errors"].append(error)
@@ -435,6 +444,16 @@ class TaskCenter:
                 self.report["readback_ok"] = False
             self.notes[tid] = "服务端已独立回读确认进度"
             return after
+        if rejected and after is not None:
+            # 服务端明确拒绝且同一任务日回读确认进度未变：结果已知，不是待确认写入。
+            # 解除待确认记录，后续运行可按实时状态重试，不再被当天永久挡住。
+            try:
+                self._remember(key, None)
+            except TaskCenterError as exc:
+                self.report["errors"].append(str(exc))
+                self.report["readback_ok"] = False
+            self.notes[tid] = error + "；服务端明确拒绝，回读确认进度未变化"
+            return None
         self.notes[tid] = (error + "；" if error else "") + "未确认服务端进度变化，保留待确认记录"
         return None
 
