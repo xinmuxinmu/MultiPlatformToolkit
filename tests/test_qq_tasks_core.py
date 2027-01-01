@@ -914,6 +914,7 @@ class ConfigAndDispatchTests(unittest.TestCase):
             ({"ok": True, "played": 1, "verified": True, "cleared": True}, 1, 0, 0),
             ({"ok": False, "played": 1, "verified": True, "cleared": False}, 0, 1, 1),
             ({"ok": True, "played": 1, "verified": False, "cleared": True}, 0, 0, 1),
+            ({"ok": True, "played": 0, "pending": 1}, 0, 0, 1),
             (uncertain, 0, 1, 1),
         ]
         for match, done, failed, pending in cases:

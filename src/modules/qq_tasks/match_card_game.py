@@ -16,6 +16,8 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from modules.qq_tasks import match_card_rules as rules
@@ -505,11 +507,57 @@ def _readback(client, http, pool, identity):
     return state, errors
 
 
-def play_free_match_card_game(client, pool_id):
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def _journal_path(client, pool, directory=None):
+    """Per account, pool and Beijing day journal; never stores order IDs."""
+    account = str(getattr(client, "uin", ""))
+    if not re.fullmatch(r"[0-9]{1,20}", account) or int(account) <= 0:
+        raise MatchCardGameError("卡了个卡当前账号身份未确认，未开局")
+    fingerprint = hashlib.sha256(account.encode()).hexdigest()[:24]
+    day = datetime.now(_BEIJING).strftime("%Y-%m-%d")
+    if directory is None:
+        from modules.qq_tasks import core
+        directory = core.HOME / "match_runs"
+    return Path(directory) / f"{day}-{fingerprint}-{pool}.json"
+
+
+def _load_journal(path):
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"unreadable": True}
+    return value if isinstance(value, dict) else {"unreadable": True}
+
+
+def _write_journal(path, record, *, create=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if create:
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False)
+    else:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+
+
+def _try_write_journal(path, record, *, create=False):
+    try:
+        _write_journal(path, record, create=create)
+        return True
+    except OSError:
+        return False
+
+
+def play_free_match_card_game(client, pool_id, *, journal_dir=None):
     """Run at most one existing free lyrics task; never draw or retry writes."""
     pool = _pool(pool_id)
     before_balance = _home(client, pool)
     task = _task(_tasks(client, pool), pool)
+    identity = _identity(task)
     http = MatchCardHTTP(client)
     before = _start_page(http, pool)
     if before["remaining"] == 0:
@@ -518,8 +566,46 @@ def play_free_match_card_game(client, pool_id):
                 "balance_after": before_balance, "msg": "卡了个卡今日已通关或无免费次数（HTTP确认）"}
     if before["rule_id"] <= 0:
         raise MatchCardGameError("卡了个卡首页未返回有效真实心跳规则，未开局")
+    journal = _journal_path(client, pool, journal_dir)
+    previous = _load_journal(journal)
+    attempts = 1
+    if previous is not None:
+        if previous.get("unreadable"):
+            raise MatchCardGameError("卡了个卡执行记录无法读取，未重复开局")
+        if previous.get("verified") is True:
+            # A verified day is never replayed, including a real-timeout fail.
+            if previous.get("state") == "verified":
+                return {"ok": True, "verified": True, "already": True, "played": 0,
+                        "remaining": before["remaining"], "earned": 0,
+                        "balance_before": before_balance, "balance_after": before_balance,
+                        "msg": "卡了个卡今日免费局已核实，未重复开局"}
+            return {"ok": False, "verified": True, "already": True, "played": 0,
+                    "cleared": False, "remaining": before["remaining"], "earned": 0,
+                    "balance_before": before_balance, "balance_after": before_balance,
+                    "msg": "卡了个卡今日真实超时记录已核验，未再次挑战"}
+        # An unconfirmed earlier attempt is reconciled read-only first. Only when
+        # the free chance, draw balance and task progress are all exactly equal to
+        # the pre-attempt snapshot may one continuation attempt be made.
+        after, read_errors = _readback(client, http, pool, identity)
+        attempts = previous.get("attempts") if type(previous.get("attempts")) is int else 1
+        unchanged = (not read_errors
+                     and previous.get("remaining_before") == before["remaining"] == after.get("remaining")
+                     and previous.get("balance_before") == before_balance == after.get("balance")
+                     and after.get("task_progress") == 0)
+        if not unchanged or attempts >= 2:
+            _try_write_journal(journal, {**previous, "state": "pending_verification",
+                                          "verified": False, "readback": after})
+            raise MatchCardGameError("卡了个卡上次执行结果尚未确认，未重复开局",
+                                     changed=True, readback=after)
+        attempts += 1
     options = _reward_options(http, pool)
     maps = _verify_assets()
+    record = {"remaining_before": before["remaining"], "balance_before": before_balance,
+              "attempts": attempts, "verified": False}
+    try:
+        _write_journal(journal, {**record, "state": "start_attempted"}, create=previous is None)
+    except OSError:
+        raise MatchCardGameError("卡了个卡执行记录未能保存，未开局") from None
     # This call may have succeeded even if its response is lost: never retry it.
     readback = None
     try:
@@ -528,6 +614,7 @@ def play_free_match_card_game(client, pool_id):
             raise MatchCardGameError("卡了个卡开局凭证未确认，未重新生成订单")
         order = order.strip()
         start = http.request("StartGame", {"OrderID": order, "CardPoolID": pool})
+        _try_write_journal(journal, {**record, "state": "playing"})
         result = _MatchSession(http, order, before["rule_id"]).play(start, maps)
         settled, settle_error = None, False
         try:
@@ -544,6 +631,8 @@ def play_free_match_card_game(client, pool_id):
             if (status != 2 or after["balance"] != before_balance
                     or after["remaining"] != before["remaining"]):
                 raise MatchCardGameError("卡了个卡真实超时结果与服务端状态未一致，未确认完成", readback=after)
+            _try_write_journal(journal, {**record, "state": "failed", "verified": True,
+                                         "earned": 0, "remaining_after": after["remaining"]})
             return {"ok": False, "verified": True, "already": False, "played": 1,
                     "cleared": False, "earned": 0, "remaining": after["remaining"],
                     "balance_before": before_balance, "balance_after": after["balance"],
@@ -559,6 +648,9 @@ def play_free_match_card_game(client, pool_id):
                 or after["remaining"] != before["remaining"] - 1
                 or after["balance"] != before_balance + earned):
             raise MatchCardGameError("卡了个卡已结算，但免费次数或抽卡到账增量尚未确认", readback=after)
+        _try_write_journal(journal, {**record, "state": "verified", "verified": True,
+                                     "earned": earned, "remaining_after": after["remaining"],
+                                     "balance_after": after["balance"]})
         return {"ok": True, "verified": True, "already": False, "played": 1,
                 "cleared": True, "earned": earned, "remaining": after["remaining"],
                 "balance_before": before_balance, "balance_after": after["balance"],
@@ -568,11 +660,15 @@ def play_free_match_card_game(client, pool_id):
     except MatchCardGameError as exc:
         if readback is None:
             readback, _errors = _readback(client, http, pool, _identity(task))
+        _try_write_journal(journal, {**record, "state": "pending_verification",
+                                     "verified": False, "readback": readback})
         exc.changed = True
         exc.readback = readback
         raise
     except Exception:
         if readback is None:
             readback, _errors = _readback(client, http, pool, _identity(task))
+        _try_write_journal(journal, {**record, "state": "pending_verification",
+                                     "verified": False, "readback": readback})
         raise MatchCardGameError("卡了个卡本局状态未确认，未重开或重复结算",
                                  changed=True, readback=readback) from None

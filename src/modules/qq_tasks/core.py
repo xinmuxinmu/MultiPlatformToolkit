@@ -2193,14 +2193,14 @@ class Task:
                                  and match.get("cleared") is True and match.get("ok") is True)
                     if confirmed:
                         result["done"] += 1
-                    elif match.get("played"):
+                    elif match.get("played") or match.get("pending"):
                         result["pending"] += 1
                     else:
                         result["skipped"] += 1
                     if match.get("ok") is not True:
                         result["fail"] += 1
                     level = ("success" if confirmed else "warn" if match.get("played")
-                             or match.get("ok") is not True else "info")
+                             or match.get("pending") or match.get("ok") is not True else "info")
                     self.log(level, f"抽卡页 {pool}："
                                     f"{match.get('msg') or '卡了个卡免费状态已核对'}")
                 except QQError as exc:

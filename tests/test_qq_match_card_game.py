@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import random
 import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -64,10 +65,12 @@ class Client:
     uin = "123456"
     user_agent = "QQ_HTTP_TEST"
 
-    def __init__(self, before=1, after=6, tasks_before=None, tasks_after=None):
+    def __init__(self, before=1, after=6, tasks_before=None, tasks_after=None,
+                 homes=None, tasks=None):
         self.medal_calls = []
-        self.home_responses = [home(before), home(after)]
-        self.task_responses = [tasks_before or [task()], tasks_after or [task()]]
+        self.home_responses = [home(before), home(after)] if homes is None else list(homes)
+        self.task_responses = ([tasks_before or [task()], tasks_after or [task()]]
+                               if tasks is None else list(tasks))
 
     def _medal_call(self, module, method, param):
         self.medal_calls.append((module, method, param))
@@ -248,11 +251,17 @@ class SessionTests(unittest.TestCase):
 class FlowTests(unittest.TestCase):
     def run_flow(self, *, client=None, remaining=1, after_remaining=0, status=1, earned=5,
                  settle_error=False, local_clear=True, rule_id=7, session_error=None,
-                 write_error_method=None, order="private-order"):
+                 write_error_method=None, order="private-order", journal_dir=None,
+                 pages=None):
         client = client or Client(after=1 + earned)
         calls = []
-        pages = [{"LeftPlayTimes": remaining, "RuleID": rule_id},
-                 {"LeftPlayTimes": after_remaining, "RuleID": rule_id}]
+        pages = list(pages) if pages is not None else [
+            {"LeftPlayTimes": remaining, "RuleID": rule_id},
+            {"LeftPlayTimes": after_remaining, "RuleID": rule_id}]
+        if journal_dir is None:
+            temp = tempfile.TemporaryDirectory()
+            self.addCleanup(temp.cleanup)
+            journal_dir = temp.name
 
         def request(_self, method, param):
             calls.append((method, dict(param)))
@@ -285,7 +294,7 @@ class FlowTests(unittest.TestCase):
             session.return_value.play.side_effect = session_error
             session.return_value.play.return_value = facts
             try:
-                result = game.play_free_match_card_game(client, "974419-1")
+                result = game.play_free_match_card_game(client, "974419-1", journal_dir=journal_dir)
             except Exception as exc:
                 exc.test_calls = calls
                 exc.test_client = client
@@ -396,15 +405,100 @@ class FlowTests(unittest.TestCase):
             self.assertNotIn("StartGame", [c[0] for c in error.exception.test_calls])
 
     def test_asset_change_stops_before_any_order(self):
-        with patch.object(game, "_verify_assets", side_effect=game.MatchCardGameError("version")), \
-                patch.object(game.MatchCardHTTP, "request", side_effect=[
-                    {"LeftPlayTimes": 1, "RuleID": 7},
-                    {"RewardList": [{"RewardNum": 5}]}]) as request:
-            with self.assertRaises(game.MatchCardGameError) as error:
-                game.play_free_match_card_game(Client(), "974419-1")
+        with tempfile.TemporaryDirectory() as journal:
+            with patch.object(game, "_verify_assets", side_effect=game.MatchCardGameError("version")), \
+                    patch.object(game.MatchCardHTTP, "request", side_effect=[
+                        {"LeftPlayTimes": 1, "RuleID": 7},
+                        {"RewardList": [{"RewardNum": 5}]}]) as request:
+                with self.assertRaises(game.MatchCardGameError) as error:
+                    game.play_free_match_card_game(Client(), "974419-1", journal_dir=journal)
+            self.assertEqual(list(Path(journal).glob("*.json")), [])
         self.assertFalse(error.exception.changed)
         self.assertEqual([call.args[0] for call in request.call_args_list],
                          ["GetStartPage", "GetRewardInfo"])
+
+
+class JournalTests(unittest.TestCase):
+    """An interrupted free game is reconciled read-only and resumed at most once."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.journal = self.temp.name
+
+    def flow(self, **kwargs):
+        return FlowTests.run_flow(self, journal_dir=self.journal, **kwargs)
+
+    def journal_files(self):
+        return sorted(Path(self.journal).glob("*.json"))
+
+    def read_journal(self):
+        return json.loads(self.journal_files()[0].read_text(encoding="utf-8"))
+
+    def test_start_is_journaled_before_write_and_success_is_verified(self):
+        self.flow()
+        saved = self.read_journal()
+        self.assertNotIn("private-order", json.dumps(saved))
+        self.assertEqual((saved["state"], saved["verified"], saved["earned"]), ("verified", True, 5))
+        self.assertEqual((saved["attempts"], saved["remaining_before"], saved["balance_before"]),
+                         (1, 1, 1))
+
+    def test_unconfirmed_start_with_unchanged_readback_resumes_once(self):
+        with self.assertRaises(game.MatchCardGameError) as first:
+            self.flow(client=Client(before=1, after=1), after_remaining=1,
+                      write_error_method="StartGame")
+        self.assertTrue(first.exception.changed)
+        saved = self.read_journal()
+        self.assertEqual((saved["state"], saved["verified"], saved["attempts"]),
+                         ("pending_verification", False, 1))
+        resumed, calls, *_rest = self.flow(
+            client=Client(homes=[home(1), home(1), home(6)],
+                          tasks=[[task()], [task()], [task()]]),
+            pages=[{"LeftPlayTimes": 1, "RuleID": 7}, {"LeftPlayTimes": 1, "RuleID": 7},
+                   {"LeftPlayTimes": 0, "RuleID": 7}])
+        self.assertTrue(resumed["ok"])
+        self.assertTrue(resumed["verified"])
+        self.assertEqual(resumed["earned"], 5)
+        self.assertEqual([c[0] for c in calls],
+                         ["GetStartPage", "GetStartPage", "GetRewardInfo", "GenerateOrderID",
+                          "StartGame", "SettleGame", "GetStartPage"])
+        saved = self.read_journal()
+        self.assertEqual((saved["state"], saved["verified"], saved["attempts"]),
+                         ("verified", True, 2))
+
+    def test_changed_readback_after_unconfirmed_attempt_is_not_reopened(self):
+        with self.assertRaises(game.MatchCardGameError):
+            self.flow(client=Client(before=1, after=1), after_remaining=1,
+                      write_error_method="StartGame")
+        with self.assertRaises(game.MatchCardGameError) as again:
+            self.flow(client=Client(before=1, after=6), remaining=1, after_remaining=0)
+        self.assertTrue(again.exception.changed)
+        self.assertEqual(again.exception.readback, {"remaining": 0, "balance": 6, "task_progress": 0})
+        self.assertNotIn("GenerateOrderID", [c[0] for c in again.exception.test_calls])
+        self.assertEqual(self.read_journal()["state"], "pending_verification")
+
+    def test_second_unconfirmed_attempt_is_never_reopened(self):
+        with self.assertRaises(game.MatchCardGameError):
+            self.flow(client=Client(before=1, after=1), after_remaining=1,
+                      write_error_method="StartGame")
+        path = self.journal_files()[0]
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["attempts"] = 2
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        with self.assertRaises(game.MatchCardGameError) as again:
+            self.flow(client=Client(before=1, after=1), after_remaining=1)
+        self.assertTrue(again.exception.changed)
+        self.assertNotIn("GenerateOrderID", [c[0] for c in again.exception.test_calls])
+
+    def test_verified_real_timeout_record_is_not_challenged_again(self):
+        failed, *_rest = self.flow(local_clear=False, status=2, after_remaining=1, earned=0)
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["verified"])
+        saved = self.read_journal()
+        self.assertEqual((saved["state"], saved["verified"]), ("failed", True))
+        again, calls, *_rest = self.flow(remaining=1, after_remaining=1)
+        self.assertEqual((again["ok"], again["already"], again["played"]), (False, True, 0))
+        self.assertEqual([c[0] for c in calls], ["GetStartPage"])
 
 
 class TransportTests(unittest.TestCase):

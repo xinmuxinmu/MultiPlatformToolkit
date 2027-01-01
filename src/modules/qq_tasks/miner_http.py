@@ -284,6 +284,11 @@ def _validate_trace(result, level, began_ms, ended_ms, elapsed):
     return request, score
 
 
+def _reward_name(name):
+    """Official lyric-card draw rewards: 抽卡机会 / 抽卡次数, optionally card-prefixed."""
+    return "抽卡" in name and ("机会" in name or "次数" in name)
+
+
 def _boolean(value):
     if value in (None, False, 0, "0"):
         return False
@@ -325,15 +330,31 @@ def _play_order(http, runner, pool, state):
     final = http.request("SettleGame", {"OrderID": order}).get("SettleInfo")
     if not isinstance(final, dict):
         raise MinerGameError("星光矿工最终结算尚未确认，未重复提交")
-    reward = final.get("RewardInfo", {})
+    reward = final.get("RewardInfo")
+    if reward is None:
+        reward = {}
     if not isinstance(reward, dict):
         raise MinerGameError("星光矿工抽卡奖励格式未确认，未重复提交")
-    earned = _number(reward.get("RewardNum", 0), maximum=3)
-    if (earned and reward.get("RewardName") not in ("抽卡机会", "抽卡次数")
-            or _number(final.get("FinalScore", 0), minimum=-1_000_000, maximum=1_000_000) != scores[-1]):
-        raise MinerGameError("星光矿工最终分数或抽卡奖励未确认，未重复提交")
+    raw_num = reward.get("RewardNum")
+    earned = 0 if raw_num is None else _number(raw_num, maximum=3)
+    # The official page reads SettleInfo.FinalScore optionally (falsy means it
+    # falls back to the local score). Per-level CurrentScore was already
+    # confirmed by SettleLevel, so only compare FinalScore when it is present.
+    final_score = final.get("FinalScore")
+    if final_score is not None:
+        final_score = _number(final_score, minimum=-1_000_000, maximum=1_000_000)
+    name = reward.get("RewardName")
+    name = name.strip() if isinstance(name, str) else ""
+    name_ok = bool(name) and len(name) <= 32 and all(c.isprintable() for c in name) and _reward_name(name)
+    diagnosis = {"expected_score": scores[-1], "final_score_present": final_score is not None,
+                 "final_score": final_score, "reward_num": earned, "reward_name_ok": name_ok}
+    if name:
+        diagnosis["reward_name"] = name[:32]
+    if (earned and not name_ok) or (final_score is not None and final_score != scores[-1]):
+        raise MinerGameError("星光矿工最终分数或抽卡奖励未确认，未重复提交", readback=diagnosis)
     return {"settled": True, "earned": earned, "levels": len(scores),
-            "scores": scores, "catches": catches, "duration_ms": total_ms}
+            "scores": scores, "catches": catches, "duration_ms": total_ms,
+            "final_score_present": final_score is not None, "reward_name_ok": name_ok}
 
 
 def _save(marker, value, *, create=False):
@@ -422,6 +443,13 @@ def play_free_miner_game(client, pool_id, *, journal_dir=None):
                 "state": "settled",
                 "msg": f"星光矿工 HTTP 免费游玩 {len(rows)} 局，已核实获得 {sum(r['earned'] for r in rows)} 次抽卡机会"}
     except Exception as exc:
+        # Keep safe numeric settlement diagnostics so an unconfirmed final check
+        # can be traced without storing raw responses or reward credentials.
+        if isinstance(getattr(exc, "readback", None), dict):
+            for key in ("expected_score", "final_score_present", "final_score",
+                        "reward_num", "reward_name_ok", "reward_name"):
+                if key in exc.readback:
+                    readback[key] = exc.readback[key]
         # Read-only recovery, including a lost StartGame/settlement response.
         if changed:
             try:

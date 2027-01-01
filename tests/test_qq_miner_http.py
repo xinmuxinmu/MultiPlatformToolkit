@@ -197,7 +197,43 @@ class OrderProtocolTests(unittest.TestCase):
             miner._play_order(http, runner, "123-1", {"role": ""})
         self.assertEqual(http.request.call_count, 3)
 
+    def _final(self, settle):
+        http, runner = Mock(), Mock()
+        http.request.side_effect = [{"OrderID": "fixture"}, level(),
+            {"SettleInfo": {"LevelNo": 1, "CurrentScore": 100, "IsPassed": True, "IsCleared": True}},
+            {"SettleInfo": settle}]
+        runner.play.return_value = trace()
+        with (patch.object(miner.time, "time", side_effect=[1900000000, 1900000001]),
+              patch.object(miner.time, "monotonic", side_effect=[1, 2])):
+            return miner._play_order(http, runner, "123-1", {"role": ""}), http
 
+    def test_prefixed_reward_name_and_absent_final_score_are_accepted(self):
+        cases = [({"FinalScore": 100, "RewardInfo": {"RewardNum": 1, "RewardName": "歌词卡抽卡机会"}}, 1),
+                 ({"RewardInfo": {"RewardNum": 1, "RewardName": "抽卡机会"}}, 1),
+                 ({"FinalScore": None, "RewardInfo": {"RewardNum": 1, "RewardName": "抽卡次数"}}, 1)]
+        for settle, earned in cases:
+            with self.subTest(settle=settle):
+                result, _http = self._final(settle)
+                self.assertEqual(result["earned"], earned)
+
+    def test_failed_game_without_reward_info_is_zero_earned(self):
+        http, runner = Mock(), Mock()
+        http.request.side_effect = [{"OrderID": "fixture"}, level(),
+            {"SettleInfo": {"LevelNo": 1, "CurrentScore": 100, "IsPassed": False, "IsCleared": False}},
+            {"SettleInfo": {}}]
+        runner.play.return_value = trace()
+        with (patch.object(miner.time, "time", side_effect=[1900000000, 1900000001]),
+              patch.object(miner.time, "monotonic", side_effect=[1, 2])):
+            result = miner._play_order(http, runner, "123-1", {"role": ""})
+        self.assertEqual(result["earned"], 0)
+
+    def test_conflicting_final_score_or_unknown_reward_name_keep_diagnostics(self):
+        for settle in ({"FinalScore": 999, "RewardInfo": {"RewardNum": 1, "RewardName": "抽卡机会"}},
+                       {"FinalScore": 100, "RewardInfo": {"RewardNum": 1, "RewardName": "乐迷值"}}):
+            with self.subTest(settle=settle), self.assertRaises(miner.MinerGameError) as error:
+                self._final(settle)
+            self.assertEqual(error.exception.readback["expected_score"], 100)
+            self.assertIn("reward_name_ok", error.exception.readback)
 class ExecutionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
