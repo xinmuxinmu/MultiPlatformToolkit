@@ -68,8 +68,8 @@ QR_PLATFORMS = {
         "clientver": 12510,
         "button": "扫码登录（酷狗概念版提现）",
         "title": "酷狗概念版提现扫码登录",
-        "hint": "扫码后自动保存登录态及接口返回的微信授权；缺少 openid 时，在下方「微信授权」单独补填即可。",
-        "tip": "用酷狗概念版 App 扫码并确认。若接口未返回微信 openid，请先在 App 提现页完成微信授权，再在「微信授权」填写 userid#openid，无需重填 token。",
+        "hint": "酷狗 App 扫码保存登录态；已有账号可点「微信扫码补全授权」，用提现微信扫码后自动保存 openid，无需重填 token。",
+        "tip": "用酷狗概念版 App 扫码并确认。若未读取到微信 openid，保存后点「微信扫码补全授权」，再用提现所用的微信扫码确认。",
     },
 }
 
@@ -166,6 +166,23 @@ _lock = threading.RLock()
 
 def info(platform: str) -> dict:
     """返回某个平台的快捷登录能力，供页面决定是否显示登录按钮。"""
+    if platform == "kugou_withdraw":
+        return {"supported": True, "mode": "wechat", "button": "微信扫码登录",
+                "title": "酷狗概念版微信扫码登录",
+                "hint": "用提现所用的微信扫码并确认，一次保存酷狗账号和微信授权。",
+                "tip": "请用已绑定酷狗概念版的提现微信扫码，在微信中确认登录。",
+                "app_qr_supported": True}
+    if platform == "kuaishou":
+        return {"supported": True, "mode": "qr", "button": "扫码登录（快手）",
+                "title": "快手扫码登录", "hint": "登录链路尚未接通：账号核验被官方请求校验拒绝（业务码 50），尚不能确认登录成功。",
+                "tip": "请用快手 App 扫码并确认；当前账号核验仍被官方请求校验拒绝，完整登录尚未接通。",
+                "sms_supported": True, "sms_button": "手机号登录"}
+    if platform == "telecom":
+        return {"supported": True, "mode": "qr", "button": "官网扫码诊断（中国电信）",
+                "title": "中国电信官网扫码诊断",
+                "hint": "可用「官方活动短信登录」验证手机号登录链路，真实短信登录尚待验收。AI奇遇扫码登录尚未接通，已观察到官网回调 HTTP 412；也可填写账密或导入已有活动会话。",
+                "tip": "此入口用于诊断中国电信官网扫码，尚不能作为已可用的 AI奇遇登录方式；官网确认后还需活动授权，活动会话核验通过后才保存。",
+                "sms_supported": True, "sms_button": "官方活动短信登录"}
     if platform in QR_PLATFORMS:
         meta = QR_PLATFORMS[platform]
         return {"supported": True, "mode": "qr", "button": meta["button"],
@@ -240,7 +257,11 @@ def _login_get(path: str, extra: dict, appid: int, clientver: int) -> dict:
 
 
 def qr_start(platform: str) -> dict:
-    """向酷狗登录接口要一张二维码，返回二维码 key 与 base64 图片。"""
+    """向对应官方登录接口获取二维码。"""
+    if platform in {"telecom", "kuaishou"}:
+        from importlib import import_module
+        module = import_module(".telecom_qr" if platform == "telecom" else ".kuaishou_login", __package__)
+        return module.create()
     meta = _qr_meta(platform)
     appid, clientver = meta["appid"], meta["clientver"]
     data = _login_get("/v2/qrcode", {
@@ -257,6 +278,10 @@ def qr_start(platform: str) -> dict:
 
 def qr_poll(platform: str, key: str) -> dict:
     """查询扫码状态；确认登录（status=4）后把账号写入当前平台配置。"""
+    if platform in {"telecom", "kuaishou"}:
+        from importlib import import_module
+        module = import_module(".telecom_qr" if platform == "telecom" else ".kuaishou_login", __package__)
+        return module.poll(key)
     meta = _qr_meta(platform)
     if not str(key or "").strip():
         _fail("缺少二维码 key，请重新获取二维码")
@@ -289,6 +314,45 @@ def qr_poll(platform: str, key: str) -> dict:
             "msg": f"扫码状态查询失败（error_code={data.get('error_code')}），点「换一张」重试"}
 
 
+def qr_cancel(platform: str, key: str) -> dict:
+    if platform in {"telecom", "kuaishou"}:
+        from importlib import import_module
+        module = import_module(".telecom_qr" if platform == "telecom" else ".kuaishou_login", __package__)
+        return module.cancel(key)
+    _qr_meta(platform)
+    return {"stage": "cancelled", "msg": "已停止查询本次二维码"}
+
+
+def sms_send(platform: str, phone: str, *, agreed=False) -> dict:
+    if platform == "telecom":
+        from . import telecom_sms
+        return telecom_sms.send(phone, agreed=agreed)
+    if platform != "kuaishou":
+        _fail("该平台尚不支持短信登录")
+    from . import kuaishou_sms
+    return kuaishou_sms.send(phone)
+
+
+def sms_confirm(platform: str, key: str, code: str) -> dict:
+    if platform == "telecom":
+        from . import telecom_sms
+        return telecom_sms.confirm(key, code)
+    if platform != "kuaishou":
+        _fail("该平台尚不支持短信登录")
+    from . import kuaishou_sms
+    return kuaishou_sms.confirm(key, code)
+
+
+def sms_cancel(platform: str, key: str) -> dict:
+    if platform == "telecom":
+        from . import telecom_sms
+        return telecom_sms.cancel(key)
+    if platform != "kuaishou":
+        _fail("该平台尚不支持短信登录")
+    from . import kuaishou_sms
+    return kuaishou_sms.cancel(key)
+
+
 def _save_kugou_account(platform: str, token: str, userid: str) -> str:
     """把扫码得到的 token 写成一行账号配置；同一 userid 已存在则原地更新并保留备注。"""
     from . import core
@@ -316,8 +380,12 @@ def _nickname_from_profile(profile) -> str:
     if not isinstance(profile, dict):
         return ""
     candidates = []
-    for container in (profile, profile.get("account"), profile.get("userinfo"),
-                      profile.get("user_info"), profile.get("user")):
+    containers = [profile, profile.get("base"), profile.get("account"), profile.get("userinfo"),
+                  profile.get("user_info"), profile.get("user"), profile.get("third_info")]
+    data = profile.get("data")
+    if isinstance(data, dict) and str(profile.get("status")) == "1":
+        containers.append(data.get("third_info"))
+    for container in containers:
         if isinstance(container, dict):
             candidates.extend([container.get("nickname"), container.get("nick_name"), container.get("name")])
     for value in candidates:
@@ -327,15 +395,37 @@ def _nickname_from_profile(profile) -> str:
 
 
 def _openid_from_profile(profile) -> str:
-    if not isinstance(profile, dict):
+    """读取实际返回的微信授权，兼容原生授权换取结果的 third_info 结构。
+
+    不搜索任意嵌套字段：合作方或 QQ 的 openid 不能当作提现微信身份。
+    """
+    def usable(container):
+        if not isinstance(container, dict):
+            return False
+        if container.get("partner") is not None and str(container["partner"]) != "2":
+            return False
+        # 扫码成功为 status=4，微信授权成功为 status=1。
+        return container.get("status") is None or str(container["status"]) in ("1", "4")
+
+    if not usable(profile):
         return ""
-    for container in (profile, profile.get("account"), profile.get("userinfo"),
-                      profile.get("user_info"), profile.get("user"),
-                      profile.get("wechat"), profile.get("wechat_auth")):
-        if isinstance(container, dict):
+    containers = [profile, profile.get("account"), profile.get("userinfo"),
+                  profile.get("user_info"), profile.get("user"),
+                  profile.get("wechat"), profile.get("wechat_auth")]
+    # get_wechat_auth 成功返回 data.third_info，而非普通登录资料中的 openid。
+    data = profile.get("data")
+    if usable(data) and str(profile.get("status")) == "1":
+        containers.append(data.get("third_info"))
+    containers.extend(container.get("third_info") for container in tuple(containers)
+                      if usable(container))
+    for container in containers:
+        if usable(container):
             value = container.get("openid")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+            if isinstance(value, str):
+                value = value.strip()
+                if (value and value.lower() not in ("0", "-", "null", "none", "undefined")
+                        and not any(ch in value for ch in "#\r\n")):
+                    return value
     return ""
 
 
@@ -393,8 +483,8 @@ def _finish_kugou_withdraw_login(token: str, userid: str, qr_profile=None) -> di
     if openid:
         msg = f"登录成功，已把账号「{remark}」写入配置"
     else:
-        msg = (f"登录成功，已把账号「{remark}」的 token / userid 写入配置；提现还需要 openid，"
-               f"请在 App 提现页完成微信授权，再在「微信授权」填写 {userid}#openid")
+        msg = (f"登录成功，已把账号「{remark}」的 token / userid 写入配置；提现还需要 openid。"
+               + kugou_withdraw.missing_wechat_auth_message(userid))
     return {"stage": "success", "userid": userid, "name": remark,
             "has_openid": bool(openid), "msg": msg}
 

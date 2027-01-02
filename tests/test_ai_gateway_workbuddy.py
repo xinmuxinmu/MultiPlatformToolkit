@@ -17,11 +17,19 @@ if str(SRC) not in sys.path:
 
 from modules.ai_gateway.base import GatewayError
 from modules.ai_gateway.core import Gateway
+from modules.ai_gateway.providers import workbuddy
 from modules.ai_gateway.providers.workbuddy import WorkBuddyProvider, WorkBuddyAIProvider
 from modules.ai_gateway.store import AccountStore
 
 
 class WorkBuddyGatewayTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        journal_patch = patch.object(workbuddy, "CHECKIN_JOURNAL_HOME", Path(temporary.name))
+        journal_patch.start()
+        self.addCleanup(journal_patch.stop)
+
     def provider(self, handler, cls=WorkBuddyProvider):
         transport = httpx.MockTransport(handler)
         return cls(client_factory=lambda **kwargs: httpx.Client(transport=transport, **kwargs))
@@ -295,20 +303,23 @@ class WorkBuddyGatewayTests(unittest.TestCase):
         self.assertEqual(imported["count"], 1)
         self.assertFalse(imported["accounts"][0]["enabled"])
 
-    def test_already_signed_skips_claim_and_business_idempotency_is_success(self):
+    def test_already_signed_skips_claim_and_already_code_requires_readback(self):
         paths = []
         def handler(request):
             paths.append(request.url.path)
             self.assertEqual(request.url.host, "www.workbuddy.cn")
             return httpx.Response(200, json={"code": 0, "data": {"today_checked_in": True}})
         provider = self.provider(handler)
-        result = provider.checkin({"access_token": "access", "realm": "cn"})
+        result = provider.checkin({"access_token": "access", "realm": "cn", "uid": "already-user"})
         self.assertEqual(result["status"], "already")
         self.assertEqual(paths, ["/v2/billing/meter/checkin-activity-status"])
         replies = iter([httpx.Response(200, json={"code": 0, "data": {"today_checked_in": False}}),
-                        httpx.Response(400, json={"code": 10001})])
+                        httpx.Response(200, json={"code": 0, "data": {"Response": {"Data": {"Accounts": []}}}}),
+                        httpx.Response(400, json={"code": 10001}),
+                        httpx.Response(200, json={"code": 0, "data": {"today_checked_in": True}}),
+                        httpx.Response(200, json={"code": 0, "data": {"Response": {"Data": {"Accounts": []}}}})])
         provider = self.provider(lambda r: next(replies))
-        self.assertEqual(provider.checkin({"access_token": "access"})["status"], "already")
+        self.assertEqual(provider.checkin({"access_token": "access", "uid": "claim-user"})["status"], "already")
 
     def test_dry_and_international_checkin_have_no_network(self):
         provider = self.provider(lambda r: self.fail("unexpected network"))
@@ -324,10 +335,10 @@ class WorkBuddyGatewayTests(unittest.TestCase):
                     return httpx.Response(200, json={"code": 0, "data": state})
                 provider = self.provider(handler)
                 if state:
-                    self.assertEqual(provider.checkin({"access_token": "access"})["status"], "skipped")
+                    self.assertEqual(provider.checkin({"access_token": "access", "uid": "inactive-user"})["status"], "skipped")
                 else:
                     with self.assertRaises(GatewayError):
-                        provider.checkin({"access_token": "access"})
+                        provider.checkin({"access_token": "access", "uid": "unknown-user"})
                 self.assertEqual(paths, ["/v2/billing/meter/checkin-activity-status"])
 
 

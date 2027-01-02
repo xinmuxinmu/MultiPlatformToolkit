@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QFormLayout, QHBoxLayout, QLayout, QLineEdit, QListWidget, QListWidgetItem,
+    QCheckBox, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLayout, QLineEdit, QListWidget, QListWidgetItem,
     QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -48,6 +48,21 @@ _KEY_LABELS = {
     "day_apply_count": "今日已提次数", "max_apply_count": "每日上限", "within_window": "开窗中",
     "phone_tail": "手机尾号", "awards": "奖励", "chances": "可领奖励",
     "song_done": "歌曲任务完成", "messages": "执行记录", "has_openid": "已配置微信授权",
+    "wechat_auth_message": "微信提现授权",
+    "actions": "操作核验", "wallet": "当前资产", "coin_change": "金币净变化",
+    "reward_verified": "新增奖励已核实", "balance_pending": "资产查询待确认",
+    "sign_info": "签到状态", "errors": "失败原因",
+    "points_delta": "积分余额变化", "reward_points_confirmed": "已核实的新增奖励积分",
+    "withdraw_pending": "提现待确认", "withdraw_unknown": "提现请求结果未知",
+    "withdraw_verified": "提现到账已核实", "withdraw_deduction_verified": "提现积分扣减已核实",
+    "withdraw_points_after": "提现后积分", "identity_verified": "账号身份已核实",
+    "query_ok": "查询成功", "read_only": "仅查询", "tasks_completed": "已确认完成任务数",
+    "balance_observed": "当前余额已读取", "variant_label": "快手版本", "cash": "现金余额（元）",
+    "diagnostics": "查询详情", "http_status": "HTTP 状态",
+    "content_type": "响应类型", "response_bytes": "响应字节数",
+    "response_kind": "响应分类", "error_type": "错误类别",
+    "applied": "申请受理笔数", "coins": "申请金币数", "payout_verified": "到账已核验",
+    "reason": "说明", "status": "当前状态", "next_open_ts": "下次开窗时间", "userid": "账号编号",
 }
 
 # 左侧平台列表里签到平台的条目标记（与福利平台 id 区分开）
@@ -66,12 +81,14 @@ def _fmt(value) -> str:
             return "—"
         return "；".join(_fmt_item(item) for item in value)
     if isinstance(value, dict):
-        return "；".join(f"{k}={_fmt(v)}" for k, v in value.items())
+        return "；".join(f"{_KEY_LABELS.get(k, k)}={_fmt(v)}" for k, v in value.items())
     return str(value)
 
 
 def _fmt_item(item) -> str:
     if isinstance(item, dict):
+        if item.get("name") and item.get("reason"):
+            return f"{item['name']}：{item['reason']}"
         if "name" in item and ("done" in item or "cap" in item):
             return f"{item.get('name')} {item.get('done', 0)}/{item.get('cap', 0)}"
         if "coins" in item:
@@ -80,6 +97,43 @@ def _fmt_item(item) -> str:
             return f"{item.get('time', '')} {item.get('remark', '')} {item.get('value', '')}".strip()
         return "，".join(f"{k}: {_fmt(v)}" for k, v in item.items() if v not in (None, "", [], {}))
     return str(item)
+
+
+def _account_status(account: dict) -> str:
+    if "payout_verified" in account:
+        if account.get("applied"):
+            return "到账已核验" if account.get("payout_verified") else "申请已受理；到账待核验"
+        text = {"waiting": "等待开窗", "pending": "暂未申请", "daily_limit": "今日次数已用满",
+                "stopped": "已停止", "blocked": "授权或资格受限", "failed": "申请失败"}.get(
+                    account.get("status"), "暂未申请")
+        reason = str(account.get("reason") or account.get("error") or "")
+        return text + ("：" + reason if reason else "")
+    if account.get("ok"):
+        return "成功"
+    if (account.get("read_only") and account.get("query_ok") and account.get("balance_observed")
+            and account.get("tasks_completed") == 0):
+        return ("余额与身份已核实；任务未接入" if account.get("identity_verified") else
+                "余额已读取；身份未核实；任务未接入")
+    if (account.get("read_only") and account.get("identity_verified")
+            and account.get("tasks_completed") == 0):
+        return "身份已核实；任务未接入"
+    pending = account.get("pending")
+    reasons = []
+    if isinstance(pending, list):
+        for item in pending:
+            if isinstance(item, dict) and item.get("reason"):
+                name = str(item.get("name") or "")
+                reasons.append((name + "：" if name else "") + str(item["reason"]))
+            elif isinstance(item, str) and item:
+                reasons.append(item)
+    pending_reason = "；".join(reasons)
+    error_reason = (str(account.get("error") or "")
+                    or (_fmt(account["errors"]) if account.get("errors") else "")
+                    or str(account.get("message") or ""))
+    partial = account.get("partial")
+    reason = (pending_reason or error_reason) if partial else (error_reason or pending_reason)
+    status = "部分完成" if partial else "失败"
+    return status + ("：" + reason if reason else "")
 
 
 class WelfarePage(QWidget):
@@ -203,8 +257,20 @@ class WelfarePage(QWidget):
         self.login_button = QPushButton("快捷登录")
         self.login_button.clicked.connect(self.open_login)
         self.login_button.hide()
+        self.app_login_button = QPushButton("酷狗 App 登录")
+        self.app_login_button.clicked.connect(self.open_app_login)
+        self.app_login_button.hide()
+        self.sms_button = QPushButton("手机号登录")
+        self.sms_button.clicked.connect(self.open_sms_login)
+        self.sms_button.hide()
+        self.wechat_button = QPushButton("微信扫码补全授权")
+        self.wechat_button.clicked.connect(self.open_wechat_auth)
+        self.wechat_button.hide()
         self.login_hint = label("", muted=True)
         login_row.addWidget(self.login_button)
+        login_row.addWidget(self.app_login_button)
+        login_row.addWidget(self.sms_button)
+        login_row.addWidget(self.wechat_button)
         login_row.addWidget(self.login_hint, 1)
         self.config_card.content.addLayout(login_row)
         self.form = QFormLayout()
@@ -223,6 +289,8 @@ class WelfarePage(QWidget):
         run_row = QHBoxLayout()
         self.run_button = self._button(run_row, "执行任务", self.run_task)
         self.run_button.setProperty("variant", "primary")
+        self.stop_button = self._button(run_row, "停止守候", self.stop_task)
+        self.stop_button.hide()
         self.run_state = label("空闲", muted=True)
         run_row.addWidget(self.run_state, 1)
         self.run_card.content.addLayout(run_row)
@@ -234,6 +302,9 @@ class WelfarePage(QWidget):
         self.state_title.setWordWrap(True)
         self.state_tree = QTreeWidget()
         self.state_tree.setHeaderLabels(["项目", "内容"])
+        self.state_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.state_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.state_tree.setColumnWidth(0, 220)
         self.state_tree.setRootIsDecorated(False)
         self.state_tree.setWordWrap(True)
         self.state_tree.setMinimumHeight(140)
@@ -642,6 +713,7 @@ class WelfarePage(QWidget):
         # 同一平台的状态回填不能把 seq 往回调（否则会把旧日志再拉一遍）；切换平台才重置
         self.seq = seq if reset_log else max(self.seq, seq)
         meta = next((p for p in self.platforms if p["id"] == self.current), {})
+        self.run_button.setText(str(meta.get("run_label") or "执行任务"))
         self.desc_label.setText(meta.get("description", ""))
         ads = meta.get("ads_removed") or []
         if ads:
@@ -659,10 +731,11 @@ class WelfarePage(QWidget):
         self._render_cached(data.get("cached") or {})
         if data.get("running"):
             self._running = True
-            self.run_state.setText("执行中…")
             self.run_button.setEnabled(False)
+            self._render_runtime(data)
         else:
             self._running = False
+            self.stop_button.hide()
             self.run_button.setEnabled(True)
             summary = data.get("summary") or {}
             cached = data.get("cached") or {}
@@ -731,6 +804,10 @@ class WelfarePage(QWidget):
         supported = bool(self._login_info.get("supported"))
         self.login_button.setText(str(self._login_info.get("button") or "快捷登录"))
         self.login_button.setVisible(supported)
+        self.app_login_button.setVisible(bool(self._login_info.get("app_qr_supported")))
+        self.sms_button.setText(str(self._login_info.get("sms_button") or "手机号登录"))
+        self.sms_button.setVisible(bool(self._login_info.get("sms_supported")))
+        self.wechat_button.setVisible(self.current == "kugou_withdraw")
         self.login_hint.setText(str(self._login_info.get("hint") or ""))
 
     def _close_dialog(self):
@@ -747,11 +824,15 @@ class WelfarePage(QWidget):
         info = self._login_info or {}
         mode = info.get("mode")
         self._close_dialog()
-        if mode == "qr":
+        if mode in ("qr", "wechat"):
             from .welfare_login import WelfareQrDialog
             dialog = WelfareQrDialog(self.api, self.current, str(info.get("title") or "扫码登录"),
-                                     str(info.get("tip") or ""), self)
+                                     str(info.get("tip") or ""), self,
+                                     wechat_mode="login" if mode == "wechat" else "")
             dialog.saved.connect(self._login_saved)
+            if self.current == "telecom":
+                dialog.not_saved.connect(
+                    lambda message, platform=self.current: self._login_not_saved(platform, message))
             self._dialog = dialog
             dialog.show()
             dialog.start()
@@ -772,6 +853,75 @@ class WelfarePage(QWidget):
             self._dialog = dialog
             dialog.show()
 
+    def open_app_login(self):
+        if self.current != "kugou_withdraw":
+            return
+        from .welfare_login import WelfareQrDialog
+        self._close_dialog()
+        dialog = WelfareQrDialog(self.api, self.current, "酷狗概念版 App 登录",
+                                 "请用酷狗概念版 App 扫码并确认登录。", self)
+        dialog.saved.connect(self._login_saved)
+        self._dialog = dialog
+        dialog.show()
+        dialog.start()
+
+    def open_sms_login(self):
+        if not self.current or not self._login_info.get("sms_supported"):
+            return
+        from .welfare_sms_login import WelfareSmsLoginDialog
+        self._close_dialog()
+        dialog = WelfareSmsLoginDialog(self.api, self.current, self)
+        dialog.saved.connect(self._login_saved)
+        if self.current == "telecom":
+            dialog.not_saved.connect(
+                lambda message, platform=self.current: self._login_not_saved(platform, message))
+        self._dialog = dialog
+        dialog.show()
+
+    def open_wechat_auth(self):
+        if self.current != "kugou_withdraw":
+            return
+        self.wechat_button.setEnabled(False)
+
+        def loaded(data):
+            if self.current != "kugou_withdraw":
+                return
+            accounts = (data or {}).get("accounts") or []
+            if not accounts:
+                self.status_label.setText("请先点「微信扫码登录」，扫码确认后自动保存账号和授权。")
+                return
+            target = accounts[0]
+            if len(accounts) > 1:
+                choices = [f"{a['name']}（{a['userid']}）" for a in accounts]
+                chosen, accepted = QInputDialog.getItem(
+                    self, "选择提现账号", "为哪个酷狗账号补全微信授权？", choices, 0, False)
+                if not accepted:
+                    return
+                target = accounts[choices.index(chosen)]
+            from .welfare_login import WelfareQrDialog
+            self._close_dialog()
+            dialog = WelfareQrDialog(
+                self.api, self.current, "微信扫码补全授权",
+                f"请用该账号提现时使用的微信扫码并确认，将为「{target['name']}」"
+                f"（{target['userid']}）自动保存 openid，已有酷狗 token 会保留。",
+                self, wechat_userid=str(target["userid"]))
+            dialog.saved.connect(self._login_saved)
+            self._dialog = dialog
+            dialog.show()
+            dialog.start()
+
+        def failed(message):
+            if self.current == "kugou_withdraw":
+                self.status_label.setText(str(message or "读取提现账号失败"))
+
+        self.api.get("/welfare/api/login/wechat/accounts", loaded, quiet=True, error=failed,
+                     done=lambda: self.wechat_button.setEnabled(True))
+
+    def _login_not_saved(self, platform, message):
+        if self.current == platform:
+            self.save_hint.setText("本次扫码未确认保存活动账号")
+            self.status_label.setText(str(message))
+
     def _login_saved(self, message):
         self.save_hint.setText("已通过快捷登录写入配置")
         self.status_label.setText(str(message or "登录成功，已写入配置"))
@@ -781,6 +931,52 @@ class WelfarePage(QWidget):
                      params={"platform": self.current}, quiet=True, error=self._load_error)
 
     # ------------------------------------------------------------------ 动作
+    def _render_runtime(self, data):
+        supported = bool(data.get("supported_stop", self.state.get("supported_stop")))
+        self.stop_button.setVisible(supported and bool(data.get("running")))
+        self.stop_button.setEnabled(data.get("phase") != "stopping")
+        text = str(data.get("message") or "执行中…")
+        if data.get("waiting"):
+            text = "后台守候中"
+            if data.get("next_open"):
+                text += " · 下次开窗 " + str(data["next_open"]) + "（北京时间）"
+        if data.get("phase") == "stopping":
+            text = "正在停止，等待当前请求结束…"
+        self.run_state.setText(text)
+        if self.current == "kugou_withdraw" and data.get("phase"):
+            self.state_title.setText(text)
+            self.state_tree.clear()
+            self.state_tree.addTopLevelItem(QTreeWidgetItem(["后台状态", text]))
+
+    def stop_task(self):
+        if not self.current or not self._running:
+            return
+        platform = self.current
+        self.stop_button.setEnabled(False)
+        self.run_state.setText("正在请求停止…")
+
+        def stopped(data):
+            if self.current != platform:
+                return
+            if isinstance(data, dict) and data.get("ok"):
+                if data.get("running"):
+                    self._render_runtime(data)
+                else:
+                    self._running = False
+                    self.stop_button.hide()
+                    self.run_button.setEnabled(True)
+                    self.run_state.setText(str(data.get("message") or "已停止守候"))
+            else:
+                failed(str((data or {}).get("error") or "停止请求未确认"))
+
+        def failed(message):
+            if self.current == platform:
+                self.stop_button.setEnabled(True)
+                self.run_state.setText("停止请求未确认：" + str(message or "请稍后重试"))
+
+        self.api.post("/welfare/api/stop", stopped, body={"platform": platform},
+                      quiet=True, error=failed)
+
     def save_config(self):
         if not self.current:
             return
@@ -794,6 +990,9 @@ class WelfarePage(QWidget):
         self.save_button.setEnabled(True)
         if isinstance(data, dict) and data.get("ok"):
             self.save_hint.setText("配置已保存")
+            config = data.get("config") or {}
+            if self.current == "telecom" and not (config.get("has_accounts") or config.get("has_sessions")):
+                self.save_hint.setText("选项已保存；尚未保存电信活动账号")
             self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=False),
                          params={"platform": self.current}, quiet=True, error=self._load_error)
         else:
@@ -997,7 +1196,7 @@ class WelfarePage(QWidget):
         if self.state.get("supports_status") is False:
             self.status_label.setText("当前平台暂不支持只读刷新状态，可直接执行任务。")
             return
-        if self._running:
+        if self._running and not self.state.get("supported_stop"):
             self.status_label.setText("任务正在运行，等它结束后再刷新状态。")
             return
         self.refresh_button.setEnabled(False)
@@ -1008,7 +1207,8 @@ class WelfarePage(QWidget):
     def _refreshed(self, data):
         self.refresh_button.setEnabled(True)
         if isinstance(data, dict) and data.get("ok"):
-            self.status_label.setText("状态已刷新：" + "；".join(data.get("logs") or [])[:200])
+            self.status_label.setText(str(data.get("message") or
+                                           "状态已刷新：" + "；".join(data.get("logs") or [])[:200]))
             self.api.get("/welfare/api/state", lambda d: self._apply_state(d, reset_log=False),
                          params={"platform": self.current}, quiet=True, error=self._load_error)
         else:
@@ -1051,9 +1251,12 @@ class WelfarePage(QWidget):
             self.log.appendPlainText(f"[{entry.get('time', '')}] {entry.get('message', '')}")
         self.seq = max(self.seq, int(data.get("seq") or 0))
         if data.get("running"):
-            self.run_state.setText("执行中…")
+            self._running = True
+            self.run_button.setEnabled(False)
+            self._render_runtime(data)
             return
         self._running = False
+        self.stop_button.hide()
         self.run_button.setEnabled(True)
         summary = data.get("summary") or {}
         self.run_state.setText(str(summary.get("summary") or ("执行完成" if data.get("done") else "空闲")))
@@ -1081,13 +1284,17 @@ class WelfarePage(QWidget):
             for acc in accounts:
                 if not isinstance(acc, dict):
                     continue
-                top = QTreeWidgetItem([str(acc.get("name") or "账号"),
-                                       "成功" if acc.get("ok") else f"失败：{acc.get('error') or ''}"])
+                top = QTreeWidgetItem([str(acc.get("name") or "账号"), _account_status(acc)])
+                top.setToolTip(0, top.text(0))
+                top.setToolTip(1, top.text(1))
                 self.state_tree.addTopLevelItem(top)
                 for key, value in acc.items():
-                    if key in ("name", "ok", "error"):
+                    if key in ("name", "ok", "error", "partial"):
                         continue
-                    child = QTreeWidgetItem([_KEY_LABELS.get(key, key), _fmt(value)])
+                    key_label = ("提现申请已受理" if key == "success" and "payout_verified" in acc
+                                 else _KEY_LABELS.get(key, key))
+                    child = QTreeWidgetItem([key_label, _fmt(value)])
+                    child.setToolTip(0, child.text(0))
                     child.setToolTip(1, child.text(1))
                     top.addChild(child)
             self.state_tree.expandAll()

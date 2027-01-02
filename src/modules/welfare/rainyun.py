@@ -1,45 +1,51 @@
-"""雨云（rainyun）每日签到 + 自动提现。
+"""雨云每日签到与积分提现，支持新版 reward / cap_token 请求格式。
 
-两种模式：
-- API 密钥模式（推荐）：配置「API 密钥」后走雨云官方 OpenAPI（请求头 x-api-key），
-  不登录、不需 CSRF 与验证码，也不执行自动提现。
-- 账号密码模式：登录 → /user/csrf → /user/reward/tasks 查状态 → 直接签到 → 需要验证码时
-  调用配置的人机验证求解 API（/solve）拿 vticket / vrandstr 再签 → 按积分门槛提现。
-  站点对登录/签到可能要求人机验证；未配置求解 Token 时如实报告「需要验证码」。
-原脚本内嵌的本地 OpenCV / mini-racer 验证码求解器未移植（体积与依赖过重）。无广告逻辑。
+只提交用户已有的有效验证凭据，不运行挑战求解器或调用计费求解服务。
+写入后分别回读签到状态与积分；写入结果未知时不自动重发。
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import hashlib
 import random
+import threading
 import time
 
 import requests
-import urllib3
 
 NAME = "雨云"
 GROUP = "签到"
-DESCRIPTION = "雨云每日签到（支持官方 API 密钥或账密 + 人机验证求解 API）与积分自动提现。"
+DESCRIPTION = "雨云新版每日签到（积分或券）、有效 Cap 验证凭据提交与积分自动提现。"
 ADS_REMOVED: list[str] = []
 NOTES = [
-    "推荐填「API 密钥」：雨云账户设置 → API 密钥 创建后粘贴到这里，走官方 x-api-key 接口签到，不需要账密、CSRF 和验证码；API 密钥模式不执行自动提现。",
-    "账号密码模式：直接签到不需要验证码；站点要求人机验证时，会调用配置的验证码求解 API（POST {url}/solve）。雨云也可能对账密登录本身要求验证码。",
-    "原脚本的本地 OpenCV 图形库求解未移植：不填求解 Token 时，遇验证码会如实报告「需要验证码」，不会假装签到成功。",
+    "API 密钥优先于账密，使用 x-api-key 接口；服务端仍可能要求验证。API 密钥模式不执行自动提现。",
+    "新版签到支持 point（积分）或 ticket（券）。需要验证时，可填写自行完成验证后取得的有效 cap_token；不会自动求解挑战或调用计费服务。",
+    "旧版验证码 API 配置继续保存，但不再自动请求。验证码凭据不会输出到日志；写入超时后只查询状态，不重放签到。",
+    "签到操作按账号和服务端日期（缺失时用北京时间）保存本地记录；同日结果未确认时，重新运行也不会重复提交。",
+    "签到完成以任务状态回读为准，余额变化单独记录；附件没有本次奖励金额回执或关联积分记录，积分奖励与券库存均保留未核验。",
     "自动提现默认按 60000 积分门槛执行，可在配置里关闭提现或调整积分数。",
+    "提现已受理或响应未知时保留待确认，后续阻止重复申请；当前缺少同账号、金额及渠道的提现记录查询，积分扣减不会标成现金到账。",
 ]
 
 FIELDS = [
-    {"key": "api_key", "label": "API 密钥（推荐，填写后优先使用，不需要账密与验证码）", "type": "text", "secret": True, "default": "",
+    {"key": "api_key", "label": "API 密钥（填写后优先使用，不需要账密）", "type": "text", "secret": True, "default": "",
      "help": "雨云官网「账户设置 → API 密钥」创建后复制到这里；留空保存表示保持原内容。"},
     {"key": "accounts", "label": "账号（每行一个：备注#用户名#密码）", "type": "textarea", "secret": True, "default": "",
      "placeholder": "账号1#username#password", "help": "走账号密码登录时使用；两段时按 用户名#密码 解析；留空保存表示保持原内容。"},
+    {"key": "sign_reward", "label": "签到奖励（point 积分 / ticket 券）", "type": "text", "default": "point"},
+    {"key": "cap_token", "label": "有效 Cap 验证凭据（自行完成验证后填写）", "type": "text", "secret": True, "default": "",
+     "help": "留空先尝试普通签到；凭据必须与当前账号匹配且未失效。不会请求计费求解接口。"},
     {"key": "withdraw_enable", "label": "达标后自动提现", "type": "bool", "default": True},
     {"key": "withdraw_points", "label": "提现积分（数字或 all）", "type": "text", "default": "60000"},
     {"key": "withdraw_min_points", "label": "最低提现门槛（all 模式）", "type": "int", "default": 60000},
     {"key": "withdraw_target", "label": "提现渠道", "type": "text", "default": "alipay"},
-    {"key": "captcha_api_url", "label": "验证码求解 API 地址", "type": "text", "default": "https://mf.yinxiaoxing.dpdns.org"},
-    {"key": "captcha_token", "label": "验证码求解 Token", "type": "text", "secret": True, "default": ""},
-    {"key": "captcha_aid", "label": "验证码 aid", "type": "text", "default": "2039519451"},
-    {"key": "captcha_method", "label": "求解方式（auto/ocr…）", "type": "text", "default": "auto"},
+    {"key": "captcha_api_url", "label": "旧验证码 API 地址（仅保留配置）", "type": "text", "default": "https://mf.yinxiaoxing.dpdns.org"},
+    {"key": "captcha_token", "label": "旧验证码服务 Token（仅保留配置）", "type": "text", "secret": True, "default": ""},
+    {"key": "captcha_aid", "label": "旧验证码 aid（仅保留配置）", "type": "text", "default": "2039519451"},
+    {"key": "captcha_method", "label": "旧求解方式（仅保留配置）", "type": "text", "default": "auto"},
+    {"key": "captcha_ticket", "label": "旧版有效验证 ticket（选填）", "type": "text", "secret": True, "default": ""},
+    {"key": "captcha_randstr", "label": "旧版有效验证 randstr（选填）", "type": "text", "secret": True, "default": ""},
 ]
 DEFAULTS = {field["key"]: field.get("default", "") for field in FIELDS}
 
@@ -48,8 +54,115 @@ APP_URL = "https://app.rainyun.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0")
 TIMEOUT = 20
+CST = timezone(timedelta(hours=8))
+_JOURNAL_LOCK = threading.Lock()
+_ACCOUNT_LOCKS = {}
+_EXPLICIT_REJECTIONS = {10001, 10004, 40003, 10012, 30002}
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+def _observe_date(signer, response):
+    try:
+        stamp = parsedate_to_datetime(response.headers.get("Date", ""))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        signer.server_day = stamp.astimezone(CST).date().isoformat()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
+
+
+def _task_day(signer):
+    value = signer.__dict__.get("server_day")
+    if not isinstance(value, str):
+        session = signer.__dict__.get("sess")
+        value = getattr(session, "server_day", "") if session is not None else ""
+    if isinstance(value, str):
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            pass
+    return datetime.now(CST).date().isoformat()
+
+
+def _remember_account(signer, data):
+    if isinstance(data, dict):
+        for key in ("ID", "Id", "id", "UserID", "user_id"):
+            value = data.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+                signer.journal_identity = "user-id:" + str(value).strip()
+                break
+
+
+def _journal_key(signer, name=""):
+    identity = signer.__dict__.get("journal_identity")
+    if not isinstance(identity, str) or not identity:
+        identity = "configured-account:" + str(name)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+class Journal:
+    """Pending writes survive process exit; the file contains no credentials."""
+    def __init__(self, signer, name=""):
+        from .core import HOME
+        self.key = _journal_key(signer, name)
+        self.path = HOME / ("rainyun_" + self.key[:24] + ".json")
+        with _JOURNAL_LOCK:
+            self.lock = _ACCOUNT_LOCKS.setdefault(str(self.path.resolve()), threading.RLock())
+
+    def read(self):
+        from .core import _read_json
+        if not self.path.exists():
+            return {}
+        data = _read_json(self.path)
+        if not data or data.get("account") != self.key:
+            raise RainyunError("雨云操作记录无法核验，已停止写入，请检查本地记录")
+        return data
+
+    def save(self, data):
+        from .core import _write_json
+        _write_json(self.path, {**data, "account": self.key})
+
+    def sign(self, day):
+        return (self.read().get("sign") or {}).get(day)
+
+    def save_sign(self, day, value):
+        data = self.read()
+        signs = data.setdefault("sign", {})
+        if value is None:
+            signs.pop(day, None)
+        else:
+            signs[day] = value
+        self.save(data)
+
+    def pending_withdraw(self):
+        return self.read().get("withdraw")
+
+    def save_withdraw(self, value):
+        data = self.read()
+        if value is None:
+            data.pop("withdraw", None)
+        else:
+            data["withdraw"] = value
+        self.save(data)
+
+def _reward(config: dict) -> str:
+    value = str(config.get("sign_reward") or "point").strip().lower()
+    if value not in {"point", "ticket"}:
+        raise ValueError("签到奖励配置无效：只能填写 point 或 ticket")
+    return value
+
+
+def _signed(result: dict) -> bool:
+    if result.get("code") != 200:
+        raise RainyunError(f"签到状态查询失败：code={result.get('code')} {result.get('message') or ''}".strip())
+    tasks = result.get("data")
+    if isinstance(tasks, dict):
+        tasks = tasks.get("tasks", tasks.get("list"))
+    if not isinstance(tasks, list):
+        raise RainyunError("签到状态响应缺少任务列表")
+    for task in tasks:
+        if isinstance(task, dict) and task.get("Name") == "每日签到":
+            return task.get("Status") in (2, "2")
+    raise RainyunError("签到状态响应缺少每日签到任务")
 
 
 def parse_accounts(raw: str) -> list[tuple[str, str, str]]:
@@ -73,7 +186,6 @@ class RainyunError(Exception):
 class Session:
     def __init__(self):
         self.s = requests.Session()
-        self.s.verify = False
         self.s.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                           "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0",
@@ -111,12 +223,14 @@ class Session:
 
     def get(self, path: str, params=None, extra_headers=None) -> dict:
         r = self.s.get(API_BASE + path, params=params, headers=self._headers(extra_headers), timeout=TIMEOUT)
+        _observe_date(self, r)
         return self._parse(r)
 
     def post(self, path: str, data=None, extra_headers=None) -> dict:
         # 所有 POST 都带上 CSRF Token（写操作接口缺这个头会直接 403 / code 10012）
         r = self.s.post(API_BASE + path, json=data, headers=self._headers(extra_headers, with_csrf=True),
                         timeout=TIMEOUT)
+        _observe_date(self, r)
         return self._parse(r)
 
 
@@ -127,6 +241,11 @@ class Signer:
         self.log = log
         self.sess = Session()
         self.logged_in = False
+        self.reward = "point"
+        self.cap_token = ""
+        self.write_unknown = False
+        self.write_rejected = False
+        self.journal_identity = "username:" + username.strip().casefold()
 
     def login(self) -> bool:
         result = self.sess.post("/user/login", data={"field": self.username, "password": self.password})
@@ -155,29 +274,33 @@ class Signer:
     def get_points(self) -> int:
         result = self.sess.get("/user/")
         if result.get("code") == 200:
+            _remember_account(self, result.get("data"))
             return int((result.get("data") or {}).get("Points") or 0)
         raise RainyunError(f"积分查询失败：{result.get('message', '')}")
 
     def check_sign_status(self) -> bool:
-        result = self.sess.get("/user/reward/tasks")
-        for task in result.get("data") or []:
-            if isinstance(task, dict) and task.get("Name") == "每日签到" and task.get("Status") == 2:
-                return True
-        return False
+        return _signed(self.sess.get("/user/reward/tasks"))
 
     def do_checkin(self) -> tuple[bool, str]:
+        self.write_unknown, self.write_rejected = False, False
         if not self.fetch_csrf():
+            self.write_rejected = True  # no sign-in request was sent
             return False, "CSRF Token 获取失败，无法签到"
-        payload = {"task_name": "每日签到", "verifyCode": "", "vticket": "", "vrandstr": ""}
+        payload = {"task_name": "每日签到", "reward": self.reward}
+        if self.cap_token:
+            payload["cap_token"] = self.cap_token
         try:
             result = self.sess.post("/user/reward/tasks", data=payload)
         except Exception as exc:  # noqa: BLE001
-            return False, f"签到请求异常：{exc}"
+            self.write_unknown = True
+            return False, f"签到结果待确认：{type(exc).__name__}，仅查询状态，不自动重试"
         code = result.get("code")
+        self.write_rejected = code in _EXPLICIT_REJECTIONS
+        self.write_unknown = code != 200 and not self.write_rejected
         msg = str(result.get("message") or "")
         if code == 200:
             return True, "签到成功"
-        if code == 10004:
+        if code in (10001, 10004, 40003):
             return False, "需要验证码"
         if code == 10012:
             return False, f"CSRF Token 校验失败：{msg or '请稍后重试'}"
@@ -186,58 +309,55 @@ class Signer:
         return False, f"签到失败：code={code} {msg}".strip()
 
     def solve_captcha(self, config: dict) -> tuple[str, str] | None:
-        base = str(config.get("captcha_api_url") or "").strip().rstrip("/")
-        token = str(config.get("captcha_token") or "").strip()
-        if not base or not token:
-            self.log("未配置验证码求解 API / Token，无法自动过验证")
-            return None
-        cookies = {c.name: c.value for c in self.sess.s.cookies}
-        self.log(f"调用验证码求解 API：{base}")
-        try:
-            resp = requests.post(
-                f"{base}/solve",
-                params={"token": token},
-                headers={"Authorization": f"Bearer {token}"},
-                json={"token": token, "api_token": token, "cookies": cookies,
-                      "aid": str(config.get("captcha_aid") or ""),
-                      "method": str(config.get("captcha_method") or "auto")},
-                timeout=180,
-            ).json()
-        except Exception as exc:  # noqa: BLE001
-            self.log(f"验证码求解 API 调用异常：{exc}")
-            return None
-        if not resp.get("success"):
-            self.log(f"验证码求解失败：{resp.get('error', '')}")
-            return None
-        ticket, randstr = str(resp.get("ticket") or ""), str(resp.get("randstr") or "")
-        if not ticket:
-            self.log("验证码求解响应缺少 ticket")
-            return None
-        self.log(f"验证码求解成功：ticket={ticket[:20]}... randstr={randstr}")
-        return ticket, randstr
+        """兼容旧调用名称，只读取用户提供的有效凭据，不执行求解。"""
+        ticket = str(config.get("captcha_ticket") or "").strip()
+        randstr = str(config.get("captcha_randstr") or "").strip()
+        if ticket and randstr:
+            return ticket, randstr
+        self.log("需要有效验证凭据，请自行完成验证后填写 cap_token；不调用验证码求解服务")
+        return None
 
     def sign_with_captcha(self, config: dict) -> tuple[bool, str]:
+        self.write_unknown, self.write_rejected = False, False
         solved = self.solve_captcha(config)
         if not solved:
-            return False, "需要验证码，自动求解失败"
+            self.write_rejected = True
+            return False, "需要验证码，请提供有效 cap_token"
         ticket, randstr = solved
         if not self.fetch_csrf():
+            self.write_rejected = True
             return False, "CSRF Token 获取失败，无法签到"
-        time.sleep(random.uniform(5, 8))  # 与脚本一致：求解后稍等，避免行为异常
-        payload = {"task_name": "每日签到", "verifyCode": "", "vticket": ticket, "vrandstr": randstr}
+        payload = {"task_name": "每日签到", "reward": self.reward, "verifyCode": "", "vticket": ticket, "vrandstr": randstr}
         try:
             result = self.sess.post("/user/reward/tasks", data=payload)
         except Exception as exc:  # noqa: BLE001
-            return False, f"签到请求异常：{exc}"
+            self.write_unknown = True
+            return False, f"签到结果待确认：{type(exc).__name__}，仅查询状态，不自动重试"
         code = result.get("code")
+        self.write_rejected = code in _EXPLICIT_REJECTIONS
+        self.write_unknown = code != 200 and not self.write_rejected
         if code == 200:
             return True, "签到成功（验证码已通过）"
-        if code == 10004:
+        if code in (10004, 40003):
             return False, "签到失败：验证码校验未通过"
         return False, f"签到失败：code={code} {result.get('message') or ''}".strip()
 
     def withdraw(self, config: dict) -> tuple[bool, int, str]:
+        self.withdraw_details = {"withdraw_verified": False, "withdraw_pending": False,
+                                 "withdraw_deduction_verified": False}
         points = self.get_points()
+        journal = Journal(self)
+        with journal.lock:
+            previous = journal.pending_withdraw()
+            if previous:
+                self.withdraw_details.update(withdraw_pending=True, withdraw_points_after=points,
+                    withdraw_deduction_verified=previous.get("points_before", points) - points >= previous["points"])
+                return False, previous["points"], (
+                    f"已有 {previous['points']} 积分到 {previous['target']} 的提现待确认；"
+                    "缺少同账号、金额与渠道的提现记录核验，已阻止重复提现；积分扣减不能证明现金到账")
+            return self._withdraw_guarded(config, points, journal)
+
+    def _withdraw_guarded(self, config, points, journal):
         raw = str(config.get("withdraw_points") or "60000").strip().lower()
         min_points = int(config.get("withdraw_min_points") or 60000)
         target = str(config.get("withdraw_target") or "alipay")
@@ -255,12 +375,36 @@ class Signer:
             if points < amount:
                 return False, 0, f"当前积分 {points} 未达到提现积分 {amount}，跳过提现"
         if not self.fetch_csrf():
-            self.log("CSRF Token 获取失败，仍尝试提现")
-        result = self.sess.post("/user/reward/withdraw", data={"points": amount, "target": target},
-                                extra_headers={"X-CSRF-Token": self.sess.csrf_token})
-        if result.get("code") == 200:
-            return True, amount, f"已申请提现 {amount} 积分到 {target}"
-        return False, 0, f"提现失败：{result.get('message', '未知错误')}"
+            return False, 0, "CSRF Token 获取失败，未提交提现"
+        guard = {"day": _task_day(self), "points": amount, "target": target,
+                 "points_before": points, "created_at": datetime.now(CST).isoformat()}
+        journal.save_withdraw(guard)
+        try:
+            result = self.sess.post("/user/reward/withdraw", data={"points": amount, "target": target},
+                                    extra_headers={"X-CSRF-Token": self.sess.csrf_token})
+        except Exception:  # noqa: BLE001 - the request may have reached the server
+            result = {}
+        code = result.get("code") if isinstance(result, dict) else None
+        rejected = isinstance(code, int) and not isinstance(code, bool) and code in _EXPLICIT_REJECTIONS
+        accepted = code == 200
+        if rejected:
+            journal.save_withdraw(None)
+            return False, 0, f"提现被明确拒绝：code={code}"
+        self.withdraw_details["withdraw_pending"] = True
+        self.withdraw_details["withdraw_unknown"] = not accepted
+        guard["accepted"] = accepted
+        try:
+            after = self.get_points()
+            self.withdraw_details.update(withdraw_points_after=after,
+                                         withdraw_deduction_verified=points - after >= amount)
+            guard["points_last"] = after
+        except Exception:  # noqa: BLE001
+            pass
+        journal.save_withdraw(guard)
+        # No withdrawal-record query is established by the supplied protocol.
+        # A balance reduction cannot prove that this target received cash.
+        message = f"已申请提现 {amount} 积分到 {target}" if accepted else "提现结果待确认"
+        return accepted, amount, message + "；同账号、金额与渠道的提现记录及到账尚未核验，保留待确认且不重复提交"
 
 
 class ApiKeySigner:
@@ -269,7 +413,11 @@ class ApiKeySigner:
     def __init__(self, api_key: str, log):
         self.log = log
         self.s = requests.Session()
-        self.s.verify = False
+        self.reward = "point"
+        self.cap_token = ""
+        self.write_unknown = False
+        self.write_rejected = False
+        self.journal_identity = "api-key:" + hashlib.sha256(api_key.encode()).hexdigest()
         self.s.headers.update({
             "x-api-key": api_key,
             "User-Agent": UA,
@@ -279,104 +427,173 @@ class ApiKeySigner:
 
     def _request(self, method: str, path: str, data=None) -> dict:
         r = self.s.request(method, API_BASE + path, json=data, timeout=TIMEOUT)
+        _observe_date(self, r)
         return Session._parse(r)
 
     def get_points(self) -> int:
         result = self._request("GET", "/user/")
         if result.get("code") == 200:
+            _remember_account(self, result.get("data"))
             return int((result.get("data") or {}).get("Points") or 0)
         raise RainyunError(f"积分查询失败：{result.get('message', '')}")
 
     def check_sign_status(self) -> bool:
-        result = self._request("GET", "/user/reward/tasks")
-        for task in result.get("data") or []:
-            if isinstance(task, dict) and task.get("Name") == "每日签到" and task.get("Status") == 2:
-                return True
-        return False
+        return _signed(self._request("GET", "/user/reward/tasks"))
 
     def do_checkin(self) -> tuple[bool, str]:
-        result = self._request("POST", "/user/reward/tasks", {"task_name": "每日签到"})
+        self.write_unknown, self.write_rejected = False, False
+        payload = {"task_name": "每日签到", "reward": self.reward}
+        if self.cap_token:
+            payload["cap_token"] = self.cap_token
+        try:
+            result = self._request("POST", "/user/reward/tasks", payload)
+        except Exception as exc:  # noqa: BLE001
+            self.write_unknown = True
+            return False, f"签到结果待确认：{type(exc).__name__}，仅查询状态，不自动重试"
         code = result.get("code")
+        self.write_rejected = code in _EXPLICIT_REJECTIONS
+        self.write_unknown = code != 200 and not self.write_rejected
         msg = str(result.get("message") or "")
         if code == 200:
             return True, "签到成功"
-        if code == 10004:
+        if code in (10001, 10004, 40003):
             return False, f"需要人机验证（API 密钥未豁免验证码：{msg or '验证码校验失败'}）"
         return False, f"签到失败：code={code} {msg}".strip()
 
 
-def _run_api_key(api_key: str, config: dict, log) -> dict:
-    name = "API密钥"
-    signer = ApiKeySigner(api_key, log)
+def _sign_flow(name: str, signer, config: dict, log) -> dict:
+    row = {"name": name, "ok": False, "login_ok": True, "sign_ok": False,
+           "sign_verified": False, "write_unknown": False, "points": None,
+           "reward_verified": False, "reward_points_confirmed": 0, "points_delta": None,
+           "withdraw_ok": False, "withdraw_amount": 0, "withdraw_verified": False}
+    signer.reward = _reward(config)
+    signer.cap_token = str(config.get("cap_token") or "").strip()
+    row["reward"] = signer.reward
     try:
-        log(f"[{name}] 使用雨云 API 密钥签到…")
-        points = signer.get_points()
-        log(f"[{name}] 当前积分 {points}")
-        if signer.check_sign_status():
-            log(f"[{name}] 今日已签到")
-            sign_ok, sign_msg = True, "今日已签到"
-        else:
-            sign_ok, sign_msg = signer.do_checkin()
-            log(f"[{name}] 签到结果：{sign_msg}")
+        points_before = signer.get_points()
+        row["points"] = row["points_before"] = points_before
+        already_signed = signer.check_sign_status()
+    except Exception as exc:  # noqa: BLE001
+        row["message"] = row["sign_message"] = f"签到前查询失败，未提交签到：{exc}"
+        log(f"[{name}] {row['message']}")
+        return row
+    journal = Journal(signer, name)
+    with journal.lock:
+        return _sign_flow_guarded(name, signer, config, log, row, points_before, already_signed, journal)
+
+
+def _sign_flow_guarded(name, signer, config, log, row, points_before, already_signed, journal):
+    day = _task_day(signer)
+    previous = journal.sign(day)
+    if already_signed:
+        if previous and previous.get("state") == "pending":
+            journal.save_sign(day, {**previous, "state": "confirmed"})
+        row.update(ok=True, sign_ok=True, sign_verified=True, signed_today=True, sign_message="今日已签到")
+    elif previous:
+        # The same account/day has already submitted a write. Today's false
+        # status alone cannot establish that an earlier timed-out write failed.
+        row.update(sign_verified=True, signed_today=False, sign_pending=True, write_unknown=True,
+                   sign_message="本任务日已有签到操作记录，回读尚未确认完成，已阻止重复提交")
+    else:
+        guard = {"state": "pending", "day": day, "reward": signer.reward,
+                 "points_before": points_before, "created_at": datetime.now(CST).isoformat()}
+        journal.save_sign(day, guard)  # durable before any sign-in POST
+        try:
+            accepted, message = signer.do_checkin()
+            # A known challenge rejection has no side effect; changing the
+            # supplied credential is safe while keeping this same guard.
+            if (not accepted and message == "需要验证码" and not signer.cap_token
+                    and not signer.write_unknown and callable(getattr(signer, "sign_with_captcha", None))
+                    and config.get("captcha_ticket") and config.get("captcha_randstr")):
+                accepted, message = signer.sign_with_captcha(config)
+        except Exception as exc:  # noqa: BLE001
+            signer.write_unknown = True
+            accepted, message = False, f"签到结果待确认：{type(exc).__name__}，未重复提交"
+        row["sign_accepted"] = accepted
+        row["write_unknown"] = bool(signer.write_unknown)
+        row["sign_message"] = message
+        try:
+            signed = signer.check_sign_status()
+            same_day = _task_day(signer) == day
+            row.update(sign_verified=True, signed_today=signed, sign_ok=signed and same_day, ok=signed and same_day)
+            if signed and same_day:
+                journal.save_sign(day, {**guard, "state": "confirmed"})
+                row["sign_message"] = "签到成功" if accepted else "签到状态已确认完成"
+            elif accepted:
+                row["sign_message"] = "签到请求已受理，回读仍未完成，未重复提交"
+        except Exception as exc:  # noqa: BLE001
+            row["sign_message"] = message + f"；签到状态回读失败，结果待确认：{type(exc).__name__}"
+        if not row["sign_ok"]:
+            if signer.__dict__.get("write_rejected") is True:
+                journal.save_sign(day, None)
+            else:
+                row["sign_pending"] = True
         try:
             points = signer.get_points()
-        except Exception:  # noqa: BLE001
-            pass
-        withdraw_msg = "API 密钥模式不执行自动提现，请在雨云网页端操作"
-        log(f"[{name}] {withdraw_msg}")
-        return {"name": name, "ok": sign_ok, "login_ok": True, "sign_ok": sign_ok, "points": points,
-                "sign_message": sign_msg, "withdraw_ok": False, "withdraw_amount": 0,
-                "withdraw_message": withdraw_msg,
-                "message": sign_msg + "；" + withdraw_msg}
-    except Exception as exc:  # noqa: BLE001
-        log(f"[{name}] 执行异常：{exc}")
-        return {"name": name, "ok": False, "login_ok": True, "sign_ok": False, "points": 0,
-                "message": str(exc), "error": str(exc)}
+            row["points"] = row["points_after_sign"] = points
+            row["points_delta"] = points - points_before
+            # The supplied protocol only exposes a total balance and a task
+            # status. Its fixed 500-point comment is not a per-claim receipt.
+            # Without a same-claim award amount/ledger record, unrelated credit
+            # changes must not be counted as a verified sign-in reward.
+            row["reward_message"] = (
+                f"积分余额变化 {row['points_delta']:+d}；缺少本次签到精确奖励金额回执或关联积分记录，奖励到账尚未核验")
+        except Exception as exc:  # noqa: BLE001
+            row["reward_message"] = f"积分回读失败，保留最近确认积分 {row['points']}：{type(exc).__name__}"
+        if signer.reward == "ticket":
+            row["reward_message"] = "券奖励库存尚未核验"
+    row["message"] = row["sign_message"]
+    log(f"[{name}] {row['sign_message']}")
+    if row.get("reward_message"):
+        log(f"[{name}] {row['reward_message']}")
+    return row
+
+
+def _run_api_key(api_key: str, config: dict, log) -> dict:
+    name = "API密钥"
+    log(f"[{name}] 使用雨云 API 密钥签到…")
+    row = _sign_flow(name, ApiKeySigner(api_key, log), config, log)
+    message = "API 密钥模式不执行自动提现，请在雨云网页端操作"
+    row["withdraw_message"] = message
+    row["message"] += "；" + message
+    log(f"[{name}] {message}")
+    return row
 
 
 def _run_one(name: str, username: str, password: str, config: dict, log) -> dict:
     signer = Signer(username, password, log)
     log(f"[{name}] 登录…")
-    if not signer.login():
-        return {"name": name, "ok": False, "login_ok": False, "sign_ok": False, "points": 0,
-                "message": "登录需要验证码", "error": "登录失败（需要验证码）"}
-    log(f"[{name}] 登录成功")
     try:
-        points = signer.get_points()
-        log(f"[{name}] 当前积分 {points}")
-        if signer.check_sign_status():
-            log(f"[{name}] 今日已签到")
-            sign_ok, sign_msg = True, "今日已签到"
-        else:
-            time.sleep(random.uniform(1, 3))
-            ok, msg = signer.do_checkin()
-            if not ok and "验证码" in msg:
-                log(f"[{name}] {msg}，尝试自动求解")
-                ok, msg = signer.sign_with_captcha(config)
-            sign_ok, sign_msg = ok, msg
-            log(f"[{name}] 签到结果：{sign_msg}")
-        points = signer.get_points()
-        withdraw_ok, amount, withdraw_msg = False, 0, ""
-        if config.get("withdraw_enable", True):
-            try:
-                withdraw_ok, amount, withdraw_msg = signer.withdraw(config)
-                log(f"[{name}] {withdraw_msg}")
-                if withdraw_ok:
-                    points = signer.get_points()
-            except Exception as exc:  # noqa: BLE001
-                withdraw_msg = f"提现异常：{exc}"
-                log(f"[{name}] {withdraw_msg}")
-        return {"name": name, "ok": sign_ok, "login_ok": True, "sign_ok": sign_ok, "points": points,
-                "sign_message": sign_msg, "withdraw_ok": withdraw_ok, "withdraw_amount": amount,
-                "withdraw_message": withdraw_msg,
-                "message": sign_msg + ("；" + withdraw_msg if withdraw_msg else "")}
+        if not signer.login():
+            return {"name": name, "ok": False, "login_ok": False, "sign_ok": False, "points": None,
+                    "message": "登录需要验证码", "error": "登录失败（需要验证码）"}
     except Exception as exc:  # noqa: BLE001
-        log(f"[{name}] 执行异常：{exc}")
-        return {"name": name, "ok": False, "login_ok": True, "sign_ok": False, "points": 0,
-                "message": str(exc), "error": str(exc)}
+        return {"name": name, "ok": False, "login_ok": False, "sign_ok": False, "points": None,
+                "message": f"登录失败：{exc}", "error": str(exc)}
+    log(f"[{name}] 登录成功")
+    row = _sign_flow(name, signer, config, log)
+    if config.get("withdraw_enable", True):
+        try:
+            if row.get("sign_pending"):
+                row["withdraw_message"] = "签到操作仍待确认，暂不提交提现"
+            else:
+                ok, amount, message = signer.withdraw(config)
+                row.update(withdraw_ok=ok, withdraw_amount=amount, withdraw_message=message,
+                           **signer.withdraw_details)
+                if "withdraw_points_after" in row:
+                    row["points"] = row["withdraw_points_after"]
+        except Exception as exc:  # noqa: BLE001
+            row["withdraw_message"] = f"提现结果待确认：{type(exc).__name__}，未自动重试"
+        log(f"[{name}] {row['withdraw_message']}")
+        row["message"] += "；" + row["withdraw_message"]
+    return row
 
 
 def run(config: dict, log) -> dict:
+    try:
+        _reward(config)
+    except ValueError as exc:
+        return {"ok": False, "summary": "签到奖励配置无效", "error": str(exc), "accounts": []}
     api_key = str(config.get("api_key") or "").strip()
     if api_key:
         results = [_run_api_key(api_key, config, log)]

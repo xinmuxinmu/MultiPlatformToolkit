@@ -1,7 +1,7 @@
 """福利签到模块（modules/welfare）的离线测试。
 
 覆盖：平台注册表、敏感字段掩码/留空保留、任务线程生命周期、路由契约、
-9 个适配器的账号解析与广告任务开关、桌面页表单与轮询流程。
+适配器的账号解析与广告任务开关、桌面页表单与轮询流程。
 所有网络调用均被 mock，不会发出真实请求。
 """
 import copy
@@ -40,6 +40,7 @@ class _TempHome(unittest.TestCase):
             patch.object(core, "HOME", self.home),
             patch.object(core, "CONFIG_PATH", self.home / "config.json"),
             patch.object(core, "STATE_PATH", self.home / "state.json"),
+            patch("requests.sessions.Session.request", side_effect=AssertionError("offline test attempted HTTP")),
         ]
         for p in self._patches:
             p.start()
@@ -57,10 +58,11 @@ class _TempHome(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_all_ten_attachments_are_covered_by_nine_platforms(self):
+    def test_registered_welfare_platforms(self):
         self.assertEqual(core.PLATFORM_IDS, [
             "kkidc", "gpt456", "rainyun", "bing_rewards", "cmcc",
             "kugou_elder", "kugou_youth", "kugou_withdraw", "netease_yunbei",
+            "telecom", "kuaishou",
         ])
         items = core.platforms()
         self.assertEqual([p["id"] for p in items], core.PLATFORM_IDS)
@@ -117,6 +119,25 @@ class ConfigSecurityTests(_TempHome):
     def test_unknown_keys_are_ignored(self):
         core.save_config("kkidc", {"cookies": "a#b=1", "hacker": "x"})
         self.assertNotIn("hacker", core.load_config("kkidc"))
+
+    def test_removed_douyin_config_is_preserved_without_entering_welfare_tasks(self):
+        legacy = {"account_id": "shared-account-kept"}
+        core._write_json(core.CONFIG_PATH, {"douyin": legacy})
+        core.save_config("kkidc", {"cookies": "a#b=1"})
+        with patch.object(core, "has_credentials", return_value=False) as credentials:
+            self.assertNotIn("douyin", [item["id"] for item in core.platforms()])
+            self.assertEqual(core.start_all(), {
+                "started": [], "skipped": core.PLATFORM_IDS, "running": [],
+            })
+            self.assertEqual(core.start_all(["douyin"]), {
+                "started": [], "skipped": [], "running": [],
+            })
+        self.assertNotIn("douyin", [call.args[0] for call in credentials.call_args_list])
+        self.assertNotIn("douyin", core.TASKS)
+        self.assertEqual(core._read_json(core.CONFIG_PATH)["douyin"], legacy)
+        with self.assertRaises(core.WelfareError):
+            core.adapter("douyin")
+        self.assertEqual(welfare_login.info("douyin"), welfare_login.info("nope"))
 
 
 class FakeAdapter:
@@ -218,6 +239,7 @@ class TaskThreadTests(_TempHome):
         self.assertEqual(result["skipped"], [
             "rainyun", "bing_rewards", "cmcc", "kugou_elder", "kugou_youth",
             "kugou_withdraw", "netease_yunbei",
+            "telecom", "kuaishou",
         ])
 
     def test_refresh_runs_status_and_saves_state(self):
@@ -439,6 +461,13 @@ class _FakeTransport:
 class RainyunCheckinTests(unittest.TestCase):
     """雨云签到：POST 必须带 X-CSRF-Token，且按 JSON 业务码（而非 HTTP 状态码）判定结果。"""
 
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        patched_home = patch.object(core, "HOME", Path(temporary.name))
+        patched_home.start()
+        self.addCleanup(patched_home.stop)
+
     def _signer(self, routes):
         signer = rainyun.Signer("u", "p", lambda _msg: None)
         transport = _FakeTransport(routes)
@@ -524,7 +553,10 @@ class RainyunCheckinTests(unittest.TestCase):
         transport = _FakeTransport({
             ("GET", "/user/"): [_FakeResp(200, {"code": 200, "data": {"Points": 200}}),
                                 _FakeResp(200, {"code": 200, "data": {"Points": 700}})],
-            ("GET", "/user/reward/tasks"): _FakeResp(200, {"code": 200, "data": [{"Name": "每日签到", "Status": 0}]}),
+            ("GET", "/user/reward/tasks"): [
+                _FakeResp(200, {"code": 200, "data": [{"Name": "每日签到", "Status": 0}]}),
+                _FakeResp(200, {"code": 200, "data": [{"Name": "每日签到", "Status": 2}]}),
+            ],
             ("POST", "/user/reward/tasks"): _FakeResp(200, {"code": 200, "data": "ok"}),
         })
         signer.s = transport
@@ -536,7 +568,7 @@ class RainyunCheckinTests(unittest.TestCase):
         self.assertEqual(result["accounts"][0]["sign_message"], "签到成功")
         self.assertEqual(result["accounts"][0]["points"], 700)
         post_call = [c for c in transport.calls if c["method"] == "POST"][0]
-        self.assertEqual(post_call["json"], {"task_name": "每日签到"})
+        self.assertEqual(post_call["json"], {"task_name": "每日签到", "reward": "point"})
         self.assertNotIn("X-CSRF-Token", post_call["headers"])
         self.assertFalse(any(c["url"].endswith("/user/login") for c in transport.calls))
         self.assertTrue(any("API 密钥模式不执行自动提现" in line for line in logs))
@@ -697,6 +729,12 @@ class AuthorPromoRemovalTests(unittest.TestCase):
             "gpt.api456.me", "my.kkidc.com", "gateway.kugou.com", "h5.kugou.com",
             "login-user.kugou.com", "music.163.com",
             "api.v2.rainyun.com", "app.rainyun.com", "mf.yinxiaoxing.dpdns.org",
+            "api.kaixinyf.cn", "h5.kaixinyf.cn", "ai.imusic.cn", "m.imusic.cn",
+            "appgologin.189.cn", "open.e.189.cn", "appfuwu.189.cn",
+            "open.weixin.qq.com", "api.weixin.qq.com", "long.open.weixin.qq.com",
+            "www.kuaishou.com", "id.kuaishou.com", "passport.kuaishou.com",
+            "encourage.kuaishou.com", "nebula.kuaishou.com",
+            "login.189.cn",
         }
         pattern = re.compile(r"https?://([A-Za-z0-9.\-_]+)")
         for path in sorted((SRC / "modules" / "welfare").glob("*.py")):
@@ -708,7 +746,7 @@ class QuickLoginTests(_TempHome):
     """扫码登录 / 浏览器快捷登录（全部离线 mock）。"""
 
     def test_login_info_reports_supported_platforms(self):
-        modes = {"kugou_youth": "qr", "kugou_elder": "qr", "kugou_withdraw": "qr",
+        modes = {"kugou_youth": "qr", "kugou_elder": "qr", "kugou_withdraw": "wechat",
                  "netease_yunbei": "browser", "bing_rewards": "browser", "kkidc": "browser",
                  "gpt456": "form", "rainyun": "form", "cmcc": "form"}
         for pid, mode in modes.items():

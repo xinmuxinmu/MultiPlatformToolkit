@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body
 from fastapi.responses import JSONResponse
 
-from . import core, login
+from . import core, kugou_wechat, login
 
 router = APIRouter(prefix="/welfare", tags=["welfare"])
 
@@ -51,6 +51,16 @@ def run(body: dict = Body(...)):
         return _error(exc)
 
 
+@router.post("/api/stop")
+def stop(body: dict = Body(...)):
+    try:
+        platform = _platform(body.get("platform"))
+        requested = core.stop(platform)
+        return {"ok": True, "stop_requested": requested, **core.task(platform).snapshot()}
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 @router.post("/api/run-all")
 def run_all(body: dict | None = Body(default=None)):
     """一键执行：启动请求里 platforms 指定的平台（不传则全部）；未配置或运行中的平台单独列出。"""
@@ -93,7 +103,7 @@ def _login_error(exc: Exception, action: str):
 
 @router.post("/api/login/qr-start")
 def login_qr_start(body: dict = Body(...)):
-    """酷狗 App 扫码登录：取一张二维码。"""
+    """从对应平台获取官方登录二维码。"""
     try:
         platform = _platform(body.get("platform"))
         return {"ok": True, **login.qr_start(platform)}
@@ -103,12 +113,97 @@ def login_qr_start(body: dict = Body(...)):
 
 @router.get("/api/login/qr-poll")
 def login_qr_poll(platform: str = "", key: str = ""):
-    """酷狗 App 扫码登录：查询扫码状态，确认后把账号写入配置。"""
+    """查询扫码状态，核验对应平台身份后保存。"""
     try:
         platform = _platform(platform)
         return {"ok": True, **login.qr_poll(platform, key)}
     except Exception as exc:  # noqa: BLE001
         return _login_error(exc, "查询扫码状态失败")
+
+
+@router.post("/api/login/qr-cancel")
+def login_qr_cancel(body: dict = Body(...)):
+    try:
+        platform = _platform(body.get("platform"))
+        return {"ok": True, **login.qr_cancel(platform, body.get("key") or "")}
+    except Exception as exc:  # noqa: BLE001
+        return _login_error(exc, "取消扫码失败")
+
+
+@router.get("/api/login/wechat/accounts")
+def wechat_accounts():
+    try:
+        return {"ok": True, "accounts": kugou_wechat.accounts()}
+    except core.WelfareError as exc:
+        return _login_error(exc, "读取提现账号失败")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "读取提现账号失败，请稍后重试"}, status_code=500)
+
+
+@router.post("/api/login/sms-send")
+def login_sms_send(body: dict = Body(...)):
+    try:
+        platform = _platform(body.get("platform"))
+        options = {"agreed": body.get("agreed") is True} if platform == "telecom" else {}
+        return {"ok": True, **login.sms_send(platform, body.get("phone") or "", **options)}
+    except core.WelfareError as exc:
+        return _login_error(exc, "发送验证码失败")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "短信请求结果未确认，请勿连续重发"}, status_code=500)
+
+
+@router.post("/api/login/sms-confirm")
+def login_sms_confirm(body: dict = Body(...)):
+    try:
+        return {"ok": True, **login.sms_confirm(_platform(body.get("platform")),
+                                                  body.get("key") or "", body.get("code") or "")}
+    except core.WelfareError as exc:
+        return _login_error(exc, "短信登录失败")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "登录结果未确认，请先刷新账号状态"}, status_code=500)
+
+
+@router.post("/api/login/sms-cancel")
+def login_sms_cancel(body: dict = Body(...)):
+    try:
+        return {"ok": True, **login.sms_cancel(_platform(body.get("platform")), body.get("key") or "")}
+    except core.WelfareError as exc:
+        return _login_error(exc, "停止短信登录失败")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "未能确认短信会话已停止，请先刷新账号状态"}, status_code=500)
+
+
+@router.post("/api/login/wechat/start")
+def wechat_start(body: dict = Body(...)):
+    try:
+        mode = body.get("mode") or "auth"
+        if mode not in ("auth", "login"):
+            raise core.WelfareError("微信扫码模式无效")
+        if mode == "login":
+            return {"ok": True, **kugou_wechat.create(body.get("userid") or "", mode=mode)}
+        return {"ok": True, **kugou_wechat.create(body.get("userid") or "")}
+    except core.WelfareError as exc:
+        return _login_error(exc, "获取微信二维码失败")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "获取微信二维码失败，请稍后重试"}, status_code=500)
+
+
+@router.get("/api/login/wechat/poll")
+def wechat_poll(key: str = ""):
+    try:
+        return {"ok": True, **kugou_wechat.poll(key)}
+    except core.WelfareError as exc:
+        return _login_error(exc, "查询微信扫码状态失败")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "查询微信扫码状态失败，请稍后重试"}, status_code=500)
+
+
+@router.post("/api/login/wechat/cancel")
+def wechat_cancel(body: dict = Body(...)):
+    try:
+        return {"ok": True, **kugou_wechat.cancel(body.get("key") or "")}
+    except Exception:
+        return JSONResponse({"ok": False, "error": "取消微信授权失败，请关闭后重试"}, status_code=500)
 
 
 @router.post("/api/login/start")

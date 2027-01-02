@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import base64
 import copy
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from typing import Iterator
 from urllib.parse import urlparse
@@ -22,6 +26,8 @@ import uuid
 
 import httpx
 
+from app.file_io import replace_file
+from app.paths import DATA_ROOT
 from modules.ai_gateway.base import GatewayError
 
 
@@ -30,6 +36,66 @@ INTL_BASE = "https://www.workbuddy.ai"
 PENDING_CODES = {"11217", "11218", "1001"}
 UA = "CLI/2.137.1 CodeBuddy/2.137.1"
 GENERATION_TAGS = {"text-to-image", "image-to-image", "text-to-video", "image-to-video"}
+CHECKIN_JOURNAL_HOME = DATA_ROOT / "ai_gateway" / "workbuddy_actions"
+_CHECKIN_LOCKS: dict[str, threading.RLock] = {}
+_CHECKIN_LOCKS_GUARD = threading.Lock()
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def _task_day() -> str:
+    return datetime.now(_BEIJING).date().isoformat()
+
+
+class _CheckinJournal:
+    """Persist the write guard before sending a daily claim; never save tokens."""
+
+    def __init__(self, realm: str, uid: str):
+        identity = hashlib.sha256((realm + ":" + uid).encode()).hexdigest()
+        self.path = CHECKIN_JOURNAL_HOME / (identity + ".json")
+        with _CHECKIN_LOCKS_GUARD:
+            self.lock = _CHECKIN_LOCKS.setdefault(str(self.path), threading.RLock())
+
+    def load(self) -> dict:
+        try:
+            body = json.loads(self.path.read_text(encoding="utf-8"))
+            days = body.get("days") if isinstance(body, dict) else None
+            if body.get("version") != 1 or not isinstance(days, dict):
+                raise ValueError("invalid journal")
+            for day, record in days.items():
+                if (not isinstance(day, str) or len(day) != 10
+                        or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day
+                        or not isinstance(record, dict)
+                        or record.get("status") not in ("pending", "confirmed")):
+                    raise ValueError("invalid journal record")
+            return body
+        except FileNotFoundError:
+            return {"version": 1, "days": {}}
+        except (OSError, ValueError, AttributeError, UnicodeError) as exc:
+            raise GatewayError("WorkBuddy 签到记录不可读，已停止提交以免重复领取",
+                               status_code=500, code="checkin_journal_unavailable") from exc
+
+    def save(self, body: dict, day: str, status: str) -> None:
+        body["days"][day] = {"status": status, "updated_at": time.time()}
+        temporary = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.path.parent, prefix=".checkin-",
+                                             suffix=".tmp", delete=False) as target:
+                temporary = Path(target.name)
+                json.dump(body, target, ensure_ascii=False)
+                target.flush()
+                os.fsync(target.fileno())
+            replace_file(temporary, self.path)
+        except OSError as exc:
+            raise GatewayError("WorkBuddy 签到记录保存失败，已停止提交以免重复领取",
+                               status_code=500, code="checkin_journal_unavailable") from exc
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def _flat(body: dict) -> dict:
@@ -72,7 +138,8 @@ class WorkBuddyProvider:
     id = "workbuddy"
     name = "WorkBuddy"
     realm = "cn"
-    capabilities = {"login": True, "local_import": True, "chat": True, "checkin": True}
+    capabilities = {"login": True, "local_import": True, "chat": True, "checkin": True,
+                    "credential_import": True}
 
     def __init__(self, client_factory=None):
         self._client_factory = client_factory or httpx.Client
@@ -189,6 +256,44 @@ class WorkBuddyProvider:
         return {"credential": credential, "external_id": uid,
                 "label": credential.get("nickname") or ("账号 · " + uid[-6:]), **extra}
 
+    def import_credential(self, options: dict) -> dict:
+        """Import one line from the supplied script without running that script."""
+        line = (options or {}).get("account_line")
+        if not isinstance(line, str) or len(line) > 32768 or len(line.strip().splitlines()) != 1:
+            raise GatewayError("每次提交一行 ACCESS_TOKEN#UID#备注[#REFRESH_TOKEN]",
+                               400, "invalid_credential")
+        parts = [part.strip() for part in line.strip().split("#")]
+        if len(parts) not in (2, 3, 4) or not parts[0] or not parts[1]:
+            raise GatewayError("账号格式应为 ACCESS_TOKEN#UID#备注[#REFRESH_TOKEN]",
+                               400, "invalid_credential")
+        access, uid = parts[:2]
+        refresh = parts[3] if len(parts) == 4 else ""
+        if any(any(ch.isspace() or not ch.isascii() for ch in value)
+               for value in (access, uid, refresh)):
+            raise GatewayError("令牌或用户 ID 格式无效", 400, "invalid_credential")
+        remark = parts[2] if len(parts) >= 3 else ""
+        # A malformed pasted credential must never become a public label.
+        if len(remark) > 40 or "eyJ" in remark or remark in (access, refresh):
+            remark = ""
+        credential = {"access_token": access, "refresh_token": refresh, "uid": uid,
+                      "realm": self.realm, "expires_at": _expiry({}, access)}
+        if refresh and credential["expires_at"] and credential["expires_at"] <= time.time():
+            self.refresh(credential)
+        profile = self._profile(credential)
+        if not profile.get("uid"):
+            raise GatewayError("无法核实 WorkBuddy 账号，请检查令牌是否有效",
+                               401, "credential_expired")
+        if profile["uid"] != uid:
+            raise GatewayError("令牌所属账号与填写的用户 ID 不一致", 400, "account_mismatch")
+        credential.update(profile)
+        if remark:
+            credential["nickname"] = remark
+        nickname = str(credential.get("nickname") or "")
+        if (len(nickname) > 40 or "eyJ" in nickname
+                or nickname in (access, refresh, credential["access_token"], credential["refresh_token"])):
+            credential["nickname"] = ""
+        return self._account(credential)
+
     def refresh(self, credential: dict) -> dict:
         refresh = credential.get("refresh_token")
         if not refresh:
@@ -206,11 +311,11 @@ class WorkBuddyProvider:
         credential["expires_at"] = _expiry(flat, access)
         return credential
 
-    def _ensure_token(self, credential: dict) -> None:
+    def _ensure_token(self, credential: dict, margin: int = 120) -> None:
         if not credential.get("access_token"):
             raise GatewayError("WorkBuddy 账号没有登录令牌", status_code=401, code="login_required")
         expiry = float(credential.get("expires_at") or 0)
-        if expiry and expiry < time.time() + 120:
+        if expiry and expiry < time.time() + margin:
             self.refresh(credential)
 
     def models(self, credential: dict) -> list[dict]:
@@ -337,30 +442,159 @@ class WorkBuddyProvider:
             raise GatewayError("WorkBuddy 返回无法识别的对话流", status_code=502, code="invalid_stream")
         return chunk
 
+    def _checkin_state(self, credential: dict) -> dict:
+        return _flat(self._json(
+            "POST", credential.get("realm") or self.realm,
+            "/v2/billing/meter/checkin-activity-status",
+            credential=credential, payload={}, billing=True))
+
+    @staticmethod
+    def _checked_in(state: dict) -> bool:
+        return any(state.get(key) is True
+                   for key in ("today_checked_in", "checkedIn", "alreadyCheckedIn"))
+
+    def _credit_balance(self, credential: dict) -> float | None:
+        """Read valid p_tcaca credits using the supplied script's resource API."""
+        total = Decimal(0)
+        try:
+            for page in range(1, 21):
+                body = self._json(
+                    "POST", credential.get("realm") or self.realm,
+                    "/v2/billing/meter/get-user-resource", credential=credential, billing=True,
+                    payload={"PageNumber": page, "PageSize": 100, "ProductCode": "p_tcaca",
+                             "Status": [0, 3], "OnlyValidPeriod": True})
+                response = (body.get("data") or {}).get("Response") or {}
+                data = response.get("Data") or {}
+                accounts = data.get("Accounts")
+                if response.get("Error") or not isinstance(accounts, list):
+                    return None
+                for account in accounts:
+                    if not isinstance(account, dict):
+                        return None
+                    value = next((account[key] for key in (
+                        "CycleCapacityRemainPrecise", "CycleCapacityRemain",
+                        "CapacityRemainPrecise", "CapacityRemain")
+                                  if account.get(key) is not None), None)
+                    amount = Decimal(str(value))
+                    if not amount.is_finite():
+                        return None
+                    total += amount
+                if len(accounts) < 100:
+                    return float(total)
+        except (GatewayError, AttributeError, TypeError, ValueError, InvalidOperation):
+            return None
+        # A truncated resource list cannot establish the account's total balance.
+        return None
+
     def checkin(self, credential: dict, dry: bool = False) -> dict:
         if dry:
             return {"status": "skipped", "message": "只读模式跳过签到和令牌续期"}
         realm = credential.get("realm") or self.realm
         if realm != "cn":
             return {"status": "skipped", "message": "WorkBuddy 国际版没有国内版的签到活动"}
-        self._ensure_token(credential)
-        body = self._json("POST", realm, "/v2/billing/meter/checkin-activity-status",
-                          credential=credential, payload={}, billing=True)
-        flat = _flat(body)
-        if any(flat.get(key) is True for key in ("today_checked_in", "checkedIn", "alreadyCheckedIn")):
-            return {"status": "already", "message": "今日已签到，无需重复领取"}
+        uid = _pick(credential, "uid")
+        if not uid:
+            raise GatewayError("无法确认 WorkBuddy 账号身份，已停止签到提交",
+                               status_code=400, code="missing_account_id")
+        journal = _CheckinJournal(realm, uid)
+        with journal.lock:
+            return self._checkin_locked(credential, realm, journal)
+
+    @staticmethod
+    def _pending_checkin(message: str, **extra) -> dict:
+        return {"status": "failed", "pending": True, "outcome_unknown": True,
+                "reward_verified": False, "message": message, **extra}
+
+    def _checkin_locked(self, credential: dict, realm: str, journal: _CheckinJournal) -> dict:
+        records = journal.load()
+        day = _task_day()
+        previous = records["days"].get(day)
+        self._ensure_token(credential, margin=14 * 86400 if credential.get("refresh_token") else 120)
+        try:
+            try:
+                flat = self._checkin_state(credential)
+            except GatewayError as exc:
+                if exc.status_code != 401 or not credential.get("refresh_token"):
+                    raise
+                # Retry only the read after renewing an explicitly rejected token.
+                self.refresh(credential)
+                flat = self._checkin_state(credential)
+        except GatewayError:
+            if previous:
+                return self._pending_checkin("已有今日签到提交记录，状态回读失败，未重复提交")
+            raise
+        if _task_day() != day:
+            return self._pending_checkin("查询期间跨越北京时间任务日，请稍后重新读取签到状态")
+        if self._checked_in(flat):
+            warning = ""
+            try:
+                journal.save(records, day, "confirmed")
+            except GatewayError:
+                warning = "，完成记录保存失败"
+            return {"status": "already", "message": "已回读确认今日已签到，无需重复领取" + warning,
+                    "reward_verified": False}
+        if previous:
+            return self._pending_checkin(
+                "已有今日签到提交记录，尚未回读到今日已签到，未重复提交",
+                completion_previously_confirmed=previous["status"] == "confirmed")
         if flat.get("active") is False:
             return {"status": "skipped", "message": "当前没有进行中的签到活动"}
         if not any(flat.get(key) is False for key in ("today_checked_in", "checkedIn", "alreadyCheckedIn")):
             raise GatewayError("WorkBuddy 接口未明确今日签到状态，已停止领取", status_code=502, code="unknown_checkin_state")
-        body = self._json("POST", realm, "/v2/billing/meter/daily-checkin", credential=credential,
-                          payload={}, billing=True, allow_codes={"10001"})
+        before = self._credit_balance(credential)
+        if _task_day() != day:
+            return self._pending_checkin("查询期间跨越北京时间任务日，请稍后重新读取签到状态")
+        # Persist before the first write. A new provider/process must keep this
+        # guard until an independent status read confirms the same day's task.
+        journal.save(records, day, "pending")
+        write_error = None
+        try:
+            body = self._json("POST", realm, "/v2/billing/meter/daily-checkin", credential=credential,
+                              payload={}, billing=True, allow_codes={"10001"})
+        except GatewayError as exc:
+            # A lost write response is not permission to repeat the claim.
+            write_error, body = exc, {}
         code = str(body.get("code"))
-        if code == "10001":
-            return {"status": "already", "message": "今日已签到，无需重复领取"}
-        if code != "0":
-            raise GatewayError("WorkBuddy 签到响应缺少明确成功状态", status_code=502, code="invalid_response")
-        return {"status": "success", "message": "签到成功"}
+        if code not in ("0", "10001") and write_error is None:
+            write_error = GatewayError("WorkBuddy 签到响应缺少明确成功状态",
+                                       status_code=502, code="invalid_response")
+        try:
+            confirmed = _task_day() == day and self._checked_in(self._checkin_state(credential))
+            confirmed = confirmed and _task_day() == day
+        except GatewayError:
+            confirmed = False
+        after = self._credit_balance(credential)
+        balances = {"before": before, "after": after,
+                    "gained": after - before if before is not None and after is not None else None}
+        if not confirmed:
+            detail = str(write_error) + "；" if write_error is not None else ""
+            return self._pending_checkin(
+                detail + "签到结果待确认：尚未回读到同一任务日已签到，已保存记录且不会重复提交", **balances)
+        journal_warning = ""
+        try:
+            journal.save(records, day, "confirmed")
+        except GatewayError:
+            # The pre-write pending record remains durable if replacement fails.
+            journal_warning = "，完成记录保存失败，仍保留本日提交保护"
+        gained = balances["gained"]
+        claimed = None
+        data = body.get("data")
+        if isinstance(data, dict):
+            try:
+                reported = Decimal(str(data.get("credit", data.get("credits"))))
+                if reported.is_finite() and reported > 0:
+                    claimed = float(reported)
+            except (InvalidOperation, ValueError, TypeError):
+                pass
+        reward_verified = claimed is not None and gained is not None and gained == claimed
+        message = "已回读确认今日签到完成"
+        if gained is not None and gained > 0:
+            message += f"，积分余额增加 {gained:g}"
+        if not reward_verified:
+            message += "，本次奖励到账尚未确认"
+        return {"status": "already" if code == "10001" else "success",
+                "message": message + journal_warning,
+                "reward_verified": reward_verified, **balances}
 
     def _runtime(self) -> Path:
         local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")

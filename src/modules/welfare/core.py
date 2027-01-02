@@ -1,7 +1,7 @@
 """福利签到 · 公共调度层。
 
 - 平台适配器放在同目录的独立模块里（kkidc / gpt456 / rainyun / bing_rewards /
-  cmcc / kugou_elder / kugou_youth / kugou_withdraw / netease_yunbei）。
+  cmcc / kugou_elder / kugou_youth / kugou_withdraw / netease_yunbei / telecom / kuaishou）。
 - 每个适配器提供 NAME / GROUP / DESCRIPTION / ADS_REMOVED / FIELDS / DEFAULTS，
   以及 run(config, log) -> dict；可选 status(config, log) -> dict 只读刷新状态。
 - 本文件只负责：配置读写（密钥字段回显时清空）、任务线程与日志、状态缓存。
@@ -35,6 +35,8 @@ PLATFORM_IDS = [
     "kugou_youth",
     "kugou_withdraw",
     "netease_yunbei",
+    "telecom",
+    "kuaishou",
 ]
 
 _lock = threading.RLock()
@@ -124,6 +126,12 @@ def public_config(platform: str) -> dict:
 
 
 def save_config(platform: str, values: dict) -> dict:
+    # 读、合并与写入共用锁，避免扫码授权被同时保存的旧快照覆盖。
+    with _lock:
+        return _save_config_locked(platform, values)
+
+
+def _save_config_locked(platform: str, values: dict) -> dict:
     mod = adapter(platform)
     cfg = load_config(platform)
     fields = {field["key"]: field for field in getattr(mod, "FIELDS", [])}
@@ -170,12 +178,14 @@ def platforms() -> list[dict]:
             "name": getattr(mod, "NAME", pid),
             "group": getattr(mod, "GROUP", ""),
             "description": getattr(mod, "DESCRIPTION", ""),
+            "run_label": getattr(mod, "RUN_LABEL", "执行任务"),
             "ads_removed": list(getattr(mod, "ADS_REMOVED", [])),
             "notes": list(getattr(mod, "NOTES", [])),
             "fields": getattr(mod, "FIELDS", []),
             # 是否已保存凭据、当前是否在运行：供桌面端「一键签到」判断是否参与。
             "configured": has_credentials(pid),
             "running": bool(TASKS[pid].running),
+            "supported_stop": bool(getattr(mod, "SUPPORTS_STOP", False)),
         })
     return items
 
@@ -185,6 +195,7 @@ class Task:
 
     def __init__(self):
         self.lock = threading.RLock()
+        self.execution_lock = threading.Lock()
         self.running = False
         self.done = False
         self.logs: list[dict] = []
@@ -192,6 +203,23 @@ class Task:
         self.summary: dict = {}
         self.started_at = ""
         self.finished_at = ""
+        self.stop_event = threading.Event()
+        self.supported_stop = False
+        self.runtime = {"phase": "idle", "message": "", "waiting": False, "next_open": ""}
+
+    def progress(self, values: dict) -> None:
+        with self.lock:
+            for key in ("phase", "message", "waiting", "next_open"):
+                if key in values:
+                    self.runtime[key] = values[key]
+
+    def stop(self) -> bool:
+        with self.lock:
+            if not self.running or not self.supported_stop:
+                return False
+            self.stop_event.set()
+            self.runtime.update(phase="stopping", message="正在停止后台守候，等待已发请求返回", waiting=False)
+        return True
 
     def log(self, message: str) -> None:
         with self.lock:
@@ -212,6 +240,7 @@ class Task:
     _print = None
 
     def start(self, platform: str, config: dict, printer=None) -> bool:
+        mod = adapter(platform)
         with self.lock:
             if self.running:
                 return False
@@ -221,19 +250,28 @@ class Task:
             self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.finished_at = ""
             self._print = printer
+            self.stop_event.clear()
+            self.supported_stop = bool(getattr(mod, "SUPPORTS_STOP", False))
+            self.runtime = {"phase": "preparing", "message": "正在准备", "waiting": False, "next_open": ""}
 
         def worker():
-            mod = adapter(platform)
             result: dict = {}
             before = self.seq
             try:
-                result = mod.run(json.loads(json.dumps(config)), self.log) or {}
+                kwargs = ({"stop_event": self.stop_event, "progress": self.progress}
+                          if self.supported_stop else {})
+                with self.execution_lock:
+                    result = mod.run(json.loads(json.dumps(config)), self.log, **kwargs) or {}
                 if not isinstance(result, dict):
                     result = {"ok": True, "summary": str(result)}
             except Exception as exc:  # noqa: BLE001
                 self.log(f"执行异常：{exc}")
                 result = {"ok": False, "summary": "执行异常", "error": str(exc)}
             result.setdefault("ok", False)
+            phase = result.get("phase") or ("stopped" if self.stop_event.is_set() else
+                                               "completed" if result["ok"] else "failed")
+            self.progress({"phase": phase, "message": result.get("summary", ""),
+                           "waiting": False, "next_open": result.get("next_open", "")})
             result["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with self.lock:
                 # 适配器一条日志都没打就返回（如未配置账号 / Cookie）：把原因写进日志区，别让界面空白
@@ -270,6 +308,8 @@ class Task:
                 "seq": self.seq,
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
+                "supported_stop": self.supported_stop,
+                **self.runtime,
             }
 
 
@@ -286,10 +326,22 @@ def start(platform: str, printer=None) -> bool:
     return task(platform).start(platform, load_config(platform), printer)
 
 
+def stop(platform: str) -> bool:
+    return task(platform).stop()
+
+
+def stop_all() -> None:
+    for t in TASKS.values():
+        t.stop()
+
+
 def has_credentials(platform: str) -> bool:
     """平台上至少保存了一项凭据（secret 字段非空，与 public_config 的 has_* 一致）。"""
     mod = adapter(platform)
     cfg = load_config(platform)
+    credential_check = getattr(mod, "has_credentials", None)
+    if callable(credential_check):
+        return bool(credential_check(cfg))
     return any(str(cfg.get(field["key"]) or "").strip()
                for field in getattr(mod, "FIELDS", []) if field.get("secret"))
 
@@ -327,8 +379,17 @@ def refresh(platform: str) -> dict:
         raise WelfareError("该平台暂不支持只读刷新状态")
     t = task(platform)
     if t.running:
+        if getattr(mod, "SUPPORTS_STOP", False):
+            snap = t.snapshot()
+            runtime = {key: snap[key] for key in ("phase", "message", "waiting", "next_open")}
+            return {"ok": True, "state": {**load_state(platform), **runtime, "running": True},
+                    "logs": [], "cached": True, "refresh_deferred": True,
+                    "message": "后台守候仍在运行，显示最近查询和实时守候状态"}
         raise BusyError("任务正在执行，等它结束后再刷新")
+    if not t.execution_lock.acquire(blocking=False):
+        raise BusyError("该平台正在执行或刷新，稍等一下")
     if not _refresh_lock.acquire(blocking=False):
+        t.execution_lock.release()
         raise BusyError("正在刷新，稍等一下")
     try:
         logs: list[str] = []
@@ -339,12 +400,14 @@ def refresh(platform: str) -> dict:
         return {"ok": True, "state": merged, "logs": logs}
     finally:
         _refresh_lock.release()
+        t.execution_lock.release()
 
 
 def state(platform: str) -> dict:
     mod = adapter(platform)
     from . import login as login_module
     t = task(platform)
+    snap = t.snapshot()
     return {
         "platform": platform,
         "version": VERSION,
@@ -354,6 +417,8 @@ def state(platform: str) -> dict:
         "cached": load_state(platform),
         "login": login_module.info(platform),
         "supports_status": callable(getattr(mod, "status", None)),
+        "supported_stop": bool(getattr(mod, "SUPPORTS_STOP", False)),
+        **{key: snap[key] for key in ("phase", "message", "waiting", "next_open")},
         "running": t.running,
         "done": t.done,
         "summary": t.summary,

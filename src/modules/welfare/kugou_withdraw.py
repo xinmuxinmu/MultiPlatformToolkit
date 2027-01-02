@@ -24,6 +24,48 @@ __version__ = "1.0.0"
 
 _RAW_ACCOUNTS = ""
 _LOG = None
+_STOP_EVENT = None
+_PROGRESS = None
+_RUN_DEADLINE = None
+
+
+class WithdrawCancelled(Exception):
+    pass
+
+
+class WithdrawExpired(Exception):
+    pass
+
+
+def _expired():
+    return _RUN_DEADLINE is not None and time.monotonic() >= _RUN_DEADLINE
+
+
+def _cancelled():
+    return _STOP_EVENT is not None and _STOP_EVENT.is_set()
+
+
+def _check_cancelled():
+    if _cancelled():
+        raise WithdrawCancelled("已停止后台守候")
+    if _expired():
+        raise WithdrawExpired("已达到守候时限")
+
+
+def _sleep_interruptible(seconds):
+    if _STOP_EVENT is None:
+        time.sleep(max(0.0, seconds))
+        return False
+    return _STOP_EVENT.wait(max(0.0, seconds))
+
+
+def _report(phase, message, next_open=None):
+    if _PROGRESS is not None:
+        stamp = (time.strftime("%Y-%m-%dT%H:%M:%S+08:00",
+                               time.gmtime(float(next_open) + 8 * 3600))
+                 if next_open else "")
+        _PROGRESS({"phase": phase, "message": message,
+                   "waiting": phase == "waiting", "next_open": stamp})
 
 CFG = {
     # ---- 提现时段 ----
@@ -336,15 +378,20 @@ def wait_precise(fire_ts):
     """
     _win_hi_res()
     while True:
+        if _cancelled() or _expired():
+            return 0.0
         remain = fire_ts - srv_now()
         if remain <= 0.25:                 # 留足 250ms 给精修段：即使粗睡超调 15ms 也来得及
             break
-        time.sleep(min(remain - 0.20, 20.0))
+        if _sleep_interruptible(min(remain - 0.20, 20.0)):
+            return 0.0
     delta = fire_ts - srv_now()
     if delta <= 0:
         return -delta
     target = time.monotonic() + delta
     while True:
+        if _cancelled() or _expired():
+            return 0.0
         left = target - time.monotonic()
         if left <= 0:
             break
@@ -507,6 +554,7 @@ def sync_server_time(samples=None, quiet=False, fresh=True, budget=None):
         n_max = max(n_min, min(n_max, int(budget / per) + 1))
     data, got = None, 0
     for i in range(n_max):
+        _check_cancelled()
         if t_end is not None and i >= n_min and time.time() >= t_end:
             break                              # 预算用完 → 立刻收手（不再开新采样）
         t0 = time.time()
@@ -643,6 +691,7 @@ def warm_connection(lanes=None, max_seconds=None):
         before = sum(1 for i in range(n) if _CONNS.get(i) is not None)
     ok = 0
     for i in range(n):
+        _check_cancelled()
         if max_seconds is not None and (time.time() - t0) >= max_seconds:
             break
         if _get_conn(i) is not None:
@@ -709,6 +758,7 @@ def _send(pq, url, method, headers, body, slot=0):
                 raise
             except Exception:               # noqa: BLE001  连接被服务端掐了/半开
                 _drop_conn(slot)
+    _check_cancelled()
     return _send_urllib(url, method, headers, body)
 
 
@@ -775,6 +825,7 @@ def api(path, params=None, data=None, method="GET", _retry=None, _gap=None, _slo
 
     last_err = None
     for attempt in range(_retry + 1):
+        _check_cancelled()
         try:
             with _STATE_LOCK:                 # 多线程开抢时计数不丢
                 REQ_COUNT += 1
@@ -789,7 +840,8 @@ def api(path, params=None, data=None, method="GET", _retry=None, _gap=None, _slo
         except Exception as e:              # noqa: BLE001
             last_err = f"{type(e).__name__}: {e}"
         if attempt < _retry:
-            time.sleep(_gap * (attempt + 1))
+            if _sleep_interruptible(_gap * (attempt + 1)):
+                _check_cancelled()
     raise RuntimeError(f"{method} {path} 失败 -> {last_err}")
 
 
@@ -1001,6 +1053,7 @@ def classify(res):
 
 
 def apply_withdraw(body, slot=0):
+    _check_cancelled()
     # ★ 真机的 apply 走原生桥（WebACKGetData 通道），不是 WebView 头。
     #   ios_apply_style: native=复刻真机(默认) / webview=与GET一致(旧行为，已验证可达业务层)
     hdr = (ios_native_apply_headers()
@@ -1219,7 +1272,8 @@ def run_burst(tiers, open_ts, balance=None, fire_at=None):
 
     def stopping():
         with lock:
-            return st["stop"] or srv_now() >= deadline or st["reqs"] >= max_req
+            return (_cancelled() or _expired() or st["stop"]
+                    or srv_now() >= deadline or st["reqs"] >= max_req)
 
     # ------------------------------------------------------------ 刷新库存重抢
     def refresh_round():
@@ -1239,6 +1293,8 @@ def run_burst(tiers, open_ts, balance=None, fire_at=None):
             rnd = st["rnd"]
 
         wait_precise(srv_now() + gap)
+        if _cancelled() or _expired():
+            return False
         if srv_now() >= deadline:
             with lock:
                 st["stop"] = True
@@ -1315,7 +1371,7 @@ def run_burst(tiers, open_ts, balance=None, fire_at=None):
                 if CFG.get("stop_after_success", True):
                     st["stop"] = True
                     st["reason"] = "已成功提现"
-            log(f"    ✓ 提现成功! {tip}  (剩余 {rd.get('balance_coins', '?')} 金币 "
+            log(f"    ✓ 提现申请已受理（到账未核验）! {tip}  (剩余 {rd.get('balance_coins', '?')} 金币 "
                 f"/ 耗时 {(srv_now() - shot_at) * 1000:.0f}ms)")
             return bool(CFG.get("stop_after_success", True))
 
@@ -1494,7 +1550,11 @@ def run_burst(tiers, open_ts, balance=None, fire_at=None):
             log(f"  → [{fmt_bj(shot_at)}] 第{req_no}枪 [{tag}] 提现 {t['coins']} 金币 "
                 f"≈ {t['money']:.2f} 元 ({level_mark(t['lvl'])})")
             try:
+                if stopping():
+                    return
                 res = apply_withdraw(t["body"], slot=slot_id)
+            except (WithdrawCancelled, WithdrawExpired):
+                return
             except Exception as e:             # noqa: BLE001
                 res = None
                 log(f"    ! [{tag}] 请求异常: {e}")
@@ -1513,13 +1573,18 @@ def run_burst(tiers, open_ts, balance=None, fire_at=None):
     for th in threads:
         th.start()
     for th in threads:
-        th.join(timeout=max(5.0, burst_seconds + 20))
+        # 等已发请求返回后才允许切换账号，避免后台线程读到下一账号的全局凭据。
+        th.join()
     if probe_th is not None:
-        probe_th.join(timeout=5.0)
+        probe_th.join()
 
     with lock:
         if not st["stop"]:
-            if srv_now() >= deadline:
+            if _cancelled():
+                st["reason"] = "已停止后台守候"
+            elif _expired():
+                st["reason"] = "已达到守候时限"
+            elif srv_now() >= deadline:
                 st["reason"] = f"开抢限时 {burst_seconds:g}s 已到"
             elif st["reqs"] >= max_req:
                 st["reason"] = f"已达单场上限 {max_req} 枪"
@@ -1558,6 +1623,7 @@ def prepare_tiers(d=None, balance=None, tag="准备"):
 # ============================================================================
 def timed_fire(open_ts, balance=None):
     """定点守候流程：粗等 → T-prep 做最后准备 → 精确守候 → T-lead 开抢"""
+    _check_cancelled()
     lead = max(0.0, float(CFG.get("fire_lead_ms", 50)) / 1000.0)
     prep = max(0.5, float(CFG.get("prep_before_fire", 3.0)))
 
@@ -1570,6 +1636,7 @@ def timed_fire(open_ts, balance=None):
     if srv_now() < prep_at:
         log(f"  · 守候中…（{fmt_bj(prep_at)} 起做最后准备，期间静默不发请求）")
         late = wait_precise(prep_at)
+        _check_cancelled()
         log(f"  · 进入准备阶段（守候偏差 {late * 1000:+.1f}ms）")
 
     # ---- 2. 最后准备：复校时间 + 拉最新档位/余额 + 预热长连接 ----
@@ -1594,7 +1661,7 @@ def timed_fire(open_ts, balance=None):
                 d = get_levels()
             except Exception as e:         # noqa: BLE001
                 log(f"  ! 档位查询失败: {e}")
-                return
+                return _withdraw_result(reason=f"档位查询失败：{e}", status="failed")
         else:
             log(f"    · 开抢前复校：偏移 {off * 1000:+.0f}ms"
                 + (f"，不确定度 ±{unc * 1000:.0f}ms" if unc else "")
@@ -1611,11 +1678,15 @@ def timed_fire(open_ts, balance=None):
             d = get_levels()
         except Exception as e:             # noqa: BLE001
             log(f"  ! 档位查询失败: {e}")
-            return
+            return _withdraw_result(reason=f"档位查询失败：{e}", status="failed")
 
     tiers, balance, d = prepare_tiers(d, balance, tag="T-准备")
     if not tiers:
-        return
+        return _withdraw_result(reason="没有可提档位（余额不足或不在所选档位中）", status="pending")
+    quota = _daily_limit(d)
+    if quota:
+        return quota
+    _check_cancelled()
     # ★ 预热同样要有硬上限：conn_timeout=10s，4 条通道最坏能拖 40 秒。
     #   必须在 T-lead 之前 150ms 收手，剩下的交给开抢时按需懒连接。
     _warm_left = (open_ts - lead - srv_now()) - 0.15
@@ -1641,27 +1712,63 @@ def timed_fire(open_ts, balance=None):
     else:
         log(f"  · 通道已就位，将在 {fmt_bj(fire_at)} 开抢"
             f"（距现在 {(fire_at - srv_now()) * 1000:.0f}ms，各通道自行精确守候）")
-    run_burst(tiers, open_ts, balance, fire_at=fire_at)
+    _check_cancelled()
+    _report("running", "开窗准备完成，正在尝试提现申请", open_ts)
+    return _withdraw_result(*run_burst(tiers, open_ts, balance, fire_at=fire_at))
 
 
 def immediate_fire(open_ts, balance=None):
     """已在窗口内（或 --force）：不再等，立刻按同一套降级链开抢"""
+    _check_cancelled()
     try:
         d = get_levels()
     except Exception as e:                 # noqa: BLE001
         log(f"  ! 档位查询失败: {e}")
-        return
+        return _withdraw_result(reason=f"档位查询失败：{e}", status="failed")
     tiers, balance, d = prepare_tiers(d, balance, tag="窗口内")
+    quota = _daily_limit(d)
+    if quota:
+        return quota
     if not tiers:
-        return
+        return _withdraw_result(reason="没有可提档位（余额不足或不在所选档位中）", status="pending")
+    _check_cancelled()
     warm_connection()
     # 已经过点了，open_ts 取"现在"，这样"无货"立刻生效降档
-    run_burst(tiers, min(open_ts or srv_now(), srv_now()), balance)
+    _check_cancelled()
+    _report("running", "处于提现窗口，正在尝试提现申请", open_ts)
+    return _withdraw_result(*run_burst(tiers, min(open_ts or srv_now(), srv_now()), balance))
 
 
-def do_withdraw_all(force=False):
+def _withdraw_result(applied=0, coins=0, reason="", status=None, next_open=None):
+    applied, coins = int(applied), int(coins)
+    if status is None:
+        status = ("submitted" if applied else "stopped" if _cancelled() else "expired" if _expired() else
+                  "blocked" if "致命错误" in reason or "风控" in reason else "pending")
+    return {"ok": applied > 0, "success": applied > 0, "applied": applied, "coins": coins,
+            "status": status, "reason": reason, "next_open_ts": next_open,
+            "payout_verified": False}
+
+
+def _next_day_open():
+    now = srv_now()
+    day0 = int((now + 8 * 3600) // 86400) * 86400 - 8 * 3600
+    return day0 + 86400 + min(eff_hours()) * 3600
+
+
+def _daily_limit(d):
+    done = int(d.get("day_apply_count") or 0)
+    maximum = int(d.get("max_apply_count") or 1)
+    if done >= maximum:
+        reason = f"今日提现次数已用满 {done}/{maximum}，本轮未新增提现"
+        log("  · " + reason)
+        return _withdraw_result(reason=reason, status="daily_limit", next_open=_next_day_open())
+    return None
+
+
+def do_withdraw_all(force=False, wait_for_window=True):
     """主流程：校时 → 判时段 → (定点守候 | 立刻开抢)"""
     # ---- 0. 服务器时间对齐（采样请求顺带把档位带回来）----
+    _check_cancelled()
     off, rtt, d = sync_server_time()
     log_time_sync(off, rtt)
     if d is None:
@@ -1669,7 +1776,11 @@ def do_withdraw_all(force=False):
             d = get_levels()
         except Exception as e:             # noqa: BLE001
             log(f"  ! 档位查询失败: {e}")
-            return
+            return _withdraw_result(reason=f"档位查询失败：{e}", status="failed")
+    _check_cancelled()
+    quota = _daily_limit(d)
+    if quota:
+        return quota
 
     # ---- 1. 余额 ----
     balance = None
@@ -1687,33 +1798,33 @@ def do_withdraw_all(force=False):
     if within or force:
         if force and not within:
             log("  · --force：无视时段，立刻开抢")
-        immediate_fire(open_ts, balance)
-        return
+        return immediate_fire(open_ts, balance)
 
-    # ---- 3. 不在窗口：够近就定点守候，否则退出 ----
+    # ---- 3. 不在窗口：把下一场交给适配层的可取消后台守候 ----
     left = (open_ts - srv_now()) if open_ts else None
     pre = max(0, int(CFG.get("pre_open_seconds", 0)))
     if left is None:
-        log("  · 无法确定下一场开窗时间，本次先退出")
-        return
-    if left > pre:
+        return _withdraw_result(reason="无法确定下一场开窗时间", status="failed")
+    if not wait_for_window or left > pre:
         log(f"  · 距下一场开窗 {int(left) // 60} 分 {int(left) % 60} 秒"
-            f"（> 守候阈值 {pre}s），本次先退出。想让它自己守着就用 --loop")
-        return
-    timed_fire(open_ts, balance)
+            "，本轮尚未发起提现申请")
+        return _withdraw_result(reason=why, status="waiting", next_open=open_ts)
+    return timed_fire(open_ts, balance)
 
 
 # ============================================================================
 #  福利签到适配层
 # ============================================================================
 NAME = "酷狗概念版提现"
+SUPPORTS_STOP = True
+RUN_LABEL = "开始后台守候"
 GROUP = "音乐"
 DESCRIPTION = "酷狗概念版 iOS 提现：定点守候开窗、多通道齐射抢档位（默认只抢 1 元档）。"
 ADS_REMOVED: list[str] = []
 NOTES = [
     "账号格式：备注#token#userid#openid#nickname（每行一个，iOS 抓包的 h5 开头 token）。",
-    "扫码登录与微信授权是两步：openid 可在下方「微信授权」单独补填，无需重填已保存的 token。",
-    "提现窗口为每天 0/8/12/16/20 点（北京时间）；距开窗 ≤ 守候阈值时会在范围内静默等待再开抢。",
+    "优先点「微信扫码登录」，用提现所用的微信确认后自动保存登录态与 openid；已有账号也可点「微信扫码补全授权」，保留原 token。",
+    "提现窗口为每天 0/8/12/16/20 点（北京时间）；开启后台持续守候后，不论距下一场多久都会静默等待，可随时停止。程序退出后守候随之停止。",
     "档位填金币数，逗号分隔：10000=1 元、5000=0.5 元、50000=5 元、100000=10 元；留空=全部档位。",
 ]
 
@@ -1722,12 +1833,15 @@ FIELDS = [
      "default": "", "placeholder": "iPhone1#h5414...token#2608203848#openid#昵称"},
     {"key": "wechat_auth", "label": "微信授权（每行：userid#openid#昵称，昵称可省略）", "type": "textarea", "secret": True,
      "default": "", "placeholder": "678586400#微信授权返回的openid#昵称",
-     "help": "先在酷狗概念版 App 完成提现页微信授权，再填写授权返回的 openid；此处留空保存会保留已存授权。"},
+     "help": "可点「微信扫码补全授权」自动保存，也支持填写 userid#openid。无需重填 token，留空保存保留已存授权。"},
     {"key": "only_levels", "label": "只抢这些档位（金币数，逗号分隔）", "type": "text", "default": "10000"},
     {"key": "lanes", "label": "并发通道数", "type": "int", "default": 3},
     {"key": "fire_lead_ms", "label": "提前开抢毫秒数", "type": "int", "default": 0},
     {"key": "request_interval", "label": "发枪间隔（秒）", "type": "float", "default": 0.15},
     {"key": "pre_open_seconds", "label": "距开窗多少秒内就地守候", "type": "int", "default": 300},
+    {"key": "guard_enabled", "label": "后台持续守候下一场提现", "type": "bool", "default": True},
+    {"key": "guard_hours", "label": "守候最长小时数（0=持续守候）", "type": "float", "default": 0},
+    {"key": "guard_poll_seconds", "label": "守候状态检查间隔（秒）", "type": "int", "default": 30},
     {"key": "stop_after_success", "label": "提到一笔就收工", "type": "bool", "default": True},
 ]
 DEFAULTS = {field["key"]: field.get("default", "") for field in FIELDS}
@@ -1746,8 +1860,12 @@ def _apply_config(config):
     CFG["lanes"] = max(1, int(config.get("lanes", 3) or 3))
     CFG["fire_lead_ms"] = float(config.get("fire_lead_ms", 0) or 0)
     CFG["request_interval"] = max(0.01, float(config.get("request_interval", 0.15) or 0.15))
-    CFG["pre_open_seconds"] = max(0, int(config.get("pre_open_seconds", 300) or 300))
+    pre = config.get("pre_open_seconds", 300)
+    CFG["pre_open_seconds"] = max(0, int(300 if pre is None else pre))
     CFG["stop_after_success"] = bool(config.get("stop_after_success", True))
+    CFG["guard_enabled"] = bool(config.get("guard_enabled", True))
+    CFG["guard_hours"] = max(0.0, float(config.get("guard_hours", 0) or 0))
+    CFG["guard_poll_seconds"] = min(60, max(1, int(config.get("guard_poll_seconds", 30) or 30)))
     if "only_levels" in config and config.get("only_levels") is not None:
         CFG["only_levels"] = _parse_levels(config.get("only_levels"))
         if CFG["only_levels"]:
@@ -1756,47 +1874,150 @@ def _apply_config(config):
             CFG["volley"] = []
 
 
-def run(config, log):
-    global _LOG, _RAW_ACCOUNTS, ACC
+def missing_wechat_auth_message(userid):
+    return ("未读取到提现微信 openid（不代表 App 未绑定）。"
+            "请点「微信扫码登录」或「微信扫码补全授权」，用提现所用的微信扫码确认后自动保存；"
+            f"也可在「微信授权」补充 {userid}#openid，已保存 token 无需重填。")
+
+
+def run(config, log, stop_event=None, progress=None):
+    global _LOG, _RAW_ACCOUNTS, ACC, _STOP_EVENT, _PROGRESS, _RUN_DEADLINE
+    previous_event, previous_progress, previous_deadline = _STOP_EVENT, _PROGRESS, _RUN_DEADLINE
+    _STOP_EVENT = stop_event if stop_event is not None else threading.Event()
+    _PROGRESS = progress
     _LOG = log
     _RAW_ACCOUNTS = config.get("accounts", "")
-    accounts = parse_accounts(config.get("wechat_auth", ""))
+    try:
+        accounts = parse_accounts(config.get("wechat_auth", ""))
+        _apply_config(config)
+    except Exception:
+        _STOP_EVENT, _PROGRESS = previous_event, previous_progress
+        _RUN_DEADLINE = previous_deadline
+        raise
     if not accounts:
+        _STOP_EVENT, _PROGRESS = previous_event, previous_progress
+        _RUN_DEADLINE = previous_deadline
         return {"ok": False, "summary": "未配置账号", "error": "请填写酷狗概念版 iOS 账号（备注#token#userid#openid#nickname）", "accounts": []}
-    _apply_config(config)
     log(f"共 {len(accounts)} 个账号")
-    results = []
-    for acc in accounts:
+    guarding = CFG["guard_enabled"]
+    hours = CFG["guard_hours"]
+    deadline = time.monotonic() + hours * 3600 if guarding and hours else None
+    _RUN_DEADLINE = deadline
+    records = [{"acc": acc, "outcome": {}, "wake": None, "applied": 0, "coins": 0}
+               for acc in accounts]
+    expired = False
+
+    def execute(record, wait_for_window):
+        global ACC
+        _check_cancelled()
+        acc = record["acc"]
         ACC = acc
         log(f"━━━ 账号 [{acc['remark']}] userid={acc['userid']} ━━━")
+        _report("preparing", f"正在查询账号 {acc['remark']} 的提现资格")
         if not acc.get("openid"):
-            message = (f"缺少微信 openid：请先在酷狗概念版 App 提现页完成微信授权，"
-                       f"再在「微信授权」填写 {acc['userid']}#openid（无需重填 token）")
+            message = missing_wechat_auth_message(acc["userid"])
             log("  ! " + message)
-            results.append({"name": acc["remark"], "ok": False, "error": message})
-            continue
-        hit = {"success": False}
-
-        def capture(msg, _hit=hit):
-            if "提现成功" in msg or "成功" in msg and "apply" in msg.lower():
-                _hit["success"] = True
-            log(msg)
-
-        _LOG = capture
+            record["outcome"] = {**_withdraw_result(reason=message, status="blocked"), "error": message}
+            return
         try:
-            do_withdraw_all(force=False)
-            results.append({"name": acc["remark"], "ok": True, "success": hit["success"]})
+            outcome = do_withdraw_all(force=False, wait_for_window=wait_for_window)
+            if not isinstance(outcome, dict):
+                outcome = _withdraw_result(reason="未取得可核验的提现申请结果", status="failed")
+            record["outcome"] = outcome
+            record["applied"] += int(outcome.get("applied") or 0)
+            record["coins"] += int(outcome.get("coins") or 0)
+        except WithdrawCancelled:
+            record["outcome"] = _withdraw_result(reason="已停止后台守候", status="stopped")
+            raise
+        except WithdrawExpired:
+            record["outcome"] = _withdraw_result(reason="已达到守候时限", status="expired")
+            raise
         except Exception as e:  # noqa: BLE001
             log(f"! 账号[{acc['remark']}] 执行失败: {e}")
-            results.append({"name": acc["remark"], "ok": False, "error": str(e)})
+            record["outcome"] = {**_withdraw_result(reason=str(e), status="failed"), "error": str(e)}
         finally:
             _drop_conn()
-            _LOG = log
-        sleep_rand()
-    ok_count = sum(1 for r in results if r.get("ok"))
-    win = sum(1 for r in results if r.get("success"))
-    return {"ok": ok_count > 0,
-            "summary": f"{ok_count}/{len(results)} 个账号执行完成" + (f"，提现成功 {win} 个" if win else ""),
+        outcome = record["outcome"]
+        record["wake"] = None
+        if guarding and outcome.get("status") not in ("blocked", "failed", "stopped", "expired"):
+            if outcome.get("applied") and CFG["stop_after_success"]:
+                return
+            nxt = outcome.get("next_open_ts")
+            if not nxt:
+                reason = outcome.get("reason", "")
+                nxt = (_next_day_open() if "今日" in reason and ("次数" in reason or "额度" in reason)
+                       else next_open_ts(srv_now() + 1))
+            prep = min(float(CFG["pre_open_seconds"]), max(0.5, float(CFG["prep_before_fire"])))
+            record["wake"] = float(nxt) - prep
+            outcome["next_open_ts"] = float(nxt)
+
+    try:
+        for index, record in enumerate(records):
+            execute(record, wait_for_window=not guarding)
+            if index < len(records) - 1:
+                if _sleep_interruptible(random.uniform(CFG["delay_min"], CFG["delay_max"])):
+                    raise WithdrawCancelled()
+        while guarding:
+            _check_cancelled()
+            pending = [record for record in records if record["wake"] is not None]
+            if not pending:
+                break
+            record = min(pending, key=lambda row: row["wake"])
+            nxt = record["outcome"]["next_open_ts"]
+            message = f"后台守候中：下一场 {fmt_bj(nxt, ms=False)}（北京时间），可随时停止"
+            log(message)
+            _report("waiting", message, nxt)
+            while srv_now() < record["wake"]:
+                _check_cancelled()
+                if deadline is not None and time.monotonic() >= deadline:
+                    expired = True
+                    break
+                seconds = min(CFG["guard_poll_seconds"], record["wake"] - srv_now())
+                if deadline is not None:
+                    seconds = min(seconds, max(0.0, deadline - time.monotonic()))
+                if _sleep_interruptible(seconds):
+                    raise WithdrawCancelled()
+            if expired:
+                break
+            _check_cancelled()
+            if deadline is not None and time.monotonic() >= deadline:
+                expired = True
+                break
+            execute(record, wait_for_window=True)
+    except WithdrawCancelled:
+        pass
+    except WithdrawExpired:
+        expired = True
+    finally:
+        _drop_conn()
+        cancelled = _cancelled()
+        _STOP_EVENT, _PROGRESS = previous_event, previous_progress
+        _RUN_DEADLINE = previous_deadline
+
+    results = []
+    for record in records:
+        outcome = dict(record["outcome"] or _withdraw_result(reason="守候已停止，未发起提现", status="stopped"))
+        if (cancelled or expired) and not record["applied"] and outcome.get("status") in (
+                "waiting", "pending", "daily_limit"):
+            ended_reason = "已停止后台守候" if cancelled else "已达到守候时限"
+            previous_reason = outcome.get("reason", "")
+            outcome.update(status="stopped" if cancelled else "pending",
+                           reason=f"{ended_reason}；本轮未发起提现申请。{previous_reason}")
+        outcome.update(name=record["acc"]["remark"], userid=record["acc"]["userid"],
+                       applied=record["applied"], coins=record["coins"],
+                       ok=record["applied"] > 0, success=record["applied"] > 0)
+        results.append(outcome)
+    win = sum(row["applied"] for row in results)
+    summary = (f"提现申请获服务端受理 {win} 笔（到账未核验）" if win else "本轮未新增提现申请")
+    pending = any(row.get("status") in ("waiting", "pending", "daily_limit") for row in results)
+    phase = ("stopped" if cancelled else "expired" if expired else
+             "completed" if win else "pending" if pending else "failed")
+    if cancelled:
+        summary = "已停止后台守候；" + summary
+    elif expired:
+        summary = "已达到守候时限；" + summary
+    return {"ok": win > 0, "summary": summary, "phase": phase,
+            "cancelled": cancelled, "guard_expired": expired, "payout_verified": False,
             "accounts": results}
 
 
@@ -1817,6 +2038,8 @@ def status(config, log):
             within, why, open_ts = check_window(d)
             rows.append({"name": acc["remark"], "ok": True,
                          "has_openid": bool(acc.get("openid")),
+                         "wechat_auth_message": ("已保存提现微信授权" if acc.get("openid")
+                                                 else missing_wechat_auth_message(acc["userid"])),
                          "balance": int(a.get("balance_coins") or 0),
                          "cash": float(a.get("cash") or 0),
                          "within_window": bool(within), "window": str(why),

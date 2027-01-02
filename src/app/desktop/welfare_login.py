@@ -24,12 +24,17 @@ class WelfareQrDialog(QDialog):
     """扫码登录弹窗：显示二维码并轮询扫码状态。"""
 
     saved = Signal(str)   # 参数为保存成功后的提示文案
+    not_saved = Signal(str)
 
-    def __init__(self, api, platform, title, tip, parent=None):
+    def __init__(self, api, platform, title, tip, parent=None, *, wechat_userid="", wechat_mode=""):
         super().__init__(parent)
         self.api, self.platform, self.key = api, platform, ""
         self.tip = tip
+        self.wechat_userid = wechat_userid
+        self.wechat_mode = wechat_mode or ("auth" if wechat_userid else "")
+        self._request_id = 0
         self._closed, self._polling = False, False
+        self._checking_save = False
         self.setWindowTitle(title)
         self.setMinimumWidth(330)
         layout = QVBoxLayout(self)
@@ -57,11 +62,24 @@ class WelfareQrDialog(QDialog):
 
     def _stop(self):
         self._closed = True
+        self._checking_save = False
+        self._request_id += 1
+        self._cancel(self.key)
         self.key = ""
         self.timer.stop()
 
+    def _cancel(self, key):
+        if key:
+            path = "/welfare/api/login/wechat/cancel" if self.wechat_mode else "/welfare/api/login/qr-cancel"
+            body = {"key": key} if self.wechat_mode else {"platform": self.platform, "key": key}
+            self.api.post(path, lambda _data: None, body=body, quiet=True, error=lambda _msg: None)
+
     def start(self):
         self._closed = False
+        self._checking_save = False
+        self._cancel(self.key)
+        self._request_id += 1
+        request_id = self._request_id
         self.key = ""
         self.timer.stop()
         self.picture.clear()
@@ -70,14 +88,15 @@ class WelfareQrDialog(QDialog):
         flags = {"loaded": False, "failed": False}
 
         def done():
-            if self._closed:
+            if self._closed or request_id != self._request_id:
                 return
             self.reload.setEnabled(True)
             if not flags["loaded"] and not flags["failed"]:
                 self.message.setText("二维码获取失败，请检查网络后重试。")
 
         def loaded(data):
-            if self._closed:
+            if self._closed or request_id != self._request_id:
+                self._cancel(str((data or {}).get("key") or ""))
                 return
             flags["loaded"] = True
             data = data or {}
@@ -90,6 +109,7 @@ class WelfareQrDialog(QDialog):
                 self.picture.setPixmap(picture.scaled(240, 240, Qt.AspectRatioMode.KeepAspectRatio,
                                                       Qt.TransformationMode.SmoothTransformation))
             except (ValueError, TypeError):
+                self._cancel(self.key)
                 self.key = ""
                 self.message.setText("二维码图片无效，请点「换一张」。")
                 return
@@ -98,16 +118,20 @@ class WelfareQrDialog(QDialog):
                 self.timer.start()
 
         def failed(message):
-            if self._closed:
+            if self._closed or request_id != self._request_id:
                 return
             flags["failed"] = True
-            self.message.setText(f"获取二维码失败：{message}")
+            message = str(message or "请检查网络后重试")
+            self.message.setText(message if message.startswith("获取二维码失败") else f"获取二维码失败：{message}")
 
-        self.api.post("/welfare/api/login/qr-start", loaded, body={"platform": self.platform},
+        path = "/welfare/api/login/wechat/start" if self.wechat_mode else "/welfare/api/login/qr-start"
+        body = ({"mode": "login"} if self.wechat_mode == "login" else
+                {"userid": self.wechat_userid} if self.wechat_mode else {"platform": self.platform})
+        self.api.post(path, loaded, body=body,
                       quiet=True, done=done, error=failed)
 
     def poll(self):
-        if self._closed or self._polling or not self.key:
+        if self._closed or self._polling or self._checking_save or not self.key:
             return
         self._polling = True
         requested = self.key
@@ -118,9 +142,14 @@ class WelfareQrDialog(QDialog):
             data = data or {}
             stage = str(data.get("stage") or "")
             self.message.setText(str(data.get("msg") or "等待扫码…"))
-            if stage in ("expired", "error", "success"):
+            if stage in ("expired", "error", "success", "cancelled", "bridge_missing"):
                 self.timer.stop()
+            if stage in ("expired", "error", "cancelled", "bridge_missing"):
+                self.not_saved.emit(self.message.text())
             if stage == "success":
+                if self.platform == "telecom":
+                    self._confirm_telecom_save(str(data.get("msg") or "电信活动账号已保存"))
+                    return
                 self.key = ""
                 self.saved.emit(str(data.get("msg") or "登录成功，已写入配置"))
                 self.accept()
@@ -130,10 +159,43 @@ class WelfareQrDialog(QDialog):
                 return
             self.timer.stop()
             self.message.setText(f"扫码状态查询失败：{message or '本机服务暂时不可用'}")
+            self.not_saved.emit(self.message.text())
 
-        self.api.get("/welfare/api/login/qr-poll", loaded,
-                     params={"platform": self.platform, "key": self.key},
+        path = "/welfare/api/login/wechat/poll" if self.wechat_mode else "/welfare/api/login/qr-poll"
+        params = {"key": self.key} if self.wechat_mode else {"platform": self.platform, "key": self.key}
+        self.api.get(path, loaded, params=params,
                      quiet=True, error=failed, done=lambda: setattr(self, "_polling", False))
+
+    def _confirm_telecom_save(self, message):
+        self._checking_save = True
+        request_id, key = self._request_id, self.key
+        self.message.setText("活动核验已通过，正在回读已保存的电信活动账号…")
+
+        def current():
+            return not self._closed and request_id == self._request_id and key == self.key
+
+        def not_confirmed(text):
+            if current():
+                self._checking_save = False
+                self.message.setText(text)
+                self.not_saved.emit(text)
+
+        def loaded(data):
+            if not current():
+                return
+            data = data if isinstance(data, dict) else {}
+            config = data.get("config") or {}
+            if (data.get("platform") != "telecom" or not isinstance(config, dict)
+                    or config.get("has_sessions") is not True):
+                not_confirmed("活动授权返回成功，但配置中未读到已保存的电信活动会话；保存未确认，窗口保持打开。")
+                return
+            self._checking_save = False
+            self.key = ""
+            self.saved.emit(message)
+            self.accept()
+
+        self.api.get("/welfare/api/state", loaded, params={"platform": "telecom"}, quiet=True,
+                     error=lambda _error: not_confirmed("无法回读本机配置，电信活动账号保存结果未确认；窗口保持打开。"))
 
     def closeEvent(self, event):
         self._stop()

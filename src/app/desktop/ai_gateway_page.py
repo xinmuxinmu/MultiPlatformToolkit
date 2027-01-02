@@ -104,12 +104,18 @@ class CredentialImportDialog(QDialog):
     def __init__(self, api, provider, parent):
         super().__init__(parent)
         self.api, self.provider = api, provider
+        self.workbuddy = provider.get("id") == "workbuddy"
+        self.account_queue, self.failed_accounts = [], []
+        self.imported_count = 0
         self.config_credential = {}
         self.pending = self.closed = False
-        self.setWindowTitle(provider["name"] + " · 导入反代凭据")
+        self.setWindowTitle(provider["name"] + (" · 导入多账号" if self.workbuddy else " · 导入反代凭据"))
         self.setMinimumWidth(460)
         box = QVBoxLayout(self)
-        box.addWidget(label("中国移动云盘可粘贴完整 Basic 授权字符串，或选择 mc-loud-proxy 的 config.json。文件中只会导入账号凭据，服务地址和反代 API Key 等设置不会导入；如同时填写授权或用户 ID，将优先使用手动填写的内容。", muted=True))
+        hint = ("每行一个账号：ACCESS_TOKEN#UID#备注，可在末尾追加 #REFRESH_TOKEN。导入时通过官方接口核对账号，保存在本机加密账号库；随后在 AI 签到中执行 WorkBuddy。"
+                if self.workbuddy else
+                "中国移动云盘可粘贴完整 Basic 授权字符串，或选择 mc-loud-proxy 的 config.json。文件中只会导入账号凭据，服务地址和反代 API Key 等设置不会导入；如同时填写授权或用户 ID，将优先使用手动填写的内容。")
+        box.addWidget(label(hint, muted=True))
         form = QFormLayout()
         self.authorization = QLineEdit()
         self.authorization.setEchoMode(QLineEdit.EchoMode.Password)
@@ -119,8 +125,19 @@ class CredentialImportDialog(QDialog):
         self.user_id.setPlaceholderText("可留空，导入时自动查询")
         form.addRow("用户 ID（留空自动查询；填写时覆盖文件值）", self.user_id)
         box.addLayout(form)
+        self.account_lines = QPlainTextEdit()
+        self.account_lines.setPlaceholderText("ACCESS_TOKEN#UID#备注#REFRESH_TOKEN\nACCESS_TOKEN#UID#备注")
+        self.account_lines.setMinimumHeight(150)
+        self.account_lines.setVisible(self.workbuddy)
+        box.addWidget(self.account_lines)
+        if self.workbuddy:
+            self.authorization.hide()
+            self.user_id.hide()
+            form.labelForField(self.authorization).hide()
+            form.labelForField(self.user_id).hide()
         self.file = QPushButton("选择 config.json")
         self.file.clicked.connect(self.load_config)
+        self.file.setVisible(not self.workbuddy)
         box.addWidget(self.file)
         self.status = label("凭据将在本机账号库中加密保存。", muted=True)
         box.addWidget(self.status)
@@ -154,6 +171,25 @@ class CredentialImportDialog(QDialog):
     def import_credential(self):
         if self.pending or self.closed:
             return
+        if self.workbuddy:
+            lines = [line.strip() for line in self.account_lines.toPlainText().replace("&eyJ", "\neyJ").splitlines()
+                     if line.strip()]
+            if not lines or len(lines) > 100:
+                self.status.setText("请填写账号，每次最多导入 100 行。")
+                return
+            seen = set()
+            self.account_queue = []
+            for line in lines:
+                uid = line.split("#")[1:2]
+                key = (uid[0].strip() if uid else "") or line
+                if key not in seen:
+                    seen.add(key)
+                    self.account_queue.append(line)
+            self.failed_accounts, self.imported_count = [], 0
+            self.pending = True
+            self.set_controls_enabled(False)
+            self._import_next_account()
+            return
         body = {key: value for key, value in self.config_credential.items()
                 if key not in ("authorization", "user_id")}
         authorization, user_id = self.authorization.text().strip(), self.user_id.text().strip()
@@ -171,26 +207,58 @@ class CredentialImportDialog(QDialog):
                       body=body, quiet=True, error=self.failed, done=self.finished_request)
 
     def imported(self, _data):
+        if self.workbuddy:
+            self.imported_count += 1
+            return
         if not self.closed:
             self.accept()
 
     def failed(self, _message):
+        if self.workbuddy:
+            if self.account_queue:
+                self.failed_accounts.append(self.account_queue[0])
+            return
         if not self.closed:
             self.clear_credential()
             self.status.setText("凭据导入失败，请检查授权是否完整、过期或网络状态。")
 
     def finished_request(self):
+        if self.workbuddy:
+            if self.account_queue:
+                self.account_queue.pop(0)
+            if not self.closed:
+                self._import_next_account()
+            return
         self.pending = False
         if not self.closed:
             self.set_controls_enabled(True)
 
+    def _import_next_account(self):
+        if not self.account_queue:
+            self.pending = False
+            if self.failed_accounts:
+                self.account_lines.setPlainText("\n".join(self.failed_accounts))
+                self.failed_accounts.clear()
+                self.set_controls_enabled(True)
+                self.status.setText(f"已导入 {self.imported_count} 个账号，失败行已保留，请检查令牌、用户 ID 或网络后重试。")
+            else:
+                self.accept()
+            return
+        self.status.setText(f"正在核验并导入账号：已导入 {self.imported_count}，剩余 {len(self.account_queue)}。")
+        self.api.post("/ai-gateway/api/credentials/" + self.provider["id"], self.imported,
+                      body={"account_line": self.account_queue[0]}, quiet=True,
+                      error=self.failed, done=self.finished_request)
+
     def set_controls_enabled(self, enabled):
-        for control in (self.authorization, self.user_id, self.file, self.submit):
+        for control in (self.authorization, self.user_id, self.file, self.submit, self.account_lines):
             control.setEnabled(enabled)
 
     def clear_credential(self):
         self.authorization.clear()
         self.user_id.clear()
+        self.account_lines.clear()
+        self.account_queue.clear()
+        self.failed_accounts.clear()
         self.config_credential.clear()
 
     def cleanup(self, _result):
@@ -470,6 +538,7 @@ class AIGatewayPage(QWidget):
         self.local.setEnabled(bool(caps.get("local_import")))
         self.credentials.setVisible(bool(caps.get("credential_import")))
         self.credentials.setEnabled(bool(caps.get("credential_import")))
+        self.credentials.setText("导入多账号" if p.get("id") == "workbuddy" else "导入反代凭据")
         supported = [title for key, title in (("login", "扫码授权"), ("local_import", "本地导入"),
                      ("credential_import", "导入反代凭据"), ("chat", "聊天反代"),
                      ("checkin", "HTTP 签到")) if caps.get(key)]

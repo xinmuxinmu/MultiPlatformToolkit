@@ -27,6 +27,7 @@ from modules.heybox.routes import router as heybox_router  # noqa: E402
 from modules.douyin_fans.routes import router as douyin_fans_router  # noqa: E402
 from modules.amap.routes import router as amap_router  # noqa: E402
 from modules.welfare.routes import router as welfare_router  # noqa: E402
+from modules.welfare import core as welfare_core  # noqa: E402
 from modules.account_center.routes import router as cookie_accounts_router  # noqa: E402
 
 
@@ -59,6 +60,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        welfare_core.stop_all()
         ai_core.stop_scheduler()
         qq_scheduler.stop_scheduler()
         amap_scheduler.stop_scheduler()

@@ -19,6 +19,9 @@ VipBigPointDomainService / VipBigPointAppService / IApiApi.cs。
    - 浏览装扮商城主页：complete/v2 稳定 -400，该任务靠 H5 页面埋点判定。
    - 观看剧集内容：receive/v2 需要 App 端 access_key（Cookie 里没有），
      且要求真实播放满 10 分钟，HTTP 层面做不掉。
+5. B 站风控会在网关层直接回 HTTP 412 的「出错啦! - bilibili.com」HTML 页（错误号 412），
+   不是 JSON。请求层遇到它自动重试 2 次，仍被拦就停手并直接报风控，不继续撞其他接口。
+   普通步骤的业务/接口错误只记该步失败，不再打断整轮后面的步骤。
 
 登录态直接复用 bilibili_chat 已经登好的账号，不另外扫码。
 """
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -78,6 +82,9 @@ FALLBACK_NAMES = {
 
 class BiliError(Exception):
     pass
+
+class BiliRiskControl(BiliError):
+    """B站风控在网关层直接挡下了请求：HTTP 412，返回的是 HTML 验证页，不是 JSON。"""
 
 # ---------------------------------------------------------------- 配置
 
@@ -266,6 +273,20 @@ def norm_cookie(text: str) -> str:
 # B 站是境内站点，绕开系统代理直连更稳
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# 412 风控页重试间隔（秒）。412 是网关层直接拦下，业务请求没到服务端，
+# 按间隔重试不会重复提交；只做有限次，避免一直撞风控。
+RISK_RETRY_DELAYS = (3.0, 8.0)
+_RISK_NUMBER = re.compile(r"错误号\s*[:：]\s*412")
+
+def _endpoint(url: str) -> str:
+    return urllib.parse.urlsplit(url).path or url
+
+def _is_risk_control(status, text: str) -> bool:
+    """判断响应是不是 B 站风控页（「出错啦! - bilibili.com」+「错误号: 412」）。"""
+    if status == 412:
+        return True
+    return bool(_RISK_NUMBER.search(text)) or "bilibili security control policy" in text
+
 class Client:
     def __init__(self, cookie: str, log=None):
         self.log = log or (lambda *_: None)
@@ -306,20 +327,43 @@ class Client:
         elif js is not None:
             data = json.dumps(js).encode()
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with _OPENER.open(req, timeout=20) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            if not raw:
-                raise BiliError(f"{url} 返回 HTTP {exc.code}")
-        except Exception as exc:  # noqa: BLE001
-            raise BiliError(f"请求失败：{exc}")
-        try:
-            return json.loads(raw.decode("utf-8", "ignore"))
-        except Exception:
-            raise BiliError(f"接口返回的不是 JSON：{raw[:120]!r}")
+        path = _endpoint(url)
+        attempts = len(RISK_RETRY_DELAYS) + 1
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with _OPENER.open(req, timeout=20) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    raw = resp.read()
+                    ctype = (resp.headers.get("Content-Type") or "") if resp.headers else ""
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                raw = exc.read() or b""
+                ctype = ((exc.headers or {}).get("Content-Type") or "")
+                if not raw and status != 412:
+                    raise BiliError(f"{path} 返回 HTTP {exc.code}")
+            except Exception as exc:  # noqa: BLE001
+                raise BiliError(f"请求失败：{exc}")
+            text = raw.decode("utf-8", "ignore")
+            # The HTTP status establishes the rejection even for empty or JSON bodies.
+            risk = status == 412
+            if not risk:
+                try:
+                    return json.loads(text)
+                except Exception:
+                    risk = _is_risk_control(status, text)
+            if risk and attempt < attempts - 1:
+                wait = RISK_RETRY_DELAYS[attempt]
+                self.log("warn", f"B站风控拦截（HTTP {status}）：{path}，"
+                                 f"{wait:g} 秒后重试（{attempt + 1}/{attempts - 1}）")
+                time.sleep(wait)
+                continue
+            if risk:
+                raise BiliRiskControl(
+                    f"B站风控拦截（HTTP {status}）：{path} 返回了风控响应（错误号: 412），"
+                    f"重试 {attempts - 1} 次仍未放行，请隔几分钟再试") from None
+            raise BiliError(
+                f"接口返回的不是 JSON（HTTP {status}，{ctype or '未知类型'}）：{text[:120]!r}") from None
 
     def get(self, path, query=None, ref=REF_TASK):
         q = self._base_query()
@@ -537,6 +581,18 @@ class VipBigPoint:
         else:
             self.fail += 1
 
+    def _step(self, label, fn, *args):
+        """单个步骤失败只记一次失败，不打断后面的步骤。
+        风控拦截继续上抛：已经被拦时先停手，不接着撞其他接口。"""
+        try:
+            return fn(*args)
+        except BiliRiskControl:
+            raise
+        except BiliError as exc:
+            self.log("error", f"{label}：{exc}")
+            self._mark("fail")
+            return None
+
     # ---- 各步骤
     def _check_vip(self, client):
         nav = client.nav()
@@ -683,21 +739,26 @@ class VipBigPoint:
         self.log("info", f"当前大积分：{(combine.get('point_info') or {}).get('point')}")
 
         if self.cfg.get("sign_enable", True):
-            self._sign(client)
+            self._step("签到", self._sign, client)
             self._gap()
 
         if self.cfg.get("express_enable", True):
-            self._express(client)
+            self._step("大会员经验加速包", self._express, client)
             self._gap()
 
         if self.cfg.get("bonus_enable", True):
             self.log("head", "一次性任务")
             for code, label in (("bonus", "大会员福利"), ("privilege", "大会员权益页")):
-                self._one_time(client, combine, code, label)
+                self._step(label, self._one_time, client, combine, code, label)
                 self._gap()
 
         # 日常任务：重新拉一次，前面几步可能已经改变了状态
-        combine = client.combine()
+        try:
+            combine = client.combine()
+        except BiliRiskControl:
+            raise
+        except BiliError as exc:
+            self.log("warn", f"重新读取任务列表失败（{exc}），沿用之前的任务状态")
         self.log("head", "日常任务")
 
         for code, name in (("animatetab", "浏览追番频道"), ("filmtab", "浏览影视频道")):
@@ -712,7 +773,7 @@ class VipBigPoint:
                 self.log("info", f"{name}：开关关着，跳过")
                 self._mark("skip")
                 continue
-            self._view_task(client, code, name)
+            self._step(name, self._view_task, client, code, name)
             self._gap()
 
         task = _task_by_code(combine, "vipmallview")
@@ -724,7 +785,7 @@ class VipBigPoint:
                 self.log("info", "浏览会员购页面：开关关着，跳过")
                 self._mark("skip")
             else:
-                self._vipmall_task(client, "浏览会员购页面")
+                self._step("浏览会员购页面", self._vipmall_task, client, "浏览会员购页面")
                 self._gap()
 
         task = _task_by_code(combine, "dress-view")
@@ -736,7 +797,7 @@ class VipBigPoint:
                 self.log("info", "浏览装扮商城主页：开关关着，跳过")
                 self._mark("skip")
             else:
-                self._dress_task(client, "浏览装扮商城主页")
+                self._step("浏览装扮商城主页", self._dress_task, client, "浏览装扮商城主页")
                 self._gap()
 
         task = _task_by_code(combine, "ogvwatchnew")
